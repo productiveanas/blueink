@@ -1,0 +1,13 @@
+[package]
+name = "blueink-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WebAssembly guest cryptography & BLAKE3 verifier for BlueInk zero-install browser sessions."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+blueink-core = { path = "../blueink-core" }
+serde_json = "1.0"

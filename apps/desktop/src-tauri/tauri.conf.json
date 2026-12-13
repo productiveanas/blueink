@@ -1,0 +1,22 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "BlueInk",
+  "version": "1.0.0",
+  "identifier": "dev.blueink.desktop",
+  "build": {
+    "frontendDist": "../../../crates/blueink-daemon/ui"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "BlueInk — Offline-First Personal Cloud",
+        "width": 1280,
+        "height": 840,
+        "resizable": true
+      }
+    ],
+    "trayIcon": {
+      "tooltip": "BlueInk Personal Cloud — Ghost Drive Active"
+    }
+  }
+}

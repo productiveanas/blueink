@@ -1,0 +1,20 @@
+namespace blueink_mobile {
+  string compute_blake3_hex(bytes payload);
+  string resolve_binary_conflict(string relative_path, string peer_device_label);
+};
+
+dictionary PairingTicketFfi {
+  string device_name;
+  string public_key_hex;
+  string lan_hint;
+  u64 issued_at_unix;
+  u64 expires_at_unix;
+  string signature_b64;
+};
+
+interface MobileBlueInkNode {
+  constructor(string device_name);
+  string fingerprint();
+  PairingTicketFfi create_pairing_ticket(string lan_hint, u64 ttl_secs);
+  boolean verify_ticket(PairingTicketFfi ticket);
+};

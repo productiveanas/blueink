@@ -1,0 +1,11 @@
+target/
+**/*.rs.bk
+*.exe
+*.pdb
+*.log
+.env
+.env.*
+.DS_Store
+Thumbs.db
+node_modules/
+dist/

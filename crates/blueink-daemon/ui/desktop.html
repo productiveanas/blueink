@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BlueInk — Offline-First Personal Cloud Control Center</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&family=Outfit:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #070B14; --surface: #0F172A; --surface2: #162036; --border: rgba(148,163,184,0.16);
+      --ink: #F8FAFC; --muted: #94A3B8; --blue: #3B82F6; --cyan: #06B6D4; --emerald: #10B981; --amber: #F59E0B;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: 'Outfit', -apple-system, sans-serif; background: radial-gradient(circle at 12% 8%, rgba(59,130,246,0.16), transparent 40%), radial-gradient(circle at 88% 92%, rgba(6,182,212,0.14), transparent 40%), var(--bg);
+      color: var(--ink); min-height: 100vh; -webkit-font-smoothing: antialiased;
+    }
+    .mono { font-family: 'JetBrains Mono', monospace; font-variant-numeric: tabular-nums; }
+    .topbar {
+      display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+      padding: 14px 24px; border-bottom: 1px solid var(--border); background: rgba(7,11,20,0.86); backdrop-filter: blur(16px);
+      position: sticky; top: 0; z-index: 30;
+    }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px; border-radius: 999px;
+      font-size: 11.5px; font-weight: 700; border: 1px solid var(--border); background: rgba(255,255,255,0.04);
+    }
+    .pill-blue { color: #60A5FA; border-color: rgba(59,130,246,0.4); background: rgba(59,130,246,0.14); }
+    .pill-green { color: #34D399; border-color: rgba(16,185,129,0.4); background: rgba(16,185,129,0.14); }
+    .pill-amber { color: #FBBF24; border-color: rgba(245,158,11,0.4); background: rgba(245,158,11,0.14); }
+    .shell { max-width: 1380px; margin: 0 auto; padding: 20px 24px 40px; display: grid; grid-template-columns: 1.15fr 1fr; gap: 18px; }
+    @media (max-width: 980px) { .shell { grid-template-columns: 1fr; } }
+    .card {
+      background: rgba(15,23,42,0.82); backdrop-filter: blur(20px); border: 1px solid var(--border);
+      border-radius: 18px; padding: 18px 20px; display: flex; flex-direction: column; gap: 14px;
+    }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 11px 13px; border-radius: 12px; background: rgba(255,255,255,0.03); border: 1px solid var(--border); }
+    .btn {
+      padding: 9px 14px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface2);
+      color: var(--ink); font-family: inherit; font-weight: 700; font-size: 12.5px; cursor: pointer; text-decoration: none;
+    }
+    .btn-primary { background: linear-gradient(135deg, #2563EB, #06B6D4); border-color: transparent; color: #fff; }
+    .qr-grid { display: grid; grid-template-columns: repeat(9, 10px); gap: 2px; padding: 10px; background: #fff; border-radius: 10px; width: fit-content; }
+    .qr-cell { width: 10px; height: 10px; border-radius: 1.5px; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div style="display:flex;align-items:center;gap:12px;">
+      <div style="width:38px;height:38px;border-radius:11px;background:linear-gradient(135deg,#2563EB,#06B6D4);display:grid;place-items:center;font-weight:800;font-size:18px;">B</div>
+      <div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <strong style="font-size:16.5px;">BlueInk Personal Cloud</strong>
+          <span id="transportPill" class="pill pill-green mono">● LOCAL LAN QUIC · 940 Mbps</span>
+          <span class="pill pill-blue mono">Ed25519 + BLAKE3</span>
+        </div>
+        <div style="font-size:12px;color:var(--muted);">Zero-Cloud Offline-First Ghost Drive · Rust Core + Windows WebDAV / cldapi</div>
+      </div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <button class="btn" id="bioBtn" onclick="toggleBiometric()">🔒 Biometric Gate: Unlocked</button>
+      <a href="/guest" class="btn btn-primary">Open Zero-Install Wasm Guest Web →</a>
+    </div>
+  </header>
+
+  <main class="shell">
+    <!-- LEFT COLUMN: PAIRED DEVICES, SMART-SWITCH TRANSPORT & PREDICTIVE CACHE -->
+    <div style="display:flex;flex-direction:column;gap:18px;">
+      <section class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <div>
+            <div style="font-size:11px;letter-spacing:0.08em;color:#60A5FA;font-weight:700;">OPPORTUNISTIC TRANSPORT ROUTER</div>
+            <h1 style="margin:2px 0 0;font-size:19px;">Smart-Switch Path Migration</h1>
+          </div>
+          <span id="migrationsBadge" class="pill mono">Migrations: 1</span>
+        </div>
+        <div id="transportList" style="display:flex;flex-direction:column;gap:8px;"></div>
+      </section>
+
+      <section class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <div>
+            <div style="font-size:11px;letter-spacing:0.08em;color:#34D399;font-weight:700;">HARDWARE-BACKED TRUSTED PEERS</div>
+            <h2 style="margin:2px 0 0;font-size:18px;">Paired Devices &amp; 1-Scan QR Handshake</h2>
+          </div>
+          <span id="fpBadge" class="pill pill-blue mono">FP: ----</span>
+        </div>
+        <div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap;">
+          <div id="qrVisual" class="qr-grid" aria-label="Signed Ed25519 QR Pairing Matrix"></div>
+          <div style="flex:1;min-width:220px;">
+            <div style="font-size:13px;font-weight:700;">Scan Once — Locked In Forever</div>
+            <p style="margin:4px 0 8px;font-size:12.5px;color:var(--muted);line-height:1.5;">
+              Exchanges Ed25519 public keys and local LAN/BLE hints. Reconnects automatically with zero prompts; sensitive remote actions require biometric unlock.
+            </p>
+            <code id="mountCmd" class="mono" style="display:block;font-size:11.5px;padding:7px 10px;border-radius:8px;background:#020617;color:#38BDF8;">net use Z: http://127.0.0.1:4310/dav</code>
+          </div>
+        </div>
+        <div id="peersList" style="display:flex;flex-direction:column;gap:8px;"></div>
+      </section>
+    </div>
+
+    <!-- RIGHT COLUMN: NATIVE GHOST DRIVE, PREDICTIVE CACHE & CRDT CONFLICT RESOLVER -->
+    <div style="display:flex;flex-direction:column;gap:18px;">
+      <section class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+          <div>
+            <div style="font-size:11px;letter-spacing:0.08em;color:#38BDF8;font-weight:700;">GHOST DRIVE VIRTUAL FILE SYSTEM</div>
+            <h2 style="margin:2px 0 0;font-size:18px;" id="mountTitle">BlueInk — Anas-Workstation</h2>
+          </div>
+          <span class="pill pill-green mono" id="adapterBadge">WindowsWebDavLoopback</span>
+        </div>
+
+        <div class="row" style="flex-direction:column;align-items:stretch;gap:8px;">
+          <div style="display:flex;justify-content:space-between;font-size:12.5px;">
+            <strong>Predictive Offline Cache Budget</strong>
+            <span class="mono" style="color:#38BDF8;" id="capLabel">10 GB Cap</span>
+          </div>
+          <input type="range" min="2" max="100" value="10" id="capSlider" oninput="updateCap(this.value)" />
+        </div>
+
+        <div id="filesList" style="display:flex;flex-direction:column;gap:7px;max-height:260px;overflow-y:auto;"></div>
+      </section>
+
+      <section class="card">
+        <div style="font-size:11px;letter-spacing:0.08em;color:#FBBF24;font-weight:700;">CRDT WORKSPACE &amp; ZERO-LOSS CONFLICT RESOLVER</div>
+        <h2 style="margin:2px 0 0;font-size:17px;">Offline Edits Preserved Side-by-Side</h2>
+        <div id="crdtBox" class="row" style="flex-direction:column;align-items:stretch;gap:6px;"></div>
+        <div id="conflictBox" class="row" style="border-color:rgba(245,158,11,0.35);background:rgba(245,158,11,0.08);"></div>
+      </section>
+    </div>
+  </main>
+
+  <script>
+    const TIER_LABELS = {
+      DirectRadio: 'Tier 1 · BLE + Wi-Fi Direct / AWDL',
+      LocalLanQuic: 'Tier 2 · mDNS Local LAN QUIC',
+      InternetP2pQuic: 'Tier 3 · STUN/ICE P2P Hole-Punch',
+      EncryptedRelay: 'Tier 4 · Blind E2E Encrypted Relay',
+      OfflineCached: 'Offline Mode · Predictive Ghost Cache'
+    };
+
+    function renderQr(seed) {
+      const box = document.getElementById('qrVisual');
+      box.innerHTML = '';
+      for (let i = 0; i < 81; i++) {
+        const ch = seed.charCodeAt(i % seed.length) || 65;
+        const on = ((ch * (i + 7)) % 3) !== 0 || (i < 9 && i % 2 === 0);
+        const cell = document.createElement('div');
+        cell.className = 'qr-cell';
+        cell.style.background = on ? '#0B132B' : '#FFFFFF';
+        box.appendChild(cell);
+      }
+    }
+
+    async function refresh() {
+      const data = await (await fetch('/api/status')).json();
+      document.getElementById('fpBadge').textContent = `FP: ${data.fingerprint}`;
+      document.getElementById('mountTitle').textContent = data.mount.mount_name;
+      document.getElementById('adapterBadge').textContent = data.mount.adapter;
+      document.getElementById('mountCmd').textContent = `net use Z: ${data.mount.webdav_endpoint}`;
+      document.getElementById('migrationsBadge').textContent = `Migrations: ${data.transport.migrations}`;
+      document.getElementById('transportPill').textContent = `● ${TIER_LABELS[data.transport.active_tier] || data.transport.active_tier}`;
+      document.getElementById('bioBtn').textContent = data.biometricLocked ? '🔐 Biometric Gate: LOCKED' : '🔓 Biometric Gate: Unlocked';
+      renderQr(data.pairingTicket.signature_b64 || 'BLUEINK');
+
+      document.getElementById('transportList').innerHTML = data.transport.candidates.map(c => `
+        <div class="row" style="${c.tier === data.transport.active_tier ? 'border-color:#10B981;background:rgba(16,185,129,0.09);' : ''}">
+          <div>
+            <div style="font-size:13.5px;font-weight:700;">${TIER_LABELS[c.tier] || c.tier}</div>
+            <div class="mono" style="font-size:11.5px;color:var(--muted);">${c.endpoint} · ${c.rtt_ms}ms · ${c.est_mbps} Mbps</div>
+          </div>
+          <button class="btn" onclick="toggleTier('${c.tier}', ${!c.available})">${c.available ? 'Active ✓' : 'Enable'}</button>
+        </div>
+      `).join('');
+
+      document.getElementById('peersList').innerHTML = data.peers.map(p => `
+        <div class="row">
+          <div>
+            <div style="font-size:13.5px;font-weight:700;">${p.device_name}</div>
+            <div class="mono" style="font-size:11px;color:var(--muted);">ID ${p.device_id} · ${p.lan_hint}</div>
+          </div>
+          <span class="pill pill-green">${p.biometric_required ? 'Biometric Lock' : 'Auto-Connect'}</span>
+        </div>
+      `).join('');
+
+      document.getElementById('filesList').innerHTML = data.files.slice(0, 12).map(f => `
+        <div class="row" style="padding:8px 11px;">
+          <div style="min-width:0;">
+            <div class="mono" style="font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${f.is_dir ? '📁 ' : '📄 '}${f.relative_path}</div>
+            <div class="mono" style="font-size:10.5px;color:var(--muted);">${f.is_dir ? 'Directory' : `${f.size_bytes.toLocaleString()} B · BLAKE3 ${f.blake3_preview}`}</div>
+          </div>
+          <span class="pill ${f.hydration === 'HydratedOfflineReady' ? 'pill-green' : 'pill-blue'}" style="font-size:10px;">
+            ${f.hydration === 'HydratedOfflineReady' ? 'Offline Ready' : '0B Placeholder'}
+          </span>
+        </div>
+      `).join('');
+
+      const crdtEntries = Object.entries(data.crdt.entries || {});
+      document.getElementById('crdtBox').innerHTML = crdtEntries.map(([k, rec]) => `
+        <div style="display:flex;justify-content:space-between;gap:8px;font-size:12px;">
+          <span class="mono" style="color:#38BDF8;">${k}</span>
+          <span class="mono" style="color:var(--muted);">${rec.value}</span>
+        </div>
+      `).join('');
+
+      const cf = data.conflictExample;
+      document.getElementById('conflictBox').innerHTML = `
+        <div>
+          <div style="font-size:12.5px;font-weight:700;color:#FBBF24;">Concurrent Binary Edit Preserved (Zero Data Loss)</div>
+          <div class="mono" style="font-size:11.5px;margin-top:3px;">${cf.primary_path}  ↔  ${cf.preserved_sibling_path}</div>
+        </div>
+        <span class="pill pill-amber">Both Kept</span>
+      `;
+    }
+
+    async function toggleTier(tier, available) {
+      await fetch('/api/transport/toggle', { method: 'POST', body: JSON.stringify({ tier, available }) });
+      refresh();
+    }
+    async function toggleBiometric() {
+      await fetch('/api/biometric/toggle', { method: 'POST' });
+      refresh();
+    }
+    async function updateCap(gb) {
+      document.getElementById('capLabel').textContent = `${gb} GB Cap`;
+      await fetch('/api/cache/cap', { method: 'POST', body: JSON.stringify({ capGb: Number(gb) }) });
+    }
+    refresh();
+  </script>
+</body>
+</html>

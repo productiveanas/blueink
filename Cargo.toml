@@ -1,0 +1,12 @@
+[workspace]
+members = [
+    "crates/blueink-core",
+    "crates/blueink-daemon",
+    "crates/blueink-wasm",
+]
+resolver = "2"
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"

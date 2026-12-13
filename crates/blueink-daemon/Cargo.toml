@@ -1,0 +1,15 @@
+[package]
+name = "blueink-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BlueInk background daemon, CLI, WebDAV Ghost Drive mount & Desktop/Web-Guest Control Center."
+
+[[bin]]
+name = "blueink"
+path = "src/main.rs"
+
+[dependencies]
+blueink-core = { path = "../blueink-core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
