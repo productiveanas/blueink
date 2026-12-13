@@ -59,6 +59,7 @@ dependencies = [
 name = "blueink-daemon"
 version = "1.0.0"
 dependencies = [
+ "blake3",
  "blueink-core",
  "serde",
  "serde_json",

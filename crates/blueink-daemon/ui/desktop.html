@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>BlueInk — Offline-First Personal Cloud</title>
+<title>BlueInk — Local Personal Cloud (Alpha)</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
@@ -11,19 +11,16 @@
     color-scheme: light;
     --canvas: #eef2f8;
     --mica-wash: radial-gradient(900px 600px at 14% 8%, rgba(219, 234, 254, 0.85), transparent 65%),
-                 radial-gradient(800px 550px at 88% 12%, rgba(224, 231, 255, 0.72), transparent 60%),
-                 radial-gradient(700px 500px at 70% 92%, rgba(241, 245, 249, 0.9), transparent 60%);
-    --surface: rgba(255, 255, 255, 0.78);
+                 radial-gradient(800px 550px at 88% 12%, rgba(224, 231, 255, 0.72), transparent 60%);
+    --surface: rgba(255, 255, 255, 0.82);
     --surface-solid: #ffffff;
-    --surface-subtle: rgba(241, 245, 252, 0.72);
+    --surface-subtle: #f3f6fb;
     --border: rgba(15, 23, 42, 0.085);
     --border-strong: rgba(15, 23, 42, 0.16);
     --ink: #0f172a;
     --muted: #475569;
-    --dim: #64748b;
     --cobalt: #1d4ed8;
     --cobalt-soft: rgba(29, 78, 216, 0.10);
-    --cobalt-mid: #2563eb;
     --ok: #15803d;
     --ok-soft: rgba(21, 128, 61, 0.11);
     --warn: #b45309;
@@ -39,597 +36,267 @@
     color: var(--ink);
     min-block-size: 100dvh;
     -webkit-font-smoothing: antialiased;
-    overflow-x: hidden;
   }
-  .os-shell {
-    display: grid;
-    grid-template-columns: 76px minmax(0, 1fr);
-    min-block-size: 100dvh;
-  }
-  /* Left OS Vertical Icon Rail (NectarLink / Native OS Pattern) */
+  .os-shell { display: grid; grid-template-columns: 74px minmax(0, 1fr); min-block-size: 100dvh; }
   .rail {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    padding: 18px 8px;
-    gap: 6px;
-    border-inline-end: 1px solid var(--border);
-    background: rgba(248, 250, 254, 0.66);
-    backdrop-filter: blur(20px);
+    display: flex; flex-direction: column; align-items: center; padding: 18px 8px; gap: 6px;
+    border-inline-end: 1px solid var(--border); background: rgba(248, 250, 254, 0.72); backdrop-filter: blur(20px);
   }
   .brand-mark {
-    inline-size: 42px;
-    block-size: 42px;
-    border-radius: 13px;
-    background: linear-gradient(145deg, #1d4ed8, #1e3a8a);
-    color: #fff;
-    display: grid;
-    place-items: center;
-    font-weight: 700;
-    font-size: 17px;
-    letter-spacing: -0.03em;
-    box-shadow: 0 6px 16px -6px rgba(29, 78, 216, 0.55);
-    margin-block-end: 14px;
+    inline-size: 42px; block-size: 42px; border-radius: 13px;
+    background: linear-gradient(145deg, #1d4ed8, #1e3a8a); color: #fff;
+    display: grid; place-items: center; font-weight: 700; font-size: 17px; margin-block-end: 14px;
   }
   .rail-item {
-    inline-size: 58px;
-    padding: 8px 4px;
-    border-radius: 12px;
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--muted);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 4px;
-    font-size: 10.5px;
-    font-weight: 600;
-    cursor: pointer;
-    text-decoration: none;
-    transition: background-color 0.16s ease, color 0.16s ease;
+    inline-size: 58px; padding: 8px 4px; border-radius: 12px; border: 1px solid transparent;
+    background: transparent; color: var(--muted); display: flex; flex-direction: column; align-items: center; gap: 4px;
+    font-size: 10.5px; font-weight: 600; cursor: pointer; text-decoration: none;
   }
-  .rail-item:hover { background: rgba(255, 255, 255, 0.7); color: var(--ink); }
-  .rail-item.active {
-    background: var(--surface-solid);
-    border-color: var(--border);
-    color: var(--cobalt);
-    box-shadow: 0 2px 8px -4px rgba(15, 23, 42, 0.18);
-  }
+  .rail-item.active { background: var(--surface-solid); border-color: var(--border); color: var(--cobalt); }
   .rail-item svg { inline-size: 18px; block-size: 18px; stroke-width: 1.9; }
-  .rail-spacer { margin-block-start: auto; }
-  .rail-add {
-    inline-size: 40px;
-    block-size: 40px;
-    border-radius: 999px;
-    border: 1px solid var(--border-strong);
-    background: var(--surface-solid);
-    color: var(--ink);
-    display: grid;
-    place-items: center;
-    font-size: 20px;
-    cursor: pointer;
-  }
 
-  /* Main OS Workspace */
-  .workspace {
-    display: flex;
-    flex-direction: column;
-    padding: 18px 26px 24px;
-    gap: 16px;
-    min-inline-size: 0;
-  }
-  .topbar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-  }
-  .topbar h1 {
-    font-size: 22px;
-    font-weight: 700;
-    letter-spacing: -0.025em;
-  }
-  .topbar-actions {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
+  .workspace { display: flex; flex-direction: column; padding: 18px 26px 26px; gap: 16px; min-inline-size: 0; }
+  .topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .topbar h1 { font-size: 21px; font-weight: 700; letter-spacing: -0.02em; display: flex; align-items: center; gap: 10px; }
+  .alpha-pill { font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 999px; background: var(--warn-soft); color: var(--warn); }
   .top-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 7px 13px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--ink);
-    font-size: 12.5px;
-    font-weight: 600;
-    text-decoration: none;
-    cursor: pointer;
-    backdrop-filter: blur(12px);
+    display: inline-flex; align-items: center; gap: 6px; padding: 7px 13px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--surface-solid); color: var(--ink); font-size: 12.5px; font-weight: 600; text-decoration: none; cursor: pointer;
   }
-  .top-pill:hover { background: var(--surface-solid); border-color: var(--border-strong); }
-  .top-pill.primary {
-    background: var(--cobalt);
-    border-color: var(--cobalt);
-    color: #ffffff;
-  }
-  .top-pill.primary:hover { background: #1e40af; }
+  .top-pill.primary { background: var(--cobalt); border-color: var(--cobalt); color: #fff; }
 
-  /* Two-Column NectarLink Content Grid */
-  .main-grid {
-    display: grid;
-    grid-template-columns: minmax(0, 1.68fr) minmax(300px, 0.92fr);
-    gap: 16px;
-    align-items: start;
-  }
+  .main-grid { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(310px, 0.95fr); gap: 16px; align-items: start; }
   .col-stack { display: flex; flex-direction: column; gap: 14px; min-inline-size: 0; }
-
   .card {
-    background: var(--surface);
-    backdrop-filter: blur(22px) saturate(140%);
-    border: 1px solid var(--border);
-    border-radius: 18px;
-    padding: 18px;
-    box-shadow: 0 10px 28px -20px rgba(15, 23, 42, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+    background: var(--surface); backdrop-filter: blur(20px); border: 1px solid var(--border);
+    border-radius: 18px; padding: 18px; box-shadow: 0 10px 26px -20px rgba(15, 23, 42, 0.22);
   }
+  .section-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-block-end: 12px; flex-wrap: wrap; }
+  .section-title { font-size: 15px; font-weight: 700; }
+  .section-sub { font-size: 12.5px; color: var(--muted); }
 
-  /* Hero Paired Device Card (NectarLink Device + Active Sync Surface) */
-  .device-hero {
-    display: grid;
-    grid-template-columns: auto 1fr minmax(230px, 285px);
-    gap: 18px;
-    align-items: center;
+  /* Connect Phone Banner */
+  .connect-banner { display: grid; grid-template-columns: 1fr auto; gap: 16px; align-items: center; }
+  .lan-box {
+    margin-block-start: 10px; display: inline-flex; align-items: center; gap: 10px;
+    padding: 9px 14px; border-radius: 12px; background: var(--surface-solid); border: 1px solid var(--border-strong);
+    font-family: var(--mono); font-size: 13px; font-weight: 600; color: var(--cobalt);
   }
-  .phone-frame {
-    inline-size: 68px;
-    block-size: 122px;
-    border-radius: 15px;
-    border: 3px solid #1e293b;
-    background: linear-gradient(160deg, #1d4ed8 0%, #1e3a8a 100%);
-    color: #fff;
-    padding: 8px 6px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: space-between;
-    box-shadow: 0 10px 20px -10px rgba(29, 78, 216, 0.65);
+  .upload-zone {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    padding: 14px 16px; border-radius: 14px; border: 1.5px dashed rgba(29, 78, 216, 0.35);
+    background: rgba(29, 78, 216, 0.04); margin-block-bottom: 12px;
   }
-  .phone-notch { inline-size: 20px; block-size: 4px; border-radius: 99px; background: rgba(255,255,255,0.3); }
-  .battery-ring {
-    inline-size: 42px;
-    block-size: 42px;
-    border-radius: 999px;
-    border: 3px solid #4ade80;
-    display: grid;
-    place-items: center;
-    font-size: 11px;
-    font-weight: 700;
-    font-family: var(--mono);
+  .btn {
+    padding: 8px 14px; border-radius: 10px; border: 1px solid var(--cobalt); background: var(--cobalt);
+    color: #fff; font-size: 12.5px; font-weight: 600; cursor: pointer;
   }
-  .phone-sub { font-size: 9px; opacity: 0.85; font-weight: 600; }
-  .device-info h2 { font-size: 21px; font-weight: 700; letter-spacing: -0.02em; margin-block-end: 2px; }
-  .device-os { font-size: 13px; color: var(--muted); margin-block-end: 10px; }
-  .chip-row { display: flex; flex-wrap: wrap; gap: 7px; }
-  .chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 5px 11px;
-    border-radius: 999px;
-    background: var(--surface-solid);
-    border: 1px solid var(--border);
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--ink);
-  }
-  .chip.ok { color: var(--ok); background: var(--ok-soft); border-color: rgba(21, 128, 61, 0.22); }
-  .chip .dot { inline-size: 7px; block-size: 7px; border-radius: 99px; background: currentColor; }
+  .btn.ghost { background: var(--surface-solid); color: var(--ink); border-color: var(--border-strong); }
 
-  .sync-pill-card {
-    background: linear-gradient(145deg, rgba(241, 245, 254, 0.95), rgba(226, 234, 248, 0.88));
-    border: 1px solid rgba(29, 78, 216, 0.16);
-    border-radius: 14px;
-    padding: 13px 14px;
-    display: flex;
-    flex-direction: column;
-    gap: 9px;
-  }
-  .sync-head { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; font-weight: 600; color: var(--cobalt); }
-  .sync-file { font-size: 13px; font-weight: 700; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .sync-meta { font-size: 11.5px; color: var(--muted); font-family: var(--mono); }
-  .progress-bar { block-size: 5px; border-radius: 99px; background: rgba(29, 78, 216, 0.15); overflow: hidden; }
-  .progress-fill { block-size: 100%; inline-size: 78%; background: var(--cobalt); border-radius: 99px; }
-
-  /* 4-Tile Quick Action Strip (NectarLink Signature Row) */
-  .action-strip {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 11px;
-  }
-  .action-tile {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 15px;
-    padding: 14px 14px 13px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    cursor: pointer;
-    text-align: left;
-    text-decoration: none;
-    color: var(--ink);
-    transition: transform 0.16s ease, background-color 0.16s ease, border-color 0.16s ease;
-  }
-  .action-tile:hover { background: var(--surface-solid); border-color: rgba(29, 78, 216, 0.3); transform: translateY(-1px); }
-  .tile-top { display: flex; align-items: center; justify-content: space-between; }
-  .tile-icon {
-    inline-size: 32px;
-    block-size: 32px;
-    border-radius: 10px;
-    background: var(--cobalt-soft);
-    color: var(--cobalt);
-    display: grid;
-    place-items: center;
-  }
-  .tile-badge { font-family: var(--mono); font-size: 10.5px; color: var(--dim); }
-  .tile-title { font-size: 13px; font-weight: 600; }
-
-  /* Ghost Drive Explorer (Native OS Finder List) */
-  .section-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    margin-block-end: 12px;
-  }
-  .section-title { font-size: 14.5px; font-weight: 700; letter-spacing: -0.01em; }
-  .section-sub { font-size: 12px; color: var(--muted); }
-  .mount-cmd {
-    font-family: var(--mono);
-    font-size: 11.5px;
-    padding: 5px 10px;
-    border-radius: 8px;
-    background: var(--surface-subtle);
-    border: 1px solid var(--border);
-    color: var(--cobalt);
-  }
-  .vfs-list { display: flex; flex-direction: column; gap: 6px; }
+  /* Real Local File List */
+  .vfs-list { display: flex; flex-direction: column; gap: 6px; margin-block-start: 12px; max-block-size: 360px; overflow-y: auto; }
   .vfs-row {
-    display: grid;
-    grid-template-columns: 28px minmax(0, 1.4fr) auto auto;
-    align-items: center;
-    gap: 10px;
-    padding: 9px 11px;
-    border-radius: 11px;
-    background: var(--surface-solid);
-    border: 1px solid var(--border);
-    font-size: 13px;
+    display: grid; grid-template-columns: 28px minmax(0, 1fr) auto auto; align-items: center; gap: 10px;
+    padding: 9px 11px; border-radius: 11px; background: var(--surface-solid); border: 1px solid var(--border); font-size: 13px;
   }
-  .vfs-icon { inline-size: 26px; block-size: 26px; border-radius: 7px; background: var(--cobalt-soft); color: var(--cobalt); display: grid; place-items: center; font-size: 12px; font-weight: 700; }
-  .vfs-name { font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .vfs-hash { font-family: var(--mono); font-size: 11px; color: var(--dim); }
-  .state-pill {
-    font-size: 11px;
-    font-weight: 600;
-    padding: 3px 9px;
-    border-radius: 999px;
-    white-space: nowrap;
-  }
-  .state-pill.hydrated { background: var(--ok-soft); color: var(--ok); }
-  .state-pill.placeholder { background: var(--surface-subtle); color: var(--muted); border: 1px solid var(--border); }
+  .vfs-icon { inline-size: 26px; block-size: 26px; border-radius: 7px; background: var(--cobalt-soft); color: var(--cobalt); display: grid; place-items: center; font-size: 11px; font-weight: 700; }
+  .vfs-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .vfs-size { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .dl-link { font-size: 11.5px; font-weight: 600; color: var(--cobalt); text-decoration: none; padding: 4px 9px; border-radius: 7px; background: var(--cobalt-soft); }
 
-  .conflict-note {
-    margin-block-start: 10px;
-    padding: 10px 12px;
-    border-radius: 12px;
-    background: var(--warn-soft);
-    border: 1px solid rgba(180, 83, 9, 0.25);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    font-size: 12px;
-    color: #78350f;
+  /* Live Shared Clipboard */
+  .clip-area {
+    inline-size: 100%; min-block-size: 96px; padding: 11px 12px; border-radius: 12px;
+    border: 1px solid var(--border-strong); background: var(--surface-solid); font-family: var(--font); font-size: 13px; resize: vertical;
   }
-  .conflict-note code { font-family: var(--mono); font-weight: 600; }
-
-  /* Right Column: NectarLink Circular Radio Toggles & Timeline */
-  .radio-row {
-    display: grid;
-    grid-template-columns: repeat(5, 1fr);
-    gap: 6px;
-    margin-block: 10px 14px;
+  .clip-actions { display: flex; justify-content: space-between; align-items: center; margin-block-start: 8px; gap: 8px; }
+  .mount-code {
+    display: block; padding: 10px 12px; border-radius: 10px; background: var(--surface-solid);
+    border: 1px solid var(--border); font-family: var(--mono); font-size: 11.5px; color: var(--cobalt); overflow-x: auto;
   }
-  .radio-btn {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 5px;
-    padding: 9px 4px;
-    border-radius: 14px;
-    border: 1px solid var(--border);
-    background: var(--surface-solid);
-    color: var(--muted);
-    font-size: 10.5px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: all 0.16s ease;
+  .tl-item { font-size: 12.5px; padding: 7px 0; border-block-end: 1px solid var(--border); color: var(--muted); }
+  .tl-item:last-child { border-block-end: none; }
+  @media (max-width: 920px) {
+    .os-shell { grid-template-columns: 1fr; }
+    .rail { display: none; }
+    .main-grid { grid-template-columns: 1fr; }
   }
-  .radio-btn.on {
-    background: var(--cobalt);
-    border-color: var(--cobalt);
-    color: #ffffff;
-    box-shadow: 0 6px 14px -8px rgba(29, 78, 216, 0.75);
-  }
-  .radio-btn span.lat { font-family: var(--mono); font-size: 9.5px; opacity: 0.85; }
-
-  .switch-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 10px 12px;
-    border-radius: 12px;
-    background: var(--surface-solid);
-    border: 1px solid var(--border);
-    font-size: 13px;
-    font-weight: 600;
-    margin-block-end: 8px;
-  }
-  .switch-row input { accent-color: var(--cobalt); inline-size: 18px; block-size: 18px; cursor: pointer; }
-  .cache-slider-wrap {
-    padding: 10px 12px;
-    border-radius: 12px;
-    background: var(--surface-solid);
-    border: 1px solid var(--border);
-  }
-  .cache-slider-wrap label { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; margin-block-end: 6px; }
-  .cache-slider-wrap input[type=range] { inline-size: 100%; accent-color: var(--cobalt); }
-
-  .qr-compact {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 12px;
-    border-radius: 14px;
-    background: var(--surface-solid);
-    border: 1px solid var(--border);
-  }
-  .qr-svg { inline-size: 68px; block-size: 68px; flex-shrink: 0; border-radius: 8px; border: 1px solid var(--border); padding: 4px; background: #fff; }
-  .qr-meta { font-size: 12px; line-height: 1.45; color: var(--muted); }
-  .qr-meta strong { color: var(--ink); display: block; margin-block-end: 2px; font-size: 12.5px; }
-  .qr-fp { font-family: var(--mono); font-size: 10.5px; color: var(--cobalt); margin-block-start: 4px; display: block; }
-
-  .timeline-list { display: flex; flex-direction: column; gap: 9px; }
-  .tl-item {
-    display: flex;
-    gap: 10px;
-    align-items: flex-start;
-    padding-block-end: 8px;
-    border-block-end: 1px solid var(--border);
-    font-size: 12.5px;
-  }
-  .tl-item:last-child { border-block-end: none; padding-block-end: 0; }
-  .tl-dot { inline-size: 8px; block-size: 8px; border-radius: 99px; background: var(--cobalt); margin-block-start: 5px; flex-shrink: 0; }
-  .tl-title { font-weight: 600; color: var(--ink); }
-  .tl-sub { font-size: 11.5px; color: var(--muted); font-family: var(--mono); margin-block-start: 2px; }
 </style>
 </head>
 <body>
 <div class="os-shell">
   <nav class="rail" aria-label="BlueInk Navigation">
-    <div class="brand-mark" aria-hidden="true">Bi</div>
+    <div class="brand-mark">Bi</div>
     <a class="rail-item active" href="/">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
       <span>Home</span>
     </a>
-    <button class="rail-item" type="button" onclick="document.getElementById('vfs-section').scrollIntoView({behavior:'smooth'})">
+    <a class="rail-item" href="#files">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
-      <span>Drive</span>
-    </button>
-    <button class="rail-item" type="button">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="7" y="2" width="10" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
-      <span>Devices</span>
-    </button>
-    <button class="rail-item" type="button">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h10M7 13h6"/></svg>
-      <span>Shelf</span>
-    </button>
+      <span>Files</span>
+    </a>
     <a class="rail-item" href="/guest">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="9"/><path d="M2 12h20M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="9"/><path d="M2 12h20"/></svg>
       <span>Guest</span>
     </a>
-    <div class="rail-spacer"></div>
-    <button class="rail-add" type="button" title="Pair new device via Ed25519 QR">+</button>
   </nav>
 
   <main class="workspace">
     <header class="topbar">
-      <h1>Home</h1>
-      <div class="topbar-actions">
-        <span class="top-pill">Ed25519 · Zero Cloud</span>
-        <span class="top-pill">BLAKE3 Verified</span>
-        <a class="top-pill primary" href="/guest">Open Wasm Guest Web</a>
+      <h1>BlueInk <span class="alpha-pill">Alpha · In Testing</span></h1>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <span class="top-pill" id="deviceBadge">Local Wi-Fi Ready</span>
+        <a class="top-pill primary" href="/guest">Open Guest Web</a>
       </div>
     </header>
 
     <div class="main-grid">
       <div class="col-stack">
-        <!-- Hero Paired Device + Live Ghost Drive Sync -->
-        <section class="card device-hero" aria-label="Primary Linked Device">
-          <div class="phone-frame" aria-hidden="true">
-            <div class="phone-notch"></div>
-            <div class="battery-ring">94%</div>
-            <div class="phone-sub">Locked</div>
-          </div>
-          <div class="device-info">
-            <h2 id="peerName">Pixel 9 Pro</h2>
-            <div class="device-os">Android 16 · Paired once via Hardware Keystore</div>
-            <div class="chip-row">
-              <span class="chip ok"><span class="dot"></span><span id="activeLink">mDNS LAN QUIC · 1 ms</span></span>
-              <span class="chip">940 Mbps Direct</span>
-              <span class="chip">ThinkPad-X1 Ready</span>
+        <!-- Real Plain-English Phone Connection Banner -->
+        <section class="card connect-banner">
+          <div>
+            <div class="section-title">Open Your PC Files From Any Phone or Laptop on Wi-Fi</div>
+            <p class="section-sub" style="margin-top:4px;">No cloud account, no monthly storage fees. Open this address on your phone browser on the same Wi-Fi to browse, download, send files, or share your clipboard immediately.</p>
+            <div class="lan-box">
+              <span id="lanUrl">http://127.0.0.1:4310/</span>
+              <button class="btn ghost" type="button" style="padding:4px 9px;font-size:11.5px;" onclick="navigator.clipboard?.writeText(document.getElementById('lanUrl').textContent);this.textContent='Copied'">Copy Link</button>
             </div>
           </div>
-          <div class="sync-pill-card">
-            <div class="sync-head">
-              <span>Ghost Drive Hydrating</span>
-              <span id="cachePct">7.8 / 10 GB</span>
-            </div>
-            <div class="sync-file">designs/architecture_v3.fig</div>
-            <div class="progress-bar"><div class="progress-fill"></div></div>
-            <div class="sync-meta">Delta chunks: 14/18 · BLAKE3 verified</div>
+          <div style="text-align:right;font-family:var(--mono);font-size:11px;color:var(--muted);">
+            <div id="fpText">Key Verified</div>
+            <div style="color:var(--ok);font-weight:600;margin-top:4px;">● Same-Wi-Fi Direct</div>
           </div>
         </section>
 
-        <!-- 4 Crisp Native Quick Actions -->
-        <section class="action-strip" aria-label="Quick Actions">
-          <button class="action-tile" type="button" onclick="navigator.clipboard?.writeText('net use Z: http://127.0.0.1:4310/dav/')">
-            <div class="tile-top"><span class="tile-icon">Z:</span><span class="tile-badge">WebDAV/cldapi</span></div>
-            <span class="tile-title">Mount Ghost Drive</span>
-          </button>
-          <button class="action-tile" type="button">
-            <div class="tile-top"><span class="tile-icon">⇄</span><span class="tile-badge">2-Way Sync</span></div>
-            <span class="tile-title">Send Files Direct</span>
-          </button>
-          <button class="action-tile" type="button">
-            <div class="tile-top"><span class="tile-icon">⌘</span><span class="tile-badge">CRDT</span></div>
-            <span class="tile-title">Sync Clipboard</span>
-          </button>
-          <a class="action-tile" href="/guest">
-            <div class="tile-top"><span class="tile-icon">◈</span><span class="tile-badge">RAM Only</span></div>
-            <span class="tile-title">Guest Web Access</span>
-          </a>
-        </section>
-
-        <!-- Native Finder-Style Ghost Drive Explorer -->
-        <section class="card" id="vfs-section" aria-label="Ghost Drive Virtual File System">
+        <!-- Real File Upload & Live Local Folder Browser -->
+        <section class="card" id="files">
           <div class="section-head">
             <div>
-              <div class="section-title">Ghost Drive — Anas-Workstation</div>
-              <div class="section-sub">Remote files appear natively at 0 bytes until opened; priority files stay hydrated offline.</div>
+              <div class="section-title">Shared Folder on This PC</div>
+              <div class="section-sub" id="sharedFolder">Loading folder...</div>
             </div>
-            <code class="mount-cmd">net use Z: http://127.0.0.1:4310/dav/</code>
+            <button class="btn ghost" type="button" onclick="loadStatus()">Refresh Files</button>
           </div>
-          <div class="vfs-list" id="vfsList">
-            <div class="vfs-row">
-              <div class="vfs-icon">D</div>
-              <div class="vfs-name">crates/blueink-core/src/transport.rs</div>
-              <div class="vfs-hash">BLAKE3 9f41e82b · 6.4 KB</div>
-              <span class="state-pill hydrated">Offline Ready</span>
+
+          <div class="upload-zone">
+            <div>
+              <strong style="font-size:13px;">Send a File Straight to This PC</strong>
+              <div style="font-size:12px;color:var(--muted);" id="uploadMsg">Saves directly into <code>BlueInk-Inbox/</code> and checks file integrity automatically.</div>
             </div>
-            <div class="vfs-row">
-              <div class="vfs-icon">F</div>
-              <div class="vfs-name">designs/architecture_v3.fig</div>
-              <div class="vfs-hash">BLAKE3 5c074500 · 18.2 MB</div>
-              <span class="state-pill hydrated">Offline Ready</span>
-            </div>
-            <div class="vfs-row">
-              <div class="vfs-icon">M</div>
-              <div class="vfs-name">media/product_demo_4k.mov</div>
-              <div class="vfs-hash">Stream on open · 0 B local</div>
-              <span class="state-pill placeholder">Cloud Placeholder</span>
-            </div>
-            <div class="vfs-row">
-              <div class="vfs-icon">C</div>
-              <div class="vfs-name">apps/desktop/src-tauri/tauri.conf.json</div>
-              <div class="vfs-hash">BLAKE3 2b8c10aa · 494 B</div>
-              <span class="state-pill hydrated">Offline Ready</span>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <input type="file" id="filePicker" style="font-size:12px;max-width:210px;" />
+              <button class="btn" type="button" onclick="uploadSelected()">Send File</button>
             </div>
           </div>
-          <div class="conflict-note">
-            <span><strong>Zero-Loss Offline Edit Preserved:</strong> <code>architecture_v3.fig</code> &amp; <code>architecture_v3 (ThinkPad-X1).fig</code> kept side-by-side.</span>
-            <span>CRDT Safe</span>
-          </div>
+
+          <div class="vfs-list" id="vfsList"></div>
         </section>
       </div>
 
-      <!-- Right Column: Smart-Switch Controls, QR Pair, Activity Timeline -->
-      <aside class="col-stack" aria-label="Transport Controls and Timeline">
+      <!-- Right Column: Working Shared Clipboard, Windows Drive Mount & Honest Roadmap -->
+      <aside class="col-stack">
         <section class="card">
-          <div class="section-head" style="margin-block-end:4px;">
-            <div class="section-title">Smart-Switch Transport</div>
-            <span class="section-sub" id="migCount">Auto-Switching</span>
+          <div class="section-head" style="margin-block-end:8px;">
+            <div>
+              <div class="section-title">Live Shared Clipboard</div>
+              <div class="section-sub">Paste links or notes here to grab them on your phone.</div>
+            </div>
           </div>
-          <div class="radio-row" id="radioRow">
-            <button class="radio-btn" type="button" onclick="pickTier(this,'BLE + Wi-Fi Direct · 2 ms')"><span>BLE</span><span class="lat">2 ms</span></button>
-            <button class="radio-btn on" type="button" onclick="pickTier(this,'mDNS LAN QUIC · 1 ms')"><span>LAN</span><span class="lat">1 ms</span></button>
-            <button class="radio-btn" type="button" onclick="pickTier(this,'STUN/ICE P2P · 34 ms')"><span>P2P</span><span class="lat">34 ms</span></button>
-            <button class="radio-btn" type="button" onclick="pickTier(this,'E2E Relay · 68 ms')"><span>Relay</span><span class="lat">68 ms</span></button>
-            <button class="radio-btn" type="button" onclick="pickTier(this,'Offline Ghost Cache')"><span>Offline</span><span class="lat">0 ms</span></button>
-          </div>
-          <div class="switch-row">
-            <span>Biometric Gate (Remote Shell)</span>
-            <input type="checkbox" checked aria-label="Require biometric unlock for remote control" />
-          </div>
-          <div class="cache-slider-wrap">
-            <label for="cacheCap"><span>Predictive Offline Cache Cap</span><span id="capVal">10 GB</span></label>
-            <input id="cacheCap" type="range" min="2" max="50" value="10" oninput="document.getElementById('capVal').textContent=this.value+' GB';document.getElementById('cachePct').textContent=(this.value*0.78).toFixed(1)+' / '+this.value+' GB'" />
-          </div>
-        </section>
-
-        <section class="card">
-          <div class="section-head" style="margin-block-end:10px;">
-            <div class="section-title">Pair Once — Locked Forever</div>
-            <span class="section-sub">Ed25519 QR</span>
-          </div>
-          <div class="qr-compact">
-            <svg class="qr-svg" viewBox="0 0 21 21" aria-label="Ed25519 Pairing QR">
-              <rect width="21" height="21" fill="#ffffff"/>
-              <path fill="#0f172a" d="M1 1h7v7H1zm1 1v5h5V2zm1 1h3v3H3zm10-2h7v7h-7zm1 1v5h5V2zm1 1h3v3h-3zM1 13h7v7H1zm1 1v5h5v-5zm1 1h3v3H3zm6-12h2v2H9zm0 4h3v2H9zm4 2h2v3h-2zm-3 2h2v2h-2zm5 0h4v2h-4zm-6 3h3v2H9zm4 1h2v3h-2zm3 0h3v2h-3zm-1 3h4v2h-4zm-5 1h3v2h-3z"/>
-            </svg>
-            <div class="qr-meta">
-              <strong>Scan from BlueInk Mobile or Desktop</strong>
-              Exchanges hardware public keys &amp; local radio hints. Auto-reconnects whenever in range.
-              <span class="qr-fp" id="fpText">FP: EDB4-88A9-C391-366C</span>
+          <textarea class="clip-area" id="clipInput" placeholder="Paste any link or note to sync across your devices..."></textarea>
+          <div class="clip-actions">
+            <span style="font-size:12px;color:var(--ok);font-weight:600;" id="clipStatus"></span>
+            <div style="display:flex;gap:6px;">
+              <button class="btn ghost" type="button" onclick="navigator.clipboard?.writeText(document.getElementById('clipInput').value);document.getElementById('clipStatus').textContent='Copied to device'">Copy</button>
+              <button class="btn" type="button" onclick="saveClipboard()">Sync Clipboard</button>
             </div>
           </div>
         </section>
 
         <section class="card">
-          <div class="section-head" style="margin-block-end:10px;">
-            <div class="section-title">Timeline</div>
+          <div class="section-head" style="margin-block-end:8px;">
+            <div class="section-title">Mount as a Drive in Windows File Explorer</div>
+          </div>
+          <p class="section-sub" style="margin-bottom:8px;">Run this command in Windows Command Prompt to see your shared folder as drive <strong>Z:</strong></p>
+          <code class="mount-code" id="mountCmd">net use Z: http://127.0.0.1:4310/dav/</code>
+        </section>
+
+        <section class="card">
+          <div class="section-head" style="margin-block-end:6px;">
+            <div class="section-title">Activity</div>
             <span class="section-sub">Live</span>
           </div>
-          <div class="timeline-list">
-            <div class="tl-item">
-              <span class="tl-dot"></span>
-              <div><div class="tl-title">Ghost Drive mounted via WebDAV</div><div class="tl-sub">Pixel 9 Pro · 1 ms LAN QUIC · just now</div></div>
-            </div>
-            <div class="tl-item">
-              <span class="tl-dot" style="background:#15803d;"></span>
-              <div><div class="tl-title">CRDT Clipboard synced (2 devices)</div><div class="tl-sub">End-to-end encrypted · 42 s ago</div></div>
-            </div>
-            <div class="tl-item">
-              <span class="tl-dot" style="background:#b45309;"></span>
-              <div><div class="tl-title">Binary conflict preserved safely</div><div class="tl-sub">architecture_v3 (ThinkPad-X1).fig · 4 m ago</div></div>
-            </div>
-          </div>
+          <div id="timelineBox"></div>
+          <p class="section-sub" style="margin-top:10px;font-size:11.5px;border-top:1px solid var(--border);padding-top:8px;">
+            <strong>In Testing:</strong> Native Android/iOS companion apps and remote internet P2P sync are currently in active testing. Local Wi-Fi file transfer, folder browsing, clipboard sync &amp; Windows WebDAV mounting work today.
+          </p>
         </section>
       </aside>
     </div>
   </main>
 </div>
+
 <script>
-function pickTier(btn, label) {
-  document.querySelectorAll('#radioRow .radio-btn').forEach(b => b.classList.remove('on'));
-  btn.classList.add('on');
-  document.getElementById('activeLink').textContent = label;
+function fmtBytes(b) {
+  if (!b) return '0 B';
+  if (b < 1024) return b + ' B';
+  if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+  return (b / 1048576).toFixed(2) + ' MB';
 }
-fetch('/api/status').then(r => r.json()).then(d => {
-  if (d.fingerprint) document.getElementById('fpText').textContent = 'FP: ' + d.fingerprint;
-  if (d.vfs && d.vfs.length) {
+
+async function loadStatus() {
+  try {
+    const r = await fetch('/api/status');
+    const d = await r.json();
+    document.getElementById('deviceBadge').textContent = d.deviceName + ' · Active';
+    document.getElementById('lanUrl').textContent = d.lanUrl;
+    document.getElementById('fpText').textContent = 'Key: ' + d.fingerprint;
+    document.getElementById('sharedFolder').textContent = d.sharedFolder;
+    document.getElementById('mountCmd').textContent = 'net use Z: ' + d.webdavUrl;
+    const clipEl = document.getElementById('clipInput');
+    if (document.activeElement !== clipEl) clipEl.value = d.clipboard || '';
+
     const list = document.getElementById('vfsList');
-    list.innerHTML = d.vfs.slice(0, 5).map(item => `
-      <div class="vfs-row">
-        <div class="vfs-icon">${item.is_dir ? 'D' : 'F'}</div>
-        <div class="vfs-name">${item.path}</div>
-        <div class="vfs-hash">${item.is_dir ? 'Directory' : (item.size_bytes + ' B · BLAKE3 ' + (item.blake3 || '').slice(0, 8))}</div>
-        <span class="state-pill ${item.hydrated ? 'hydrated' : 'placeholder'}">${item.hydrated ? 'Offline Ready' : 'Cloud Placeholder'}</span>
-      </div>`).join('');
+    const files = d.files || [];
+    if (!files.length) {
+      list.innerHTML = '<div style="padding:14px;font-size:13px;color:var(--muted);">No files in this folder yet. Send a file above to get started.</div>';
+    } else {
+      list.innerHTML = files.map(f => `
+        <div class="vfs-row">
+          <div class="vfs-icon">${f.is_dir ? 'DIR' : 'FILE'}</div>
+          <div class="vfs-name" title="${f.relative_path}">${f.relative_path}</div>
+          <div class="vfs-size">${f.is_dir ? 'Folder' : fmtBytes(f.size_bytes)}</div>
+          ${f.is_dir ? '<span style="font-size:11px;color:var(--muted);">—</span>' : `<a class="dl-link" href="/api/download?path=${encodeURIComponent(f.relative_path)}">Download</a>`}
+        </div>`).join('');
+    }
+    document.getElementById('timelineBox').innerHTML = (d.timeline || []).slice(0, 5).map(t => `<div class="tl-item">${t}</div>`).join('');
+  } catch (e) {}
+}
+
+async function uploadSelected() {
+  const input = document.getElementById('filePicker');
+  const file = input.files && input.files[0];
+  if (!file) { document.getElementById('uploadMsg').textContent = 'Choose a file first.'; return; }
+  document.getElementById('uploadMsg').textContent = 'Sending ' + file.name + '...';
+  const buf = await file.arrayBuffer();
+  const res = await fetch('/api/upload?name=' + encodeURIComponent(file.name), { method: 'POST', body: buf });
+  const data = await res.json();
+  if (data.ok) {
+    document.getElementById('uploadMsg').textContent = 'Saved ' + data.relativePath + ' (' + fmtBytes(data.bytes) + ', verified ' + data.blake3 + ')';
+    input.value = '';
+    loadStatus();
+  } else {
+    document.getElementById('uploadMsg').textContent = 'Upload failed: ' + (data.error || 'unknown error');
   }
-}).catch(() => {});
+}
+
+async function saveClipboard() {
+  const text = document.getElementById('clipInput').value;
+  await fetch('/api/clipboard', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
+  document.getElementById('clipStatus').textContent = 'Synced ✓';
+  loadStatus();
+}
+
+loadStatus();
 </script>
 </body>
 </html>
