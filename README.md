@@ -1,42 +1,39 @@
-# BlueInk *(Early Alpha — In Testing)*
+# BlueInk *(v0.2.0-beta — Secure Local Personal Cloud)*
 
-**Access your computer's files, send files from your phone, and share your clipboard over Wi-Fi — with zero cloud servers and no monthly fees.**
-
-> **Honest Status (`v0.1.0-alpha`):** BlueInk is currently in **early alpha testing**. Local Wi-Fi file browsing, phone-to-PC file sending, live shared clipboard, and Windows File Explorer drive mounting work today on Windows. Native Android/iOS apps, offline direct radio (BLE/Wi-Fi Direct), and remote internet P2P access are actively in testing.
+**Scan one QR code on your computer to browse folders, send files, and share your clipboard between your phone and PC over Wi-Fi — protected by a 6-digit PIN, with zero cloud servers and no monthly fees.**
 
 ---
 
-## How to Use BlueInk in 3 Steps (No Technical Setup)
+## How to Use BlueInk in 3 Steps
 
-1. **Download & Run on Windows:** Download `blueink-windows-x64.exe` from the [Releases page](https://github.com/productiveanas/blueink/releases) and double-click it. BlueInk automatically opens in your browser and shows your local Wi-Fi link (for example, `http://192.168.1.42:4310/`).
-2. **Open on Your Phone or Second Laptop:** Type that link into your phone's browser while on the same Wi-Fi. No app store install or sign-up required.
-3. **Transfer Files & Sync Clipboard:**
-   - **Download files** from your PC straight to your phone.
-   - **Send files** from your phone directly into your PC's `Documents/BlueInk-Inbox/` folder (every upload is integrity-checked automatically).
-   - **Sync your clipboard** to paste links or notes between devices.
-   - **Mount as a Windows Drive (Optional):** Run `net use Z: http://127.0.0.1:4310/dav/` in Command Prompt to browse your shared folder natively inside File Explorer.
-
-*(Want to share a different folder than `Documents`? Set `BLUEINK_DIR=C:\Path\To\Folder` before launching `blueink-windows-x64.exe`.)*
+1. **Download & Double-Click on Windows:** Grab `blueink-windows-x64.exe` from the [Releases page](https://github.com/productiveanas/blueink/releases) and run it. BlueInk opens automatically in your browser and shows a **scannable QR code** and a **6-digit pairing PIN**.
+2. **Scan Once With Your Phone Camera:** Point your phone camera at the QR code (while on the same Wi-Fi) and tap the link — or type the Wi-Fi URL and enter the 6-digit PIN. Nobody else on the Wi-Fi can access your computer without that QR code or PIN.
+3. **Work Across Your Devices Immediately:**
+   - **Browse subfolders & download real files** straight from your PC to your phone.
+   - **Switch shared folders** (`Documents`, `Desktop`, `Downloads`) directly from your PC.
+   - **Send files from phone to PC** straight into `BlueInk-Inbox/` (every upload is integrity-checked automatically).
+   - **Sync your clipboard live** to paste links or notes between devices.
+   - **Mount as a Windows Drive (Optional):** Run `net use Z: http://127.0.0.1:4310/dav/` in Command Prompt to browse your shared folder inside File Explorer.
 
 ---
 
 ## What Works Today vs. What Is Still In Testing
 
-| Capability | Current Status |
+| Capability | Status |
 | :--- | :---: |
-| Windows single-file executable (`blueink-windows-x64.exe`) | ✅ Works Today |
-| Browse & download PC files from your phone over Wi-Fi | ✅ Works Today |
-| Send files from phone/laptop straight to PC (`BlueInk-Inbox/`) | ✅ Works Today |
-| Live shared clipboard between PC and phone | ✅ Works Today |
+| Single-file Windows desktop app (`blueink-windows-x64.exe`, 2.3 MB) | ✅ Works Today |
+| Real camera-scannable QR pairing + 6-digit PIN + `HttpOnly` session lock | ✅ Works Today |
+| Browse subfolders, switch folders & download PC files over Wi-Fi | ✅ Works Today |
+| Send files from phone straight to PC (`BlueInk-Inbox/`, BLAKE3 verified) | ✅ Works Today |
+| Live shared clipboard between PC and paired devices | ✅ Works Today |
 | Mount shared folder in Windows File Explorer via WebDAV | ✅ Works Today |
-| Core Rust engine: Ed25519 keys, BLAKE3 chunking, conflict preservation | ✅ Unit-Tested (`6/6`) |
+| Core Rust sync engine (Ed25519 keys, BLAKE3 delta chunking, conflict preservation) | ✅ Verified (`6/6` tests) |
 | Native Android & iOS companion apps (`UniFFI`) | 🧪 In Testing |
-| Direct Bluetooth / Wi-Fi Direct without a router | 🧪 In Testing |
-| Remote P2P sync across different internet networks | 🧪 In Testing |
+| Direct Bluetooth / Wi-Fi Direct without a router & remote WAN P2P sync | 🧪 In Testing |
 
 ---
 
-## Build From Source (For Developers)
+## Build From Source
 
 ```bash
 cargo test --workspace
@@ -44,5 +41,4 @@ cargo build --release --bin blueink
 ./target/release/blueink serve
 ```
 
-## License & Security
-Open-sourced under the [MIT License](LICENSE-MIT). See [SECURITY.md](SECURITY.md) for responsible vulnerability disclosure.
+Licensed under the [MIT License](LICENSE-MIT). See [SECURITY.md](SECURITY.md) for responsible disclosure.

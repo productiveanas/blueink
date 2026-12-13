@@ -1,12 +1,12 @@
-use blueink_core::{
-    CacheEntry, DeviceIdentity, GhostDriveMount, LinkCandidate, PredictiveCacheManager,
-    SmartSwitchRouter, TransportTier, TrustedPeerRegistry, WorkspaceCrdt,
-};
+use blueink_core::{DeviceIdentity, GhostDriveMount, WorkspaceCrdt};
+use qrcode::{render::svg, QrCode};
+use rand_core::{OsRng, RngCore};
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
-use std::path::PathBuf;
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -17,14 +17,13 @@ const GUEST_WEB_HTML: &str = include_str!("../ui/guest.html");
 
 struct DaemonState {
     identity: DeviceIdentity,
-    registry: TrustedPeerRegistry,
-    router: SmartSwitchRouter,
-    cache: PredictiveCacheManager,
     crdt: WorkspaceCrdt,
     mount: GhostDriveMount,
-    biometric_locked: bool,
     lan_ip: String,
     port: u16,
+    pair_pin: String,
+    pair_token: String,
+    sessions: HashSet<String>,
     clipboard: String,
     timeline: Vec<String>,
 }
@@ -34,6 +33,17 @@ fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+fn random_hex(bytes_len: usize) -> String {
+    let mut b = vec![0u8; bytes_len];
+    OsRng.fill_bytes(&mut b);
+    b.iter().map(|x| format!("{:02x}", x)).collect()
+}
+
+fn random_6_digit_pin() -> String {
+    let n = OsRng.next_u32() % 1_000_000;
+    format!("{:06}", n)
 }
 
 fn detect_lan_ip() -> String {
@@ -89,6 +99,13 @@ fn safe_filename(raw: &str) -> String {
     }
 }
 
+fn user_home_dir() -> PathBuf {
+    env::var("USERPROFILE")
+        .or_else(|_| env::var("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
 fn default_shared_dir() -> PathBuf {
     if let Ok(custom) = env::var("BLUEINK_DIR") {
         let p = PathBuf::from(custom);
@@ -96,13 +113,74 @@ fn default_shared_dir() -> PathBuf {
             return p;
         }
     }
-    if let Ok(home) = env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
-        let docs = PathBuf::from(&home).join("Documents");
-        if docs.is_dir() {
-            return docs;
-        }
+    let docs = user_home_dir().join("Documents");
+    if docs.is_dir() {
+        return docs;
     }
     env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn resolve_jailed_path(root: &Path, rel: &str) -> Option<PathBuf> {
+    let clean_rel = rel.trim().trim_start_matches(['/', '\\']);
+    if clean_rel.contains("..") {
+        return None;
+    }
+    let canon_root = fs::canonicalize(root).ok()?;
+    let candidate = if clean_rel.is_empty() {
+        canon_root.clone()
+    } else {
+        canon_root.join(clean_rel)
+    };
+    let canon_target = fs::canonicalize(&candidate).ok()?;
+    if canon_target.starts_with(&canon_root) {
+        Some(canon_target)
+    } else {
+        None
+    }
+}
+
+fn list_dir_entries(root: &Path, sub: &str) -> Vec<serde_json::Value> {
+    let Some(dir) = resolve_jailed_path(root, sub) else {
+        return vec![];
+    };
+    let Some(canon_root) = fs::canonicalize(root).ok() else {
+        return vec![];
+    };
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return vec![];
+    };
+    let mut items = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let rel = path
+            .strip_prefix(&canon_root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        items.push(serde_json::json!({
+            "name": name,
+            "relativePath": rel,
+            "isDir": meta.is_dir(),
+            "sizeBytes": if meta.is_dir() { 0 } else { meta.len() },
+        }));
+    }
+    items.sort_by(|a, b| {
+        let da = a["isDir"].as_bool().unwrap_or(false);
+        let db = b["isDir"].as_bool().unwrap_or(false);
+        db.cmp(&da).then_with(|| {
+            a["name"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .cmp(&b["name"].as_str().unwrap_or("").to_lowercase())
+        })
+    });
+    items.into_iter().take(120).collect()
 }
 
 fn build_initial_state(port: u16, root_dir: PathBuf) -> DaemonState {
@@ -111,50 +189,13 @@ fn build_initial_state(port: u16, root_dir: PathBuf) -> DaemonState {
         .or_else(|_| env::var("HOSTNAME"))
         .unwrap_or_else(|_| "My-PC".into());
     let identity = DeviceIdentity::generate(&host_name);
-    let registry = TrustedPeerRegistry::new();
-
-    let router = SmartSwitchRouter::new(vec![
-        LinkCandidate {
-            tier: TransportTier::DirectRadio,
-            endpoint: "ble+wifidirect://in-testing".into(),
-            rtt_ms: 2,
-            est_mbps: 420.0,
-            available: false,
-        },
-        LinkCandidate {
-            tier: TransportTier::LocalLanQuic,
-            endpoint: format!("http://{}:{}", lan_ip, port),
-            rtt_ms: 1,
-            est_mbps: 940.0,
-            available: true,
-        },
-        LinkCandidate {
-            tier: TransportTier::InternetP2pQuic,
-            endpoint: "p2p://in-testing".into(),
-            rtt_ms: 34,
-            est_mbps: 145.0,
-            available: false,
-        },
-        LinkCandidate {
-            tier: TransportTier::EncryptedRelay,
-            endpoint: "relay://in-testing".into(),
-            rtt_ms: 68,
-            est_mbps: 55.0,
-            available: false,
-        },
-    ]);
+    let pair_pin = env::var("BLUEINK_PIN")
+        .ok()
+        .filter(|s| s.len() == 6 && s.chars().all(|c| c.is_ascii_digit()))
+        .unwrap_or_else(random_6_digit_pin);
+    let pair_token = random_hex(16);
 
     let now = unix_now();
-    let mut cache = PredictiveCacheManager::new(10 * 1024 * 1024 * 1024);
-    cache.upsert(CacheEntry {
-        path: "BlueInk-Inbox".into(),
-        size_bytes: 0,
-        access_count: 10,
-        last_access_unix: now,
-        pinned: true,
-        hydrated: true,
-    });
-
     let initial_clip = format!("http://{}:{}/", lan_ip, port);
     let mut crdt = WorkspaceCrdt::new();
     crdt.set("clipboard", &initial_clip, now * 1000, &host_name);
@@ -167,23 +208,29 @@ fn build_initial_state(port: u16, root_dir: PathBuf) -> DaemonState {
 
     DaemonState {
         identity,
-        registry,
-        router,
-        cache,
         crdt,
         mount,
-        biometric_locked: false,
         lan_ip: lan_ip.clone(),
         port,
+        pair_pin,
+        pair_token,
+        sessions: HashSet::new(),
         clipboard: initial_clip,
         timeline: vec![format!(
-            "BlueInk listening on Wi-Fi at http://{}:{}/",
+            "BlueInk ready on Wi-Fi (http://{}:{}/) — protected by 6-digit PIN & QR pairing",
             lan_ip, port
         )],
     }
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+struct HttpReq {
+    method: String,
+    full_path: String,
+    cookie_header: String,
+    body: Vec<u8>,
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Option<HttpReq> {
     let mut raw = Vec::new();
     let mut chunk = [0u8; 8192];
     let mut header_end: Option<usize> = None;
@@ -200,8 +247,10 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)
                 header_end = Some(pos + 4);
                 let hdr_str = String::from_utf8_lossy(&raw[..pos]);
                 for line in hdr_str.lines() {
-                    if let Some(rest) = line.strip_prefix("Content-Length:").or_else(|| line.strip_prefix("content-length:")) {
-                        content_length = rest.trim().parse::<usize>().unwrap_or(0).min(25 * 1024 * 1024);
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_length = v.trim().parse::<usize>().unwrap_or(0).min(50 * 1024 * 1024);
+                        }
                     }
                 }
             }
@@ -211,25 +260,38 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)
                 break;
             }
         }
-        if raw.len() > 26 * 1024 * 1024 {
+        if raw.len() > 51 * 1024 * 1024 {
             return None;
         }
     }
 
     let end = header_end?;
     let hdr_str = String::from_utf8_lossy(&raw[..end - 4]);
-    let first = hdr_str.lines().next().unwrap_or("GET / HTTP/1.1");
+    let mut lines = hdr_str.lines();
+    let first = lines.next().unwrap_or("GET / HTTP/1.1");
     let mut parts = first.split_whitespace();
     let method = parts.next().unwrap_or("GET").to_string();
-    let path = parts.next().unwrap_or("/").to_string();
+    let full_path = parts.next().unwrap_or("/").to_string();
+    let mut cookie_header = String::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("cookie") {
+                cookie_header = v.trim().to_string();
+            }
+        }
+    }
     let body_end = (end + content_length).min(raw.len());
-    let body = raw[end..body_end].to_vec();
-    Some((method, path, body))
+    Some(HttpReq {
+        method,
+        full_path,
+        cookie_header,
+        body: raw[end..body_end].to_vec(),
+    })
 }
 
 fn write_http(mut stream: TcpStream, status: &str, content_type: &str, body: &[u8], extra_headers: &str) {
     let header = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS, PROPFIND\r\nAccess-Control-Allow-Headers: Content-Type, Depth, X-File-Name\r\nCache-Control: no-store\r\n{}Connection: close\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{}Connection: close\r\n\r\n",
         status,
         content_type,
         body.len(),
@@ -250,45 +312,177 @@ fn query_param(path: &str, key: &str) -> Option<String> {
     None
 }
 
-fn handle_client(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>) {
-    let Some((method, full_path, body_bytes)) = read_http_request(&mut stream) else {
+fn extract_session_cookie(cookie_hdr: &str) -> Option<String> {
+    for part in cookie_hdr.split(';') {
+        let trimmed = part.trim();
+        if let Some(val) = trimmed.strip_prefix("blueink_session=") {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+fn is_authorized(is_local: bool, cookie_hdr: &str, st: &DaemonState) -> bool {
+    if is_local {
+        return true;
+    }
+    extract_session_cookie(cookie_hdr)
+        .map(|tok| st.sessions.contains(&tok))
+        .unwrap_or(false)
+}
+
+fn handle_client(mut stream: TcpStream, peer: Option<SocketAddr>, state: Arc<Mutex<DaemonState>>) {
+    let Some(req) = read_http_request(&mut stream) else {
         return;
     };
-    let path_only = full_path.split('?').next().unwrap_or("/");
-    let body_str = String::from_utf8_lossy(&body_bytes);
+    let is_local = peer.map(|a| a.ip().is_loopback()).unwrap_or(false)
+        && env::var("BLUEINK_SIMULATE_REMOTE").is_err();
+    let path_only = req.full_path.split('?').next().unwrap_or("/");
+    let body_str = String::from_utf8_lossy(&req.body);
 
-    if method == "OPTIONS" {
+    if req.method == "OPTIONS" {
         write_http(stream, "204 No Content", "text/plain", b"", "DAV: 1\r\nAllow: OPTIONS, GET, HEAD, POST, PROPFIND\r\n");
         return;
     }
 
-    match (method.as_str(), path_only) {
-        ("GET", "/") | ("GET", "/desktop") => {
-            write_http(stream, "200 OK", "text/html; charset=utf-8", DESKTOP_UI_HTML.as_bytes(), "");
+    // One-tap QR code auto-pair link: /?pair=<pair_token> -> sets HttpOnly session cookie & redirects to /
+    if req.method == "GET" && path_only == "/" {
+        if let Some(tok) = query_param(&req.full_path, "pair") {
+            let mut st = state.lock().unwrap();
+            if tok == st.pair_token {
+                let sid = random_hex(24);
+                st.sessions.insert(sid.clone());
+                st.timeline.insert(0, "New phone/device paired via QR scan".into());
+                st.timeline.truncate(15);
+                let hdr = format!(
+                    "Set-Cookie: blueink_session={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000\r\nLocation: /\r\n",
+                    sid
+                );
+                write_http(stream, "302 Found", "text/plain", b"Paired", &hdr);
+                return;
+            }
         }
-        ("GET", "/guest") => {
-            write_http(stream, "200 OK", "text/html; charset=utf-8", GUEST_WEB_HTML.as_bytes(), "");
+        write_http(stream, "200 OK", "text/html; charset=utf-8", DESKTOP_UI_HTML.as_bytes(), "");
+        return;
+    }
+
+    if req.method == "GET" && path_only == "/guest" {
+        write_http(stream, "200 OK", "text/html; charset=utf-8", GUEST_WEB_HTML.as_bytes(), "");
+        return;
+    }
+
+    // 6-Digit PIN Pairing Endpoint (for remote devices on Wi-Fi)
+    if req.method == "POST" && path_only == "/api/pair" {
+        let v: serde_json::Value = serde_json::from_str(&body_str).unwrap_or_default();
+        let pin = v["pin"].as_str().unwrap_or("").trim();
+        let mut st = state.lock().unwrap();
+        if pin == st.pair_pin {
+            let sid = random_hex(24);
+            st.sessions.insert(sid.clone());
+            st.timeline.insert(0, "New device paired via 6-digit PIN".into());
+            st.timeline.truncate(15);
+            let hdr = format!(
+                "Set-Cookie: blueink_session={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000\r\n",
+                sid
+            );
+            write_http(stream, "200 OK", "application/json", br#"{"ok":true}"#, &hdr);
+        } else {
+            write_http(stream, "401 Unauthorized", "application/json", br#"{"ok":false,"error":"Incorrect 6-digit pairing PIN"}"#, "");
         }
+        return;
+    }
+
+    // Scannable QR Code SVG — ONLY visible to local PC owner (never leaked to unauthenticated Wi-Fi clients!)
+    if req.method == "GET" && path_only == "/api/qr.svg" {
+        let st = state.lock().unwrap();
+        if !is_local {
+            write_http(stream, "403 Forbidden", "text/plain", b"QR code is only shown on the host PC", "");
+            return;
+        }
+        let pair_url = format!("http://{}:{}/?pair={}", st.lan_ip, st.port, st.pair_token);
+        let code = QrCode::new(pair_url.as_bytes()).unwrap();
+        let svg_xml = code
+            .render::<svg::Color>()
+            .min_dimensions(180, 180)
+            .dark_color(svg::Color("#0f172a"))
+            .light_color(svg::Color("#ffffff"))
+            .build();
+        write_http(stream, "200 OK", "image/svg+xml; charset=utf-8", svg_xml.as_bytes(), "");
+        return;
+    }
+
+    // Gate all data/file/clipboard APIs behind local-trust OR paired session cookie
+    {
+        let st = state.lock().unwrap();
+        if !is_authorized(is_local, &req.cookie_header, &st) {
+            let unauth = serde_json::json!({
+                "ok": false,
+                "paired": false,
+                "deviceName": st.identity.device_name,
+                "error": "Pairing required. Scan the QR code on the host PC or enter its 6-digit PIN."
+            });
+            write_http(
+                stream,
+                "401 Unauthorized",
+                "application/json",
+                &serde_json::to_vec(&unauth).unwrap_or_default(),
+                "",
+            );
+            return;
+        }
+    }
+
+    match (req.method.as_str(), path_only) {
         ("GET", "/api/status") => {
+            let sub = query_param(&req.full_path, "sub").unwrap_or_default();
             let st = state.lock().unwrap();
-            let entries = st.mount.list_entries();
+            let files = list_dir_entries(&st.mount.root_dir, &sub);
             let lan_url = format!("http://{}:{}/", st.lan_ip, st.port);
+            let home = user_home_dir();
+            let quick_folders = ["Documents", "Desktop", "Downloads"]
+                .iter()
+                .filter_map(|name| {
+                    let p = home.join(name);
+                    p.is_dir().then(|| serde_json::json!({ "label": name, "path": p.to_string_lossy() }))
+                })
+                .collect::<Vec<_>>();
             let payload = serde_json::json!({
-                "version": "0.1.0-alpha",
-                "stage": "Early Alpha · In Testing",
+                "ok": true,
+                "paired": true,
+                "isHostPc": is_local,
+                "version": "0.2.0-beta",
+                "stage": "Beta · Local Wi-Fi Ready",
                 "deviceName": st.identity.device_name,
                 "fingerprint": st.identity.fingerprint(),
                 "lanUrl": lan_url,
+                "pairPin": if is_local { Some(&st.pair_pin) } else { None },
+                "pairedCount": st.sessions.len(),
                 "webdavUrl": st.mount.webdav_endpoint,
                 "sharedFolder": st.mount.root_dir.to_string_lossy(),
+                "currentSub": sub,
+                "quickFolders": quick_folders,
                 "clipboard": st.clipboard,
-                "biometricLocked": st.biometric_locked,
-                "transport": st.router,
-                "files": entries.into_iter().take(60).collect::<Vec<_>>(),
+                "files": files,
                 "timeline": st.timeline,
             });
-            let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-            write_http(stream, "200 OK", "application/json", &bytes, "");
+            write_http(stream, "200 OK", "application/json", &serde_json::to_vec(&payload).unwrap_or_default(), "");
+        }
+        ("POST", "/api/folder") => {
+            if !is_local {
+                write_http(stream, "403 Forbidden", "application/json", br#"{"ok":false,"error":"Only the host PC can switch the shared folder"}"#, "");
+                return;
+            }
+            let v: serde_json::Value = serde_json::from_str(&body_str).unwrap_or_default();
+            let p = PathBuf::from(v["path"].as_str().unwrap_or("").trim());
+            if !p.is_dir() {
+                write_http(stream, "400 Bad Request", "application/json", br#"{"ok":false,"error":"Folder does not exist on this PC"}"#, "");
+                return;
+            }
+            let mut st = state.lock().unwrap();
+            st.mount.root_dir = p.clone();
+            st.timeline.insert(0, format!("Shared folder switched to {}", p.display()));
+            st.timeline.truncate(15);
+            write_http(stream, "200 OK", "application/json", br#"{"ok":true}"#, "");
         }
         ("GET", "/api/clipboard") => {
             let st = state.lock().unwrap();
@@ -303,29 +497,28 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>) {
             let dev = st.identity.device_name.clone();
             st.clipboard = text.clone();
             st.crdt.set("clipboard", &text, now * 1000, &dev);
-            st.timeline.insert(0, format!("Clipboard updated ({} chars)", text.len()));
-            st.timeline.truncate(12);
+            st.timeline.insert(0, format!("Clipboard synced ({} chars)", text.len()));
+            st.timeline.truncate(15);
             let bytes = serde_json::to_vec(&serde_json::json!({ "ok": true, "text": st.clipboard })).unwrap_or_default();
             write_http(stream, "200 OK", "application/json", &bytes, "");
         }
         ("POST", "/api/upload") => {
-            let raw_name = query_param(&full_path, "name").unwrap_or_else(|| "uploaded.bin".into());
+            let raw_name = query_param(&req.full_path, "name").unwrap_or_else(|| "uploaded.bin".into());
             let name = safe_filename(&raw_name);
             let mut st = state.lock().unwrap();
             let inbox = st.mount.root_dir.join("BlueInk-Inbox");
             let _ = fs::create_dir_all(&inbox);
             let dest = inbox.join(&name);
-            match fs::write(&dest, &body_bytes) {
+            match fs::write(&dest, &req.body) {
                 Ok(_) => {
-                    let hash = blake3::hash(&body_bytes).to_hex().to_string();
+                    let hash = blake3::hash(&req.body).to_hex().to_string();
                     let short_hash = &hash[..12];
-                    st.timeline.insert(0, format!("Received {} ({} bytes · verified)", name, body_bytes.len()));
-                    st.timeline.truncate(12);
+                    st.timeline.insert(0, format!("Received {} ({} bytes · verified)", name, req.body.len()));
+                    st.timeline.truncate(15);
                     let resp = serde_json::json!({
                         "ok": true,
-                        "savedTo": dest.to_string_lossy(),
                         "relativePath": format!("BlueInk-Inbox/{}", name),
-                        "bytes": body_bytes.len(),
+                        "bytes": req.body.len(),
                         "blake3": short_hash,
                     });
                     write_http(stream, "200 OK", "application/json", &serde_json::to_vec(&resp).unwrap_or_default(), "");
@@ -337,19 +530,16 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>) {
             }
         }
         ("GET", "/api/download") => {
-            let rel = query_param(&full_path, "path").unwrap_or_default();
-            if rel.contains("..") || rel.starts_with('/') || rel.starts_with('\\') {
-                write_http(stream, "400 Bad Request", "text/plain", b"Invalid path", "");
-                return;
-            }
+            let rel = query_param(&req.full_path, "path").unwrap_or_default();
             let st = state.lock().unwrap();
-            let target = st.mount.root_dir.join(&rel);
-            if target.is_file() {
-                if let Ok(bytes) = fs::read(&target) {
-                    let fname = safe_filename(&rel);
-                    let disp = format!("Content-Disposition: attachment; filename=\"{}\"\r\n", fname);
-                    write_http(stream, "200 OK", "application/octet-stream", &bytes, &disp);
-                    return;
+            if let Some(target) = resolve_jailed_path(&st.mount.root_dir, &rel) {
+                if target.is_file() {
+                    if let Ok(bytes) = fs::read(&target) {
+                        let fname = safe_filename(&rel);
+                        let disp = format!("Content-Disposition: attachment; filename=\"{}\"\r\n", fname);
+                        write_http(stream, "200 OK", "application/octet-stream", &bytes, &disp);
+                        return;
+                    }
                 }
             }
             write_http(stream, "404 Not Found", "text/plain", b"File not found", "");
@@ -370,16 +560,17 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>) {
             write_http(stream, "207 Multi-Status", "application/xml; charset=utf-8", xml.as_bytes(), "DAV: 1\r\n");
         }
         ("GET", p) if p.starts_with("/dav/") => {
-            let rel = url_decode(p.trim_start_matches("/dav/")).replace("..", "");
+            let rel = url_decode(p.trim_start_matches("/dav/"));
             let st = state.lock().unwrap();
-            let target = st.mount.root_dir.join(rel);
-            if target.is_file() {
-                if let Ok(bytes) = fs::read(&target) {
-                    write_http(stream, "200 OK", "application/octet-stream", &bytes, "");
-                    return;
+            if let Some(target) = resolve_jailed_path(&st.mount.root_dir, &rel) {
+                if target.is_file() {
+                    if let Ok(bytes) = fs::read(&target) {
+                        write_http(stream, "200 OK", "application/octet-stream", &bytes, "");
+                        return;
+                    }
                 }
             }
-            write_http(stream, "404 Not Found", "text/plain", b"Not found in BlueInk folder", "");
+            write_http(stream, "404 Not Found", "text/plain", b"Not found", "");
         }
         _ => {
             write_http(stream, "404 Not Found", "application/json", br#"{"error":"not_found"}"#, "");
@@ -397,17 +588,15 @@ fn main() {
     let root_dir = default_shared_dir();
 
     match cmd {
-        "init" | "pair" | "status" => {
+        "status" => {
             let st = build_initial_state(port, root_dir);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "version": "0.1.0-alpha",
+                    "version": "0.2.0-beta",
                     "device": st.identity.device_name,
-                    "fingerprint": st.identity.fingerprint(),
                     "lanUrl": format!("http://{}:{}/", st.lan_ip, port),
                     "sharedFolder": st.mount.root_dir.to_string_lossy(),
-                    "webdavMount": st.mount.webdav_endpoint,
                 }))
                 .unwrap()
             );
@@ -415,16 +604,18 @@ fn main() {
         "serve" | _ => {
             let initial = build_initial_state(port, root_dir);
             let lan_ip = initial.lan_ip.clone();
+            let pin = initial.pair_pin.clone();
             let shared = initial.mount.root_dir.display().to_string();
             let state = Arc::new(Mutex::new(initial));
             let bind_addr = format!("0.0.0.0:{}", port);
             let listener = TcpListener::bind(&bind_addr).expect("bind blueink daemon");
 
             println!("==============================================================");
-            println!("  BlueInk v0.1.0-alpha (Early Testing) — Local Personal Cloud");
+            println!("  BlueInk v0.2.0-beta — Secure Local Personal Cloud");
             println!("==============================================================");
             println!("  This PC:       http://127.0.0.1:{}/", port);
             println!("  Phone / Wi-Fi: http://{}:{}/", lan_ip, port);
+            println!("  6-Digit PIN:   {} (required for remote Wi-Fi devices)", pin);
             println!("  Shared Folder: {}", shared);
             println!("  Windows Drive: net use Z: http://127.0.0.1:{}/dav/", port);
             println!("==============================================================");
@@ -439,8 +630,9 @@ fn main() {
             }
 
             for stream in listener.incoming().flatten() {
+                let peer = stream.peer_addr().ok();
                 let st = Arc::clone(&state);
-                thread::spawn(move || handle_client(stream, st));
+                thread::spawn(move || handle_client(stream, peer, st));
             }
         }
     }
