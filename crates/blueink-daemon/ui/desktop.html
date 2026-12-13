@@ -1,233 +1,635 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>BlueInk — Offline-First Personal Cloud Control Center</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&family=Outfit:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-  <style>
-    :root {
-      --bg: #070B14; --surface: #0F172A; --surface2: #162036; --border: rgba(148,163,184,0.16);
-      --ink: #F8FAFC; --muted: #94A3B8; --blue: #3B82F6; --cyan: #06B6D4; --emerald: #10B981; --amber: #F59E0B;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0; font-family: 'Outfit', -apple-system, sans-serif; background: radial-gradient(circle at 12% 8%, rgba(59,130,246,0.16), transparent 40%), radial-gradient(circle at 88% 92%, rgba(6,182,212,0.14), transparent 40%), var(--bg);
-      color: var(--ink); min-height: 100vh; -webkit-font-smoothing: antialiased;
-    }
-    .mono { font-family: 'JetBrains Mono', monospace; font-variant-numeric: tabular-nums; }
-    .topbar {
-      display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
-      padding: 14px 24px; border-bottom: 1px solid var(--border); background: rgba(7,11,20,0.86); backdrop-filter: blur(16px);
-      position: sticky; top: 0; z-index: 30;
-    }
-    .pill {
-      display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px; border-radius: 999px;
-      font-size: 11.5px; font-weight: 700; border: 1px solid var(--border); background: rgba(255,255,255,0.04);
-    }
-    .pill-blue { color: #60A5FA; border-color: rgba(59,130,246,0.4); background: rgba(59,130,246,0.14); }
-    .pill-green { color: #34D399; border-color: rgba(16,185,129,0.4); background: rgba(16,185,129,0.14); }
-    .pill-amber { color: #FBBF24; border-color: rgba(245,158,11,0.4); background: rgba(245,158,11,0.14); }
-    .shell { max-width: 1380px; margin: 0 auto; padding: 20px 24px 40px; display: grid; grid-template-columns: 1.15fr 1fr; gap: 18px; }
-    @media (max-width: 980px) { .shell { grid-template-columns: 1fr; } }
-    .card {
-      background: rgba(15,23,42,0.82); backdrop-filter: blur(20px); border: 1px solid var(--border);
-      border-radius: 18px; padding: 18px 20px; display: flex; flex-direction: column; gap: 14px;
-    }
-    .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 11px 13px; border-radius: 12px; background: rgba(255,255,255,0.03); border: 1px solid var(--border); }
-    .btn {
-      padding: 9px 14px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface2);
-      color: var(--ink); font-family: inherit; font-weight: 700; font-size: 12.5px; cursor: pointer; text-decoration: none;
-    }
-    .btn-primary { background: linear-gradient(135deg, #2563EB, #06B6D4); border-color: transparent; color: #fff; }
-    .qr-grid { display: grid; grid-template-columns: repeat(9, 10px); gap: 2px; padding: 10px; background: #fff; border-radius: 10px; width: fit-content; }
-    .qr-cell { width: 10px; height: 10px; border-radius: 1.5px; }
-  </style>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>BlueInk — Offline-First Personal Cloud</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    color-scheme: light;
+    --canvas: #eef2f8;
+    --mica-wash: radial-gradient(900px 600px at 14% 8%, rgba(219, 234, 254, 0.85), transparent 65%),
+                 radial-gradient(800px 550px at 88% 12%, rgba(224, 231, 255, 0.72), transparent 60%),
+                 radial-gradient(700px 500px at 70% 92%, rgba(241, 245, 249, 0.9), transparent 60%);
+    --surface: rgba(255, 255, 255, 0.78);
+    --surface-solid: #ffffff;
+    --surface-subtle: rgba(241, 245, 252, 0.72);
+    --border: rgba(15, 23, 42, 0.085);
+    --border-strong: rgba(15, 23, 42, 0.16);
+    --ink: #0f172a;
+    --muted: #475569;
+    --dim: #64748b;
+    --cobalt: #1d4ed8;
+    --cobalt-soft: rgba(29, 78, 216, 0.10);
+    --cobalt-mid: #2563eb;
+    --ok: #15803d;
+    --ok-soft: rgba(21, 128, 61, 0.11);
+    --warn: #b45309;
+    --warn-soft: rgba(180, 83, 9, 0.12);
+    --font: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    --mono: 'JetBrains Mono', ui-monospace, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font);
+    background-color: var(--canvas);
+    background-image: var(--mica-wash);
+    color: var(--ink);
+    min-block-size: 100dvh;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+  .os-shell {
+    display: grid;
+    grid-template-columns: 76px minmax(0, 1fr);
+    min-block-size: 100dvh;
+  }
+  /* Left OS Vertical Icon Rail (NectarLink / Native OS Pattern) */
+  .rail {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 18px 8px;
+    gap: 6px;
+    border-inline-end: 1px solid var(--border);
+    background: rgba(248, 250, 254, 0.66);
+    backdrop-filter: blur(20px);
+  }
+  .brand-mark {
+    inline-size: 42px;
+    block-size: 42px;
+    border-radius: 13px;
+    background: linear-gradient(145deg, #1d4ed8, #1e3a8a);
+    color: #fff;
+    display: grid;
+    place-items: center;
+    font-weight: 700;
+    font-size: 17px;
+    letter-spacing: -0.03em;
+    box-shadow: 0 6px 16px -6px rgba(29, 78, 216, 0.55);
+    margin-block-end: 14px;
+  }
+  .rail-item {
+    inline-size: 58px;
+    padding: 8px 4px;
+    border-radius: 12px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+    text-decoration: none;
+    transition: background-color 0.16s ease, color 0.16s ease;
+  }
+  .rail-item:hover { background: rgba(255, 255, 255, 0.7); color: var(--ink); }
+  .rail-item.active {
+    background: var(--surface-solid);
+    border-color: var(--border);
+    color: var(--cobalt);
+    box-shadow: 0 2px 8px -4px rgba(15, 23, 42, 0.18);
+  }
+  .rail-item svg { inline-size: 18px; block-size: 18px; stroke-width: 1.9; }
+  .rail-spacer { margin-block-start: auto; }
+  .rail-add {
+    inline-size: 40px;
+    block-size: 40px;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-solid);
+    color: var(--ink);
+    display: grid;
+    place-items: center;
+    font-size: 20px;
+    cursor: pointer;
+  }
+
+  /* Main OS Workspace */
+  .workspace {
+    display: flex;
+    flex-direction: column;
+    padding: 18px 26px 24px;
+    gap: 16px;
+    min-inline-size: 0;
+  }
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .topbar h1 {
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.025em;
+  }
+  .topbar-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .top-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 13px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--ink);
+    font-size: 12.5px;
+    font-weight: 600;
+    text-decoration: none;
+    cursor: pointer;
+    backdrop-filter: blur(12px);
+  }
+  .top-pill:hover { background: var(--surface-solid); border-color: var(--border-strong); }
+  .top-pill.primary {
+    background: var(--cobalt);
+    border-color: var(--cobalt);
+    color: #ffffff;
+  }
+  .top-pill.primary:hover { background: #1e40af; }
+
+  /* Two-Column NectarLink Content Grid */
+  .main-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.68fr) minmax(300px, 0.92fr);
+    gap: 16px;
+    align-items: start;
+  }
+  .col-stack { display: flex; flex-direction: column; gap: 14px; min-inline-size: 0; }
+
+  .card {
+    background: var(--surface);
+    backdrop-filter: blur(22px) saturate(140%);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 18px;
+    box-shadow: 0 10px 28px -20px rgba(15, 23, 42, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  }
+
+  /* Hero Paired Device Card (NectarLink Device + Active Sync Surface) */
+  .device-hero {
+    display: grid;
+    grid-template-columns: auto 1fr minmax(230px, 285px);
+    gap: 18px;
+    align-items: center;
+  }
+  .phone-frame {
+    inline-size: 68px;
+    block-size: 122px;
+    border-radius: 15px;
+    border: 3px solid #1e293b;
+    background: linear-gradient(160deg, #1d4ed8 0%, #1e3a8a 100%);
+    color: #fff;
+    padding: 8px 6px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: space-between;
+    box-shadow: 0 10px 20px -10px rgba(29, 78, 216, 0.65);
+  }
+  .phone-notch { inline-size: 20px; block-size: 4px; border-radius: 99px; background: rgba(255,255,255,0.3); }
+  .battery-ring {
+    inline-size: 42px;
+    block-size: 42px;
+    border-radius: 999px;
+    border: 3px solid #4ade80;
+    display: grid;
+    place-items: center;
+    font-size: 11px;
+    font-weight: 700;
+    font-family: var(--mono);
+  }
+  .phone-sub { font-size: 9px; opacity: 0.85; font-weight: 600; }
+  .device-info h2 { font-size: 21px; font-weight: 700; letter-spacing: -0.02em; margin-block-end: 2px; }
+  .device-os { font-size: 13px; color: var(--muted); margin-block-end: 10px; }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 7px; }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    background: var(--surface-solid);
+    border: 1px solid var(--border);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .chip.ok { color: var(--ok); background: var(--ok-soft); border-color: rgba(21, 128, 61, 0.22); }
+  .chip .dot { inline-size: 7px; block-size: 7px; border-radius: 99px; background: currentColor; }
+
+  .sync-pill-card {
+    background: linear-gradient(145deg, rgba(241, 245, 254, 0.95), rgba(226, 234, 248, 0.88));
+    border: 1px solid rgba(29, 78, 216, 0.16);
+    border-radius: 14px;
+    padding: 13px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .sync-head { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; font-weight: 600; color: var(--cobalt); }
+  .sync-file { font-size: 13px; font-weight: 700; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sync-meta { font-size: 11.5px; color: var(--muted); font-family: var(--mono); }
+  .progress-bar { block-size: 5px; border-radius: 99px; background: rgba(29, 78, 216, 0.15); overflow: hidden; }
+  .progress-fill { block-size: 100%; inline-size: 78%; background: var(--cobalt); border-radius: 99px; }
+
+  /* 4-Tile Quick Action Strip (NectarLink Signature Row) */
+  .action-strip {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 11px;
+  }
+  .action-tile {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 15px;
+    padding: 14px 14px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    cursor: pointer;
+    text-align: left;
+    text-decoration: none;
+    color: var(--ink);
+    transition: transform 0.16s ease, background-color 0.16s ease, border-color 0.16s ease;
+  }
+  .action-tile:hover { background: var(--surface-solid); border-color: rgba(29, 78, 216, 0.3); transform: translateY(-1px); }
+  .tile-top { display: flex; align-items: center; justify-content: space-between; }
+  .tile-icon {
+    inline-size: 32px;
+    block-size: 32px;
+    border-radius: 10px;
+    background: var(--cobalt-soft);
+    color: var(--cobalt);
+    display: grid;
+    place-items: center;
+  }
+  .tile-badge { font-family: var(--mono); font-size: 10.5px; color: var(--dim); }
+  .tile-title { font-size: 13px; font-weight: 600; }
+
+  /* Ghost Drive Explorer (Native OS Finder List) */
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-block-end: 12px;
+  }
+  .section-title { font-size: 14.5px; font-weight: 700; letter-spacing: -0.01em; }
+  .section-sub { font-size: 12px; color: var(--muted); }
+  .mount-cmd {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    padding: 5px 10px;
+    border-radius: 8px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    color: var(--cobalt);
+  }
+  .vfs-list { display: flex; flex-direction: column; gap: 6px; }
+  .vfs-row {
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1.4fr) auto auto;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 11px;
+    border-radius: 11px;
+    background: var(--surface-solid);
+    border: 1px solid var(--border);
+    font-size: 13px;
+  }
+  .vfs-icon { inline-size: 26px; block-size: 26px; border-radius: 7px; background: var(--cobalt-soft); color: var(--cobalt); display: grid; place-items: center; font-size: 12px; font-weight: 700; }
+  .vfs-name { font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .vfs-hash { font-family: var(--mono); font-size: 11px; color: var(--dim); }
+  .state-pill {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 9px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+  .state-pill.hydrated { background: var(--ok-soft); color: var(--ok); }
+  .state-pill.placeholder { background: var(--surface-subtle); color: var(--muted); border: 1px solid var(--border); }
+
+  .conflict-note {
+    margin-block-start: 10px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: var(--warn-soft);
+    border: 1px solid rgba(180, 83, 9, 0.25);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12px;
+    color: #78350f;
+  }
+  .conflict-note code { font-family: var(--mono); font-weight: 600; }
+
+  /* Right Column: NectarLink Circular Radio Toggles & Timeline */
+  .radio-row {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 6px;
+    margin-block: 10px 14px;
+  }
+  .radio-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+    padding: 9px 4px;
+    border-radius: 14px;
+    border: 1px solid var(--border);
+    background: var(--surface-solid);
+    color: var(--muted);
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.16s ease;
+  }
+  .radio-btn.on {
+    background: var(--cobalt);
+    border-color: var(--cobalt);
+    color: #ffffff;
+    box-shadow: 0 6px 14px -8px rgba(29, 78, 216, 0.75);
+  }
+  .radio-btn span.lat { font-family: var(--mono); font-size: 9.5px; opacity: 0.85; }
+
+  .switch-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: var(--surface-solid);
+    border: 1px solid var(--border);
+    font-size: 13px;
+    font-weight: 600;
+    margin-block-end: 8px;
+  }
+  .switch-row input { accent-color: var(--cobalt); inline-size: 18px; block-size: 18px; cursor: pointer; }
+  .cache-slider-wrap {
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: var(--surface-solid);
+    border: 1px solid var(--border);
+  }
+  .cache-slider-wrap label { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; margin-block-end: 6px; }
+  .cache-slider-wrap input[type=range] { inline-size: 100%; accent-color: var(--cobalt); }
+
+  .qr-compact {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px;
+    border-radius: 14px;
+    background: var(--surface-solid);
+    border: 1px solid var(--border);
+  }
+  .qr-svg { inline-size: 68px; block-size: 68px; flex-shrink: 0; border-radius: 8px; border: 1px solid var(--border); padding: 4px; background: #fff; }
+  .qr-meta { font-size: 12px; line-height: 1.45; color: var(--muted); }
+  .qr-meta strong { color: var(--ink); display: block; margin-block-end: 2px; font-size: 12.5px; }
+  .qr-fp { font-family: var(--mono); font-size: 10.5px; color: var(--cobalt); margin-block-start: 4px; display: block; }
+
+  .timeline-list { display: flex; flex-direction: column; gap: 9px; }
+  .tl-item {
+    display: flex;
+    gap: 10px;
+    align-items: flex-start;
+    padding-block-end: 8px;
+    border-block-end: 1px solid var(--border);
+    font-size: 12.5px;
+  }
+  .tl-item:last-child { border-block-end: none; padding-block-end: 0; }
+  .tl-dot { inline-size: 8px; block-size: 8px; border-radius: 99px; background: var(--cobalt); margin-block-start: 5px; flex-shrink: 0; }
+  .tl-title { font-weight: 600; color: var(--ink); }
+  .tl-sub { font-size: 11.5px; color: var(--muted); font-family: var(--mono); margin-block-start: 2px; }
+</style>
 </head>
 <body>
-  <header class="topbar">
-    <div style="display:flex;align-items:center;gap:12px;">
-      <div style="width:38px;height:38px;border-radius:11px;background:linear-gradient(135deg,#2563EB,#06B6D4);display:grid;place-items:center;font-weight:800;font-size:18px;">B</div>
-      <div>
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <strong style="font-size:16.5px;">BlueInk Personal Cloud</strong>
-          <span id="transportPill" class="pill pill-green mono">● LOCAL LAN QUIC · 940 Mbps</span>
-          <span class="pill pill-blue mono">Ed25519 + BLAKE3</span>
-        </div>
-        <div style="font-size:12px;color:var(--muted);">Zero-Cloud Offline-First Ghost Drive · Rust Core + Windows WebDAV / cldapi</div>
+<div class="os-shell">
+  <nav class="rail" aria-label="BlueInk Navigation">
+    <div class="brand-mark" aria-hidden="true">Bi</div>
+    <a class="rail-item active" href="/">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
+      <span>Home</span>
+    </a>
+    <button class="rail-item" type="button" onclick="document.getElementById('vfs-section').scrollIntoView({behavior:'smooth'})">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+      <span>Drive</span>
+    </button>
+    <button class="rail-item" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="7" y="2" width="10" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+      <span>Devices</span>
+    </button>
+    <button class="rail-item" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h10M7 13h6"/></svg>
+      <span>Shelf</span>
+    </button>
+    <a class="rail-item" href="/guest">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="9"/><path d="M2 12h20M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+      <span>Guest</span>
+    </a>
+    <div class="rail-spacer"></div>
+    <button class="rail-add" type="button" title="Pair new device via Ed25519 QR">+</button>
+  </nav>
+
+  <main class="workspace">
+    <header class="topbar">
+      <h1>Home</h1>
+      <div class="topbar-actions">
+        <span class="top-pill">Ed25519 · Zero Cloud</span>
+        <span class="top-pill">BLAKE3 Verified</span>
+        <a class="top-pill primary" href="/guest">Open Wasm Guest Web</a>
       </div>
-    </div>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;">
-      <button class="btn" id="bioBtn" onclick="toggleBiometric()">🔒 Biometric Gate: Unlocked</button>
-      <a href="/guest" class="btn btn-primary">Open Zero-Install Wasm Guest Web →</a>
-    </div>
-  </header>
+    </header>
 
-  <main class="shell">
-    <!-- LEFT COLUMN: PAIRED DEVICES, SMART-SWITCH TRANSPORT & PREDICTIVE CACHE -->
-    <div style="display:flex;flex-direction:column;gap:18px;">
-      <section class="card">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
-          <div>
-            <div style="font-size:11px;letter-spacing:0.08em;color:#60A5FA;font-weight:700;">OPPORTUNISTIC TRANSPORT ROUTER</div>
-            <h1 style="margin:2px 0 0;font-size:19px;">Smart-Switch Path Migration</h1>
+    <div class="main-grid">
+      <div class="col-stack">
+        <!-- Hero Paired Device + Live Ghost Drive Sync -->
+        <section class="card device-hero" aria-label="Primary Linked Device">
+          <div class="phone-frame" aria-hidden="true">
+            <div class="phone-notch"></div>
+            <div class="battery-ring">94%</div>
+            <div class="phone-sub">Locked</div>
           </div>
-          <span id="migrationsBadge" class="pill mono">Migrations: 1</span>
-        </div>
-        <div id="transportList" style="display:flex;flex-direction:column;gap:8px;"></div>
-      </section>
-
-      <section class="card">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
-          <div>
-            <div style="font-size:11px;letter-spacing:0.08em;color:#34D399;font-weight:700;">HARDWARE-BACKED TRUSTED PEERS</div>
-            <h2 style="margin:2px 0 0;font-size:18px;">Paired Devices &amp; 1-Scan QR Handshake</h2>
+          <div class="device-info">
+            <h2 id="peerName">Pixel 9 Pro</h2>
+            <div class="device-os">Android 16 · Paired once via Hardware Keystore</div>
+            <div class="chip-row">
+              <span class="chip ok"><span class="dot"></span><span id="activeLink">mDNS LAN QUIC · 1 ms</span></span>
+              <span class="chip">940 Mbps Direct</span>
+              <span class="chip">ThinkPad-X1 Ready</span>
+            </div>
           </div>
-          <span id="fpBadge" class="pill pill-blue mono">FP: ----</span>
-        </div>
-        <div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap;">
-          <div id="qrVisual" class="qr-grid" aria-label="Signed Ed25519 QR Pairing Matrix"></div>
-          <div style="flex:1;min-width:220px;">
-            <div style="font-size:13px;font-weight:700;">Scan Once — Locked In Forever</div>
-            <p style="margin:4px 0 8px;font-size:12.5px;color:var(--muted);line-height:1.5;">
-              Exchanges Ed25519 public keys and local LAN/BLE hints. Reconnects automatically with zero prompts; sensitive remote actions require biometric unlock.
-            </p>
-            <code id="mountCmd" class="mono" style="display:block;font-size:11.5px;padding:7px 10px;border-radius:8px;background:#020617;color:#38BDF8;">net use Z: http://127.0.0.1:4310/dav</code>
+          <div class="sync-pill-card">
+            <div class="sync-head">
+              <span>Ghost Drive Hydrating</span>
+              <span id="cachePct">7.8 / 10 GB</span>
+            </div>
+            <div class="sync-file">designs/architecture_v3.fig</div>
+            <div class="progress-bar"><div class="progress-fill"></div></div>
+            <div class="sync-meta">Delta chunks: 14/18 · BLAKE3 verified</div>
           </div>
-        </div>
-        <div id="peersList" style="display:flex;flex-direction:column;gap:8px;"></div>
-      </section>
-    </div>
+        </section>
 
-    <!-- RIGHT COLUMN: NATIVE GHOST DRIVE, PREDICTIVE CACHE & CRDT CONFLICT RESOLVER -->
-    <div style="display:flex;flex-direction:column;gap:18px;">
-      <section class="card">
-        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-          <div>
-            <div style="font-size:11px;letter-spacing:0.08em;color:#38BDF8;font-weight:700;">GHOST DRIVE VIRTUAL FILE SYSTEM</div>
-            <h2 style="margin:2px 0 0;font-size:18px;" id="mountTitle">BlueInk — Anas-Workstation</h2>
+        <!-- 4 Crisp Native Quick Actions -->
+        <section class="action-strip" aria-label="Quick Actions">
+          <button class="action-tile" type="button" onclick="navigator.clipboard?.writeText('net use Z: http://127.0.0.1:4310/dav/')">
+            <div class="tile-top"><span class="tile-icon">Z:</span><span class="tile-badge">WebDAV/cldapi</span></div>
+            <span class="tile-title">Mount Ghost Drive</span>
+          </button>
+          <button class="action-tile" type="button">
+            <div class="tile-top"><span class="tile-icon">⇄</span><span class="tile-badge">2-Way Sync</span></div>
+            <span class="tile-title">Send Files Direct</span>
+          </button>
+          <button class="action-tile" type="button">
+            <div class="tile-top"><span class="tile-icon">⌘</span><span class="tile-badge">CRDT</span></div>
+            <span class="tile-title">Sync Clipboard</span>
+          </button>
+          <a class="action-tile" href="/guest">
+            <div class="tile-top"><span class="tile-icon">◈</span><span class="tile-badge">RAM Only</span></div>
+            <span class="tile-title">Guest Web Access</span>
+          </a>
+        </section>
+
+        <!-- Native Finder-Style Ghost Drive Explorer -->
+        <section class="card" id="vfs-section" aria-label="Ghost Drive Virtual File System">
+          <div class="section-head">
+            <div>
+              <div class="section-title">Ghost Drive — Anas-Workstation</div>
+              <div class="section-sub">Remote files appear natively at 0 bytes until opened; priority files stay hydrated offline.</div>
+            </div>
+            <code class="mount-cmd">net use Z: http://127.0.0.1:4310/dav/</code>
           </div>
-          <span class="pill pill-green mono" id="adapterBadge">WindowsWebDavLoopback</span>
-        </div>
-
-        <div class="row" style="flex-direction:column;align-items:stretch;gap:8px;">
-          <div style="display:flex;justify-content:space-between;font-size:12.5px;">
-            <strong>Predictive Offline Cache Budget</strong>
-            <span class="mono" style="color:#38BDF8;" id="capLabel">10 GB Cap</span>
+          <div class="vfs-list" id="vfsList">
+            <div class="vfs-row">
+              <div class="vfs-icon">D</div>
+              <div class="vfs-name">crates/blueink-core/src/transport.rs</div>
+              <div class="vfs-hash">BLAKE3 9f41e82b · 6.4 KB</div>
+              <span class="state-pill hydrated">Offline Ready</span>
+            </div>
+            <div class="vfs-row">
+              <div class="vfs-icon">F</div>
+              <div class="vfs-name">designs/architecture_v3.fig</div>
+              <div class="vfs-hash">BLAKE3 5c074500 · 18.2 MB</div>
+              <span class="state-pill hydrated">Offline Ready</span>
+            </div>
+            <div class="vfs-row">
+              <div class="vfs-icon">M</div>
+              <div class="vfs-name">media/product_demo_4k.mov</div>
+              <div class="vfs-hash">Stream on open · 0 B local</div>
+              <span class="state-pill placeholder">Cloud Placeholder</span>
+            </div>
+            <div class="vfs-row">
+              <div class="vfs-icon">C</div>
+              <div class="vfs-name">apps/desktop/src-tauri/tauri.conf.json</div>
+              <div class="vfs-hash">BLAKE3 2b8c10aa · 494 B</div>
+              <span class="state-pill hydrated">Offline Ready</span>
+            </div>
           </div>
-          <input type="range" min="2" max="100" value="10" id="capSlider" oninput="updateCap(this.value)" />
-        </div>
+          <div class="conflict-note">
+            <span><strong>Zero-Loss Offline Edit Preserved:</strong> <code>architecture_v3.fig</code> &amp; <code>architecture_v3 (ThinkPad-X1).fig</code> kept side-by-side.</span>
+            <span>CRDT Safe</span>
+          </div>
+        </section>
+      </div>
 
-        <div id="filesList" style="display:flex;flex-direction:column;gap:7px;max-height:260px;overflow-y:auto;"></div>
-      </section>
+      <!-- Right Column: Smart-Switch Controls, QR Pair, Activity Timeline -->
+      <aside class="col-stack" aria-label="Transport Controls and Timeline">
+        <section class="card">
+          <div class="section-head" style="margin-block-end:4px;">
+            <div class="section-title">Smart-Switch Transport</div>
+            <span class="section-sub" id="migCount">Auto-Switching</span>
+          </div>
+          <div class="radio-row" id="radioRow">
+            <button class="radio-btn" type="button" onclick="pickTier(this,'BLE + Wi-Fi Direct · 2 ms')"><span>BLE</span><span class="lat">2 ms</span></button>
+            <button class="radio-btn on" type="button" onclick="pickTier(this,'mDNS LAN QUIC · 1 ms')"><span>LAN</span><span class="lat">1 ms</span></button>
+            <button class="radio-btn" type="button" onclick="pickTier(this,'STUN/ICE P2P · 34 ms')"><span>P2P</span><span class="lat">34 ms</span></button>
+            <button class="radio-btn" type="button" onclick="pickTier(this,'E2E Relay · 68 ms')"><span>Relay</span><span class="lat">68 ms</span></button>
+            <button class="radio-btn" type="button" onclick="pickTier(this,'Offline Ghost Cache')"><span>Offline</span><span class="lat">0 ms</span></button>
+          </div>
+          <div class="switch-row">
+            <span>Biometric Gate (Remote Shell)</span>
+            <input type="checkbox" checked aria-label="Require biometric unlock for remote control" />
+          </div>
+          <div class="cache-slider-wrap">
+            <label for="cacheCap"><span>Predictive Offline Cache Cap</span><span id="capVal">10 GB</span></label>
+            <input id="cacheCap" type="range" min="2" max="50" value="10" oninput="document.getElementById('capVal').textContent=this.value+' GB';document.getElementById('cachePct').textContent=(this.value*0.78).toFixed(1)+' / '+this.value+' GB'" />
+          </div>
+        </section>
 
-      <section class="card">
-        <div style="font-size:11px;letter-spacing:0.08em;color:#FBBF24;font-weight:700;">CRDT WORKSPACE &amp; ZERO-LOSS CONFLICT RESOLVER</div>
-        <h2 style="margin:2px 0 0;font-size:17px;">Offline Edits Preserved Side-by-Side</h2>
-        <div id="crdtBox" class="row" style="flex-direction:column;align-items:stretch;gap:6px;"></div>
-        <div id="conflictBox" class="row" style="border-color:rgba(245,158,11,0.35);background:rgba(245,158,11,0.08);"></div>
-      </section>
+        <section class="card">
+          <div class="section-head" style="margin-block-end:10px;">
+            <div class="section-title">Pair Once — Locked Forever</div>
+            <span class="section-sub">Ed25519 QR</span>
+          </div>
+          <div class="qr-compact">
+            <svg class="qr-svg" viewBox="0 0 21 21" aria-label="Ed25519 Pairing QR">
+              <rect width="21" height="21" fill="#ffffff"/>
+              <path fill="#0f172a" d="M1 1h7v7H1zm1 1v5h5V2zm1 1h3v3H3zm10-2h7v7h-7zm1 1v5h5V2zm1 1h3v3h-3zM1 13h7v7H1zm1 1v5h5v-5zm1 1h3v3H3zm6-12h2v2H9zm0 4h3v2H9zm4 2h2v3h-2zm-3 2h2v2h-2zm5 0h4v2h-4zm-6 3h3v2H9zm4 1h2v3h-2zm3 0h3v2h-3zm-1 3h4v2h-4zm-5 1h3v2h-3z"/>
+            </svg>
+            <div class="qr-meta">
+              <strong>Scan from BlueInk Mobile or Desktop</strong>
+              Exchanges hardware public keys &amp; local radio hints. Auto-reconnects whenever in range.
+              <span class="qr-fp" id="fpText">FP: EDB4-88A9-C391-366C</span>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="section-head" style="margin-block-end:10px;">
+            <div class="section-title">Timeline</div>
+            <span class="section-sub">Live</span>
+          </div>
+          <div class="timeline-list">
+            <div class="tl-item">
+              <span class="tl-dot"></span>
+              <div><div class="tl-title">Ghost Drive mounted via WebDAV</div><div class="tl-sub">Pixel 9 Pro · 1 ms LAN QUIC · just now</div></div>
+            </div>
+            <div class="tl-item">
+              <span class="tl-dot" style="background:#15803d;"></span>
+              <div><div class="tl-title">CRDT Clipboard synced (2 devices)</div><div class="tl-sub">End-to-end encrypted · 42 s ago</div></div>
+            </div>
+            <div class="tl-item">
+              <span class="tl-dot" style="background:#b45309;"></span>
+              <div><div class="tl-title">Binary conflict preserved safely</div><div class="tl-sub">architecture_v3 (ThinkPad-X1).fig · 4 m ago</div></div>
+            </div>
+          </div>
+        </section>
+      </aside>
     </div>
   </main>
-
-  <script>
-    const TIER_LABELS = {
-      DirectRadio: 'Tier 1 · BLE + Wi-Fi Direct / AWDL',
-      LocalLanQuic: 'Tier 2 · mDNS Local LAN QUIC',
-      InternetP2pQuic: 'Tier 3 · STUN/ICE P2P Hole-Punch',
-      EncryptedRelay: 'Tier 4 · Blind E2E Encrypted Relay',
-      OfflineCached: 'Offline Mode · Predictive Ghost Cache'
-    };
-
-    function renderQr(seed) {
-      const box = document.getElementById('qrVisual');
-      box.innerHTML = '';
-      for (let i = 0; i < 81; i++) {
-        const ch = seed.charCodeAt(i % seed.length) || 65;
-        const on = ((ch * (i + 7)) % 3) !== 0 || (i < 9 && i % 2 === 0);
-        const cell = document.createElement('div');
-        cell.className = 'qr-cell';
-        cell.style.background = on ? '#0B132B' : '#FFFFFF';
-        box.appendChild(cell);
-      }
-    }
-
-    async function refresh() {
-      const data = await (await fetch('/api/status')).json();
-      document.getElementById('fpBadge').textContent = `FP: ${data.fingerprint}`;
-      document.getElementById('mountTitle').textContent = data.mount.mount_name;
-      document.getElementById('adapterBadge').textContent = data.mount.adapter;
-      document.getElementById('mountCmd').textContent = `net use Z: ${data.mount.webdav_endpoint}`;
-      document.getElementById('migrationsBadge').textContent = `Migrations: ${data.transport.migrations}`;
-      document.getElementById('transportPill').textContent = `● ${TIER_LABELS[data.transport.active_tier] || data.transport.active_tier}`;
-      document.getElementById('bioBtn').textContent = data.biometricLocked ? '🔐 Biometric Gate: LOCKED' : '🔓 Biometric Gate: Unlocked';
-      renderQr(data.pairingTicket.signature_b64 || 'BLUEINK');
-
-      document.getElementById('transportList').innerHTML = data.transport.candidates.map(c => `
-        <div class="row" style="${c.tier === data.transport.active_tier ? 'border-color:#10B981;background:rgba(16,185,129,0.09);' : ''}">
-          <div>
-            <div style="font-size:13.5px;font-weight:700;">${TIER_LABELS[c.tier] || c.tier}</div>
-            <div class="mono" style="font-size:11.5px;color:var(--muted);">${c.endpoint} · ${c.rtt_ms}ms · ${c.est_mbps} Mbps</div>
-          </div>
-          <button class="btn" onclick="toggleTier('${c.tier}', ${!c.available})">${c.available ? 'Active ✓' : 'Enable'}</button>
-        </div>
-      `).join('');
-
-      document.getElementById('peersList').innerHTML = data.peers.map(p => `
-        <div class="row">
-          <div>
-            <div style="font-size:13.5px;font-weight:700;">${p.device_name}</div>
-            <div class="mono" style="font-size:11px;color:var(--muted);">ID ${p.device_id} · ${p.lan_hint}</div>
-          </div>
-          <span class="pill pill-green">${p.biometric_required ? 'Biometric Lock' : 'Auto-Connect'}</span>
-        </div>
-      `).join('');
-
-      document.getElementById('filesList').innerHTML = data.files.slice(0, 12).map(f => `
-        <div class="row" style="padding:8px 11px;">
-          <div style="min-width:0;">
-            <div class="mono" style="font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${f.is_dir ? '📁 ' : '📄 '}${f.relative_path}</div>
-            <div class="mono" style="font-size:10.5px;color:var(--muted);">${f.is_dir ? 'Directory' : `${f.size_bytes.toLocaleString()} B · BLAKE3 ${f.blake3_preview}`}</div>
-          </div>
-          <span class="pill ${f.hydration === 'HydratedOfflineReady' ? 'pill-green' : 'pill-blue'}" style="font-size:10px;">
-            ${f.hydration === 'HydratedOfflineReady' ? 'Offline Ready' : '0B Placeholder'}
-          </span>
-        </div>
-      `).join('');
-
-      const crdtEntries = Object.entries(data.crdt.entries || {});
-      document.getElementById('crdtBox').innerHTML = crdtEntries.map(([k, rec]) => `
-        <div style="display:flex;justify-content:space-between;gap:8px;font-size:12px;">
-          <span class="mono" style="color:#38BDF8;">${k}</span>
-          <span class="mono" style="color:var(--muted);">${rec.value}</span>
-        </div>
-      `).join('');
-
-      const cf = data.conflictExample;
-      document.getElementById('conflictBox').innerHTML = `
-        <div>
-          <div style="font-size:12.5px;font-weight:700;color:#FBBF24;">Concurrent Binary Edit Preserved (Zero Data Loss)</div>
-          <div class="mono" style="font-size:11.5px;margin-top:3px;">${cf.primary_path}  ↔  ${cf.preserved_sibling_path}</div>
-        </div>
-        <span class="pill pill-amber">Both Kept</span>
-      `;
-    }
-
-    async function toggleTier(tier, available) {
-      await fetch('/api/transport/toggle', { method: 'POST', body: JSON.stringify({ tier, available }) });
-      refresh();
-    }
-    async function toggleBiometric() {
-      await fetch('/api/biometric/toggle', { method: 'POST' });
-      refresh();
-    }
-    async function updateCap(gb) {
-      document.getElementById('capLabel').textContent = `${gb} GB Cap`;
-      await fetch('/api/cache/cap', { method: 'POST', body: JSON.stringify({ capGb: Number(gb) }) });
-    }
-    refresh();
-  </script>
+</div>
+<script>
+function pickTier(btn, label) {
+  document.querySelectorAll('#radioRow .radio-btn').forEach(b => b.classList.remove('on'));
+  btn.classList.add('on');
+  document.getElementById('activeLink').textContent = label;
+}
+fetch('/api/status').then(r => r.json()).then(d => {
+  if (d.fingerprint) document.getElementById('fpText').textContent = 'FP: ' + d.fingerprint;
+  if (d.vfs && d.vfs.length) {
+    const list = document.getElementById('vfsList');
+    list.innerHTML = d.vfs.slice(0, 5).map(item => `
+      <div class="vfs-row">
+        <div class="vfs-icon">${item.is_dir ? 'D' : 'F'}</div>
+        <div class="vfs-name">${item.path}</div>
+        <div class="vfs-hash">${item.is_dir ? 'Directory' : (item.size_bytes + ' B · BLAKE3 ' + (item.blake3 || '').slice(0, 8))}</div>
+        <span class="state-pill ${item.hydrated ? 'hydrated' : 'placeholder'}">${item.hydrated ? 'Offline Ready' : 'Cloud Placeholder'}</span>
+      </div>`).join('');
+  }
+}).catch(() => {});
+</script>
 </body>
 </html>
