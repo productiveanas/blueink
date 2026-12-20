@@ -67,4 +67,84 @@ cargo build --release --bin blueink
 ./target/release/blueink serve
 ```
 
+---
+
+## How to Use BlueInk (By Role)
+
+### 1. Everyday Users (Windows, macOS/Linux & Phone/Tablet)
+- **Windows:** Double-click `blueink-windows-x64.exe` (opens automatically in your browser), scan the QR code with your phone camera on the same Wi-Fi (or enter the 6-digit PIN), and mount inside File Explorer with:
+  ```bat
+  net use Z: http://127.0.0.1:4310/dav/
+  ```
+- **macOS / Linux:** Build or run the binary from Terminal, then open the printed `http://127.0.0.1:4310/` link:
+  ```bash
+  BLUEINK_DIR=~/Documents ./target/release/blueink serve
+  ```
+  - **Mount in macOS Finder:** Press `Cmd + K` → enter `http://127.0.0.1:4310/dav/` → **Connect**.
+  - **Mount on Linux:** Use `davfs2` (`mount -t davfs http://127.0.0.1:4310/dav/ ~/blueink`) or browse via any file manager supporting `dav://127.0.0.1:4310/dav/`.
+- **Phone / Tablet:** After scanning the QR code once, your browser stores an `HttpOnly` session cookie (`30 days`) — browse subfolders, download files, upload photos/docs into `BlueInk-Inbox/`, and sync clipboard text without touching cloud storage.
+
+### 2. Developers / Integrators (Daemon HTTP API & Rust `blueink-core`)
+
+**Pair a remote Wi-Fi device with its 6-digit PIN & interact via `curl`:**
+```bash
+# 1. Pair using the PIN printed on the host PC (saves HttpOnly cookie to cookies.txt)
+curl -i -c cookies.txt -X POST http://<HOST_LAN_IP>:4310/api/pair \
+  -H "Content-Type: application/json" \
+  -d '{"pin":"123456"}'
+
+# 2. Check status & list files (pass ?sub=FolderName for subfolders)
+curl -s -b cookies.txt "http://<HOST_LAN_IP>:4310/api/status"
+
+# 3. Upload a file into BlueInk-Inbox/ (returns BLAKE3 integrity prefix)
+curl -s -b cookies.txt -X POST --data-binary @report.pdf \
+  "http://<HOST_LAN_IP>:4310/api/upload?name=report.pdf"
+
+# 4. Download it back byte-for-byte
+curl -b cookies.txt -o report_copy.pdf \
+  "http://<HOST_LAN_IP>:4310/api/download?path=BlueInk-Inbox/report.pdf"
+
+# 5. Update the live shared clipboard (CRDT last-write-wins)
+curl -s -b cookies.txt -X POST http://<HOST_LAN_IP>:4310/api/clipboard \
+  -H "Content-Type: application/json" \
+  -d '{"text":"https://example.com/meeting-notes"}'
+```
+Unpaired remote requests to `/api/status`, `/api/upload`, `/api/download`, `/api/clipboard`, or `/dav/` immediately return **`401 Unauthorized`**.
+
+**Embed `blueink-core` directly in Rust:**
+```rust
+use blueink_core::{chunker::DEFAULT_CHUNK_SIZE, DeviceIdentity, FileManifest, WorkspaceCrdt};
+
+let id = DeviceIdentity::generate("Workstation");
+let ticket = id.create_pairing_ticket("192.168.1.42:4310", 300);
+assert!(ticket.verify().is_ok());
+
+let manifest = FileManifest::from_bytes("notes.bin", b"hello offline world", DEFAULT_CHUNK_SIZE);
+assert!(manifest.verify_chunk(0, b"hello offline world"));
+
+let mut crdt = WorkspaceCrdt::new();
+crdt.set("clipboard", "synced text", 1_700_000_000_000, &id.device_name);
+```
+
+### 3. DevOps / Self-Hosters & Power Users
+
+| Environment Variable | Default | Purpose |
+| --- | --- | --- |
+| `BLUEINK_PORT` | `4310` | TCP port for Web UI, REST API & WebDAV |
+| `BLUEINK_DIR` | `~/Documents` | Initial shared root folder jailed against `..` traversal |
+| `BLUEINK_PIN` | Random 6-digit | Pin a fixed 6-digit pairing PIN (must be 6 ASCII digits) |
+| `BLUEINK_NO_OPEN` | *(unset)* | Set to `1` to prevent auto-opening the browser on Windows |
+| `BLUEINK_SIMULATE_REMOTE` | *(unset)* | Set to `1` to force PIN/cookie auth even on loopback requests |
+
+**Network Note:** Allow inbound TCP `4310` on Private/Home Wi-Fi only (never expose plaintext HTTP `4310` directly to the public internet). End-to-end encrypted WAN P2P transport is listed in the *In Testing* row above.
+
+### 4. Reviewers / Hiring Managers (60-Second Check)
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo run --release --example bench_blueink
+cargo build --release --bin blueink
+```
+Expected result: `11/11` tests pass (`5` core + `5` daemon + `1` wasm), `0` clippy warnings, `BLUEINK_CORE_BENCHMARK` printed, and `target/release/blueink.exe` at **`2.24 MiB`**.
+
 Licensed under the [MIT License](LICENSE-MIT). See [SECURITY.md](SECURITY.md) for responsible disclosure.
