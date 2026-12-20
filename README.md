@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/cover.png" alt="BlueInk — Your personal cloud over Wi-Fi with zero cloud fees" width="100%" />
+</p>
+
 # BlueInk *(v0.4.0 — Encrypted Local-First Personal Cloud)*
 
 **A single-file, pure-Rust personal cloud daemon that lets you pair devices once, stream multi-GB files over Wi-Fi with HTTP `Range` resume and BLAKE3 delta chunks, mount a read/write WebDAV drive, discover nearby peers with Ed25519 beacons, and turn on post-quantum-capable TLS 1.3 — with zero cloud servers and zero C/OpenSSL dependencies.**
