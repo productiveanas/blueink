@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "blueink-core"
-version = "1.0.0"
+version = "0.3.0-beta"
 dependencies = [
  "base64",
  "blake3",
@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "blueink-daemon"
-version = "1.0.0"
+version = "0.3.0-beta"
 dependencies = [
  "blake3",
  "blueink-core",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "blueink-wasm"
-version = "1.0.0"
+version = "0.3.0-beta"
 dependencies = [
  "blueink-core",
  "serde_json",

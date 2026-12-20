@@ -1,7 +1,8 @@
 use blueink_core::{DeviceIdentity, GhostDriveMount, WorkspaceCrdt};
 use qrcode::{render::svg, QrCode};
 use rand_core::{OsRng, RngCore};
-use std::collections::HashSet;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
@@ -10,20 +11,35 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DESKTOP_UI_HTML: &str = include_str!("../ui/desktop.html");
 const GUEST_WEB_HTML: &str = include_str!("../ui/guest.html");
+
+const PIN_MAX_FAILURES: u32 = 5;
+const PIN_LOCKOUT_SECS: u64 = 60;
+const SOCKET_TIMEOUT_SECS: u64 = 15;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedState {
+    identity_secret_hex: String,
+    session_hashes: HashSet<String>,
+    shared_dir: String,
+    clipboard: String,
+}
 
 struct DaemonState {
     identity: DeviceIdentity,
     crdt: WorkspaceCrdt,
     mount: GhostDriveMount,
+    state_file: Option<PathBuf>,
     lan_ip: String,
     port: u16,
     pair_pin: String,
     pair_token: String,
-    sessions: HashSet<String>,
+    session_hashes: HashSet<String>,
+    failed_pin_attempts: HashMap<String, (u32, u64)>,
     clipboard: String,
     timeline: Vec<String>,
 }
@@ -35,15 +51,40 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|x| format!("{:02x}", x)).collect()
+}
+
+fn hex_to_32_bytes(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
 fn random_hex(bytes_len: usize) -> String {
     let mut b = vec![0u8; bytes_len];
     OsRng.fill_bytes(&mut b);
-    b.iter().map(|x| format!("{:02x}", x)).collect()
+    bytes_to_hex(&b)
 }
 
 fn random_6_digit_pin() -> String {
     let n = OsRng.next_u32() % 1_000_000;
     format!("{:06}", n)
+}
+
+/// Constant-time string comparison via BLAKE3 digest equality (uses `constant_time_eq`).
+fn ct_eq(a: &str, b: &str) -> bool {
+    blake3::hash(a.as_bytes()) == blake3::hash(b.as_bytes())
+}
+
+/// Only BLAKE3 digests of session tokens are kept in memory and persisted on disk.
+fn hash_session_token(raw_token: &str) -> String {
+    blake3::hash(raw_token.as_bytes()).to_hex().to_string()
 }
 
 fn detect_lan_ip() -> String {
@@ -135,6 +176,42 @@ fn default_shared_dir() -> PathBuf {
     env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+fn default_state_dir() -> PathBuf {
+    if let Ok(custom) = env::var("BLUEINK_STATE_DIR") {
+        if !custom.trim().is_empty() {
+            return PathBuf::from(custom);
+        }
+    }
+    user_home_dir().join(".blueink")
+}
+
+fn persist_state(st: &DaemonState) {
+    let Some(ref path) = st.state_file else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let data = PersistedState {
+        identity_secret_hex: bytes_to_hex(&st.identity.secret_bytes()),
+        session_hashes: st.session_hashes.clone(),
+        shared_dir: st.mount.root_dir.to_string_lossy().to_string(),
+        clipboard: st.clipboard.clone(),
+    };
+    let Ok(json) = serde_json::to_vec_pretty(&data) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if fs::write(&tmp, &json).is_ok() {
+        let _ = fs::rename(&tmp, path);
+    }
+}
+
+fn load_persisted_state(path: &Path) -> Option<PersistedState> {
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 fn resolve_jailed_path(root: &Path, rel: &str) -> Option<PathBuf> {
     let clean_rel = rel.trim().trim_start_matches(['/', '\\']);
     if clean_rel.contains("..") {
@@ -198,12 +275,41 @@ fn list_dir_entries(root: &Path, sub: &str) -> Vec<serde_json::Value> {
     items.into_iter().take(120).collect()
 }
 
-fn build_initial_state(port: u16, root_dir: PathBuf) -> DaemonState {
+fn build_initial_state_with_store(
+    port: u16,
+    fallback_root_dir: PathBuf,
+    state_dir: Option<PathBuf>,
+) -> DaemonState {
     let lan_ip = detect_lan_ip();
     let host_name = env::var("COMPUTERNAME")
         .or_else(|_| env::var("HOSTNAME"))
         .unwrap_or_else(|_| "My-PC".into());
-    let identity = DeviceIdentity::generate(&host_name);
+
+    let state_file = state_dir.map(|d| d.join("state.json"));
+    let loaded = state_file.as_deref().and_then(load_persisted_state);
+
+    let (identity, session_hashes, root_dir, initial_clip, restored) = match loaded {
+        Some(p) => {
+            let id = hex_to_32_bytes(&p.identity_secret_hex)
+                .map(|secret| DeviceIdentity::from_secret_bytes(&host_name, secret))
+                .unwrap_or_else(|| DeviceIdentity::generate(&host_name));
+            let saved_dir = PathBuf::from(&p.shared_dir);
+            let dir = if env::var("BLUEINK_DIR").is_err() && saved_dir.is_dir() {
+                saved_dir
+            } else {
+                fallback_root_dir
+            };
+            (id, p.session_hashes, dir, p.clipboard, true)
+        }
+        None => (
+            DeviceIdentity::generate(&host_name),
+            HashSet::new(),
+            fallback_root_dir,
+            format!("http://{}:{}/", lan_ip, port),
+            false,
+        ),
+    };
+
     let pair_pin = env::var("BLUEINK_PIN")
         .ok()
         .filter(|s| s.len() == 6 && s.chars().all(|c| c.is_ascii_digit()))
@@ -211,7 +317,6 @@ fn build_initial_state(port: u16, root_dir: PathBuf) -> DaemonState {
     let pair_token = random_hex(16);
 
     let now = unix_now();
-    let initial_clip = format!("http://{}:{}/", lan_ip, port);
     let mut crdt = WorkspaceCrdt::new();
     crdt.set("clipboard", &initial_clip, now * 1000, &host_name);
 
@@ -221,21 +326,35 @@ fn build_initial_state(port: u16, root_dir: PathBuf) -> DaemonState {
         format!("http://127.0.0.1:{}/dav/", port),
     );
 
-    DaemonState {
+    let start_msg = if restored {
+        format!(
+            "BlueInk v{} ready (restored {} paired device(s))",
+            APP_VERSION,
+            session_hashes.len()
+        )
+    } else {
+        format!(
+            "BlueInk v{} ready on Wi-Fi (http://{}:{}/) — protected by 6-digit PIN & QR pairing",
+            APP_VERSION, lan_ip, port
+        )
+    };
+
+    let st = DaemonState {
         identity,
         crdt,
         mount,
-        lan_ip: lan_ip.clone(),
+        state_file,
+        lan_ip,
         port,
         pair_pin,
         pair_token,
-        sessions: HashSet::new(),
+        session_hashes,
+        failed_pin_attempts: HashMap::new(),
         clipboard: initial_clip,
-        timeline: vec![format!(
-            "BlueInk ready on Wi-Fi (http://{}:{}/) — protected by 6-digit PIN & QR pairing",
-            lan_ip, port
-        )],
-    }
+        timeline: vec![start_msg],
+    };
+    persist_state(&st);
+    st
 }
 
 struct HttpReq {
@@ -247,7 +366,7 @@ struct HttpReq {
 
 fn read_http_request(stream: &mut TcpStream) -> Option<HttpReq> {
     let mut raw = Vec::new();
-    let mut chunk = [0u8; 8192];
+    let mut chunk = [0u8; 16384];
     let mut header_end: Option<usize> = None;
     let mut content_length: usize = 0;
 
@@ -306,7 +425,7 @@ fn read_http_request(stream: &mut TcpStream) -> Option<HttpReq> {
 
 fn write_http(mut stream: TcpStream, status: &str, content_type: &str, body: &[u8], extra_headers: &str) {
     let header = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{}Connection: close\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}Connection: close\r\n\r\n",
         status,
         content_type,
         body.len(),
@@ -342,21 +461,34 @@ fn is_authorized(is_local: bool, cookie_hdr: &str, st: &DaemonState) -> bool {
         return true;
     }
     extract_session_cookie(cookie_hdr)
-        .map(|tok| st.sessions.contains(&tok))
+        .map(|tok| st.session_hashes.contains(&hash_session_token(&tok)))
         .unwrap_or(false)
 }
 
 fn handle_client(mut stream: TcpStream, peer: Option<SocketAddr>, state: Arc<Mutex<DaemonState>>) {
+    let timeout = Some(Duration::from_secs(SOCKET_TIMEOUT_SECS));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+
     let Some(req) = read_http_request(&mut stream) else {
         return;
     };
+    let peer_ip = peer
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|| "unknown".into());
     let is_local = peer.map(|a| a.ip().is_loopback()).unwrap_or(false)
         && env::var("BLUEINK_SIMULATE_REMOTE").is_err();
     let path_only = req.full_path.split('?').next().unwrap_or("/");
     let body_str = String::from_utf8_lossy(&req.body);
 
     if req.method == "OPTIONS" {
-        write_http(stream, "204 No Content", "text/plain", b"", "DAV: 1\r\nAllow: OPTIONS, GET, HEAD, POST, PROPFIND\r\n");
+        write_http(
+            stream,
+            "204 No Content",
+            "text/plain",
+            b"",
+            "DAV: 1\r\nAllow: OPTIONS, GET, HEAD, POST, PROPFIND\r\n",
+        );
         return;
     }
 
@@ -364,11 +496,13 @@ fn handle_client(mut stream: TcpStream, peer: Option<SocketAddr>, state: Arc<Mut
     if req.method == "GET" && path_only == "/" {
         if let Some(tok) = query_param(&req.full_path, "pair") {
             let mut st = state.lock().unwrap();
-            if tok == st.pair_token {
+            if ct_eq(&tok, &st.pair_token) {
                 let sid = random_hex(24);
-                st.sessions.insert(sid.clone());
+                st.session_hashes.insert(hash_session_token(&sid));
+                st.failed_pin_attempts.remove(&peer_ip);
                 st.timeline.insert(0, "New phone/device paired via QR scan".into());
                 st.timeline.truncate(15);
+                persist_state(&st);
                 let hdr = format!(
                     "Set-Cookie: blueink_session={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000\r\nLocation: /\r\n",
                     sid
@@ -386,23 +520,77 @@ fn handle_client(mut stream: TcpStream, peer: Option<SocketAddr>, state: Arc<Mut
         return;
     }
 
-    // 6-Digit PIN Pairing Endpoint (for remote devices on Wi-Fi)
+    // 6-Digit PIN Pairing Endpoint with per-IP brute-force lockout (5 failures -> 60s 429)
     if req.method == "POST" && path_only == "/api/pair" {
         let v: serde_json::Value = serde_json::from_str(&body_str).unwrap_or_default();
         let pin = v["pin"].as_str().unwrap_or("").trim();
+        let now = unix_now();
         let mut st = state.lock().unwrap();
-        if pin == st.pair_pin {
+
+        if let Some((_, locked_until)) = st.failed_pin_attempts.get(&peer_ip).copied() {
+            if locked_until > now {
+                let wait = locked_until - now;
+                let resp = serde_json::json!({
+                    "ok": false,
+                    "error": format!("Too many failed PIN attempts. Try again in {} seconds.", wait),
+                    "retryAfterSecs": wait,
+                });
+                let hdr = format!("Retry-After: {}\r\n", wait);
+                write_http(
+                    stream,
+                    "429 Too Many Requests",
+                    "application/json",
+                    &serde_json::to_vec(&resp).unwrap_or_default(),
+                    &hdr,
+                );
+                return;
+            }
+        }
+
+        if ct_eq(pin, &st.pair_pin) {
             let sid = random_hex(24);
-            st.sessions.insert(sid.clone());
+            st.session_hashes.insert(hash_session_token(&sid));
+            st.failed_pin_attempts.remove(&peer_ip);
             st.timeline.insert(0, "New device paired via 6-digit PIN".into());
             st.timeline.truncate(15);
+            persist_state(&st);
             let hdr = format!(
                 "Set-Cookie: blueink_session={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000\r\n",
                 sid
             );
             write_http(stream, "200 OK", "application/json", br#"{"ok":true}"#, &hdr);
         } else {
-            write_http(stream, "401 Unauthorized", "application/json", br#"{"ok":false,"error":"Incorrect 6-digit pairing PIN"}"#, "");
+            let entry = st.failed_pin_attempts.entry(peer_ip).or_insert((0, 0));
+            entry.0 += 1;
+            if entry.0 >= PIN_MAX_FAILURES {
+                entry.1 = now + PIN_LOCKOUT_SECS;
+                let resp = serde_json::json!({
+                    "ok": false,
+                    "error": format!("Too many failed PIN attempts. Locked for {} seconds.", PIN_LOCKOUT_SECS),
+                    "retryAfterSecs": PIN_LOCKOUT_SECS,
+                });
+                let hdr = format!("Retry-After: {}\r\n", PIN_LOCKOUT_SECS);
+                write_http(
+                    stream,
+                    "429 Too Many Requests",
+                    "application/json",
+                    &serde_json::to_vec(&resp).unwrap_or_default(),
+                    &hdr,
+                );
+            } else {
+                let remaining = PIN_MAX_FAILURES - entry.0;
+                let resp = serde_json::json!({
+                    "ok": false,
+                    "error": format!("Incorrect 6-digit pairing PIN ({} attempt(s) left before lockout).", remaining),
+                });
+                write_http(
+                    stream,
+                    "401 Unauthorized",
+                    "application/json",
+                    &serde_json::to_vec(&resp).unwrap_or_default(),
+                    "",
+                );
+            }
         }
         return;
     }
@@ -448,6 +636,58 @@ fn handle_client(mut stream: TcpStream, peer: Option<SocketAddr>, state: Arc<Mut
     }
 
     match (req.method.as_str(), path_only) {
+        ("POST", "/api/logout") => {
+            let mut st = state.lock().unwrap();
+            if let Some(tok) = extract_session_cookie(&req.cookie_header) {
+                st.session_hashes.remove(&hash_session_token(&tok));
+                st.timeline.insert(0, "Remote session signed out".into());
+                st.timeline.truncate(15);
+                persist_state(&st);
+            }
+            let clear = "Set-Cookie: blueink_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0\r\n";
+            write_http(stream, "200 OK", "application/json", br#"{"ok":true}"#, clear);
+        }
+        ("POST", "/api/sessions/revoke") => {
+            if !is_local {
+                write_http(
+                    stream,
+                    "403 Forbidden",
+                    "application/json",
+                    br#"{"ok":false,"error":"Only the host PC can revoke paired devices"}"#,
+                    "",
+                );
+                return;
+            }
+            let mut st = state.lock().unwrap();
+            let count = st.session_hashes.len();
+            st.session_hashes.clear();
+            st.pair_token = random_hex(16);
+            st.failed_pin_attempts.clear();
+            st.timeline.insert(0, format!("Revoked {} paired session(s) & rotated QR link", count));
+            st.timeline.truncate(15);
+            persist_state(&st);
+            let resp = serde_json::json!({ "ok": true, "revoked": count });
+            write_http(stream, "200 OK", "application/json", &serde_json::to_vec(&resp).unwrap_or_default(), "");
+        }
+        ("POST", "/api/pin/rotate") => {
+            if !is_local {
+                write_http(
+                    stream,
+                    "403 Forbidden",
+                    "application/json",
+                    br#"{"ok":false,"error":"Only the host PC can rotate the pairing PIN"}"#,
+                    "",
+                );
+                return;
+            }
+            let mut st = state.lock().unwrap();
+            st.pair_pin = random_6_digit_pin();
+            st.pair_token = random_hex(16);
+            st.timeline.insert(0, "Generated a new 6-digit PIN & QR pairing code".into());
+            st.timeline.truncate(15);
+            let resp = serde_json::json!({ "ok": true, "pairPin": st.pair_pin });
+            write_http(stream, "200 OK", "application/json", &serde_json::to_vec(&resp).unwrap_or_default(), "");
+        }
         ("GET", "/api/status") => {
             let sub = query_param(&req.full_path, "sub").unwrap_or_default();
             let st = state.lock().unwrap();
@@ -465,13 +705,13 @@ fn handle_client(mut stream: TcpStream, peer: Option<SocketAddr>, state: Arc<Mut
                 "ok": true,
                 "paired": true,
                 "isHostPc": is_local,
-                "version": "0.2.0-beta",
+                "version": APP_VERSION,
                 "stage": "Beta · Local Wi-Fi Ready",
                 "deviceName": st.identity.device_name,
                 "fingerprint": st.identity.fingerprint(),
                 "lanUrl": lan_url,
                 "pairPin": if is_local { Some(&st.pair_pin) } else { None },
-                "pairedCount": st.sessions.len(),
+                "pairedCount": st.session_hashes.len(),
                 "webdavUrl": st.mount.webdav_endpoint,
                 "sharedFolder": st.mount.root_dir.to_string_lossy(),
                 "currentSub": sub,
@@ -497,6 +737,7 @@ fn handle_client(mut stream: TcpStream, peer: Option<SocketAddr>, state: Arc<Mut
             st.mount.root_dir = p.clone();
             st.timeline.insert(0, format!("Shared folder switched to {}", p.display()));
             st.timeline.truncate(15);
+            persist_state(&st);
             write_http(stream, "200 OK", "application/json", br#"{"ok":true}"#, "");
         }
         ("GET", "/api/clipboard") => {
@@ -514,6 +755,7 @@ fn handle_client(mut stream: TcpStream, peer: Option<SocketAddr>, state: Arc<Mut
             st.crdt.set("clipboard", &text, now * 1000, &dev);
             st.timeline.insert(0, format!("Clipboard synced ({} chars)", text.len()));
             st.timeline.truncate(15);
+            persist_state(&st);
             let bytes = serde_json::to_vec(&serde_json::json!({ "ok": true, "text": st.clipboard })).unwrap_or_default();
             write_http(stream, "200 OK", "application/json", &bytes, "");
         }
@@ -528,7 +770,7 @@ fn handle_client(mut stream: TcpStream, peer: Option<SocketAddr>, state: Arc<Mut
                 Ok(_) => {
                     let hash = blake3::hash(&req.body).to_hex().to_string();
                     let short_hash = &hash[..12];
-                    st.timeline.insert(0, format!("Received {} ({} bytes · verified)", name, req.body.len()));
+                    st.timeline.insert(0, format!("Received {} ({} bytes · BLAKE3 {})", name, req.body.len(), short_hash));
                     st.timeline.truncate(15);
                     let resp = serde_json::json!({
                         "ok": true,
@@ -561,10 +803,10 @@ fn handle_client(mut stream: TcpStream, peer: Option<SocketAddr>, state: Arc<Mut
         }
         ("PROPFIND", p) if p.starts_with("/dav") => {
             let st = state.lock().unwrap();
-            let entries = st.mount.list_entries();
+            let entries = st.mount.list_metadata();
             let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">");
             xml.push_str("<D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>");
-            for e in entries.iter().take(60) {
+            for e in entries.iter().take(120) {
                 let res_type = if e.is_dir { "<D:collection/>" } else { "" };
                 xml.push_str(&format!(
                     "<D:response><D:href>/dav/{}</D:href><D:propstat><D:prop><D:resourcetype>{}</D:resourcetype><D:getcontentlength>{}</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
@@ -601,15 +843,18 @@ fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(4310);
     let root_dir = default_shared_dir();
+    let state_dir = default_state_dir();
 
     match cmd {
         "status" => {
-            let st = build_initial_state(port, root_dir);
+            let st = build_initial_state_with_store(port, root_dir, Some(state_dir));
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "version": "0.2.0-beta",
+                    "version": APP_VERSION,
                     "device": st.identity.device_name,
+                    "fingerprint": st.identity.fingerprint(),
+                    "pairedCount": st.session_hashes.len(),
                     "lanUrl": format!("http://{}:{}/", st.lan_ip, port),
                     "sharedFolder": st.mount.root_dir.to_string_lossy(),
                 }))
@@ -617,21 +862,23 @@ fn main() {
             );
         }
         _ => {
-            let initial = build_initial_state(port, root_dir);
+            let initial = build_initial_state_with_store(port, root_dir, Some(state_dir.clone()));
             let lan_ip = initial.lan_ip.clone();
             let pin = initial.pair_pin.clone();
             let shared = initial.mount.root_dir.display().to_string();
+            let restored_count = initial.session_hashes.len();
             let state = Arc::new(Mutex::new(initial));
             let bind_addr = format!("0.0.0.0:{}", port);
             let listener = TcpListener::bind(&bind_addr).expect("bind blueink daemon");
 
             println!("==============================================================");
-            println!("  BlueInk v0.2.0-beta — Secure Local Personal Cloud");
+            println!("  BlueInk v{} — Secure Local Personal Cloud", APP_VERSION);
             println!("==============================================================");
             println!("  This PC:       http://127.0.0.1:{}/", port);
             println!("  Phone / Wi-Fi: http://{}:{}/", lan_ip, port);
-            println!("  6-Digit PIN:   {} (required for remote Wi-Fi devices)", pin);
+            println!("  6-Digit PIN:   {} (5 tries / 60s lockout)", pin);
             println!("  Shared Folder: {}", shared);
+            println!("  Paired State:  {} ({} restored)", state_dir.join("state.json").display(), restored_count);
             println!("  Windows Drive: net use Z: http://127.0.0.1:{}/dav/", port);
             println!("==============================================================");
 
@@ -659,6 +906,13 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn constant_time_eq_matches_only_exact_strings() {
+        assert!(ct_eq("123456", "123456"));
+        assert!(!ct_eq("123456", "123457"));
+        assert!(!ct_eq("123456", "12345"));
+    }
+
+    #[test]
     fn safe_filename_neutralizes_traversal_and_special_chars() {
         assert_eq!(safe_filename("../../Windows/System32/evil.exe"), "evil.exe");
         assert_eq!(safe_filename("%2e%2e%2fsecret.txt"), "secret.txt");
@@ -677,15 +931,14 @@ mod tests {
 
     #[test]
     fn resolve_jailed_path_blocks_parent_escape_and_allows_nested_files() {
-        let base = env::temp_dir().join(format!("blueink_jail_test_{}", unix_now()));
+        let base = env::temp_dir().join(format!("blueink_jail_test_{}", random_hex(4)));
         let nested = base.join("docs");
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&nested).unwrap();
         let file = nested.join("hello.txt");
         fs::write(&file, b"ok").unwrap();
 
-        let ok = resolve_jailed_path(&base, "docs/hello.txt");
-        assert!(ok.is_some());
+        assert!(resolve_jailed_path(&base, "docs/hello.txt").is_some());
         assert!(resolve_jailed_path(&base, "../outside.txt").is_none());
         assert!(resolve_jailed_path(&base, "docs/../../outside.txt").is_none());
 
@@ -694,14 +947,95 @@ mod tests {
 
     #[test]
     fn authorization_blocks_unpaired_remote_and_allows_paired_session() {
-        let base = env::temp_dir().join(format!("blueink_auth_test_{}", unix_now()));
+        let base = env::temp_dir().join(format!("blueink_auth_test_{}", random_hex(4)));
         fs::create_dir_all(&base).unwrap();
-        let mut st = build_initial_state(0, base.clone());
+        let mut st = build_initial_state_with_store(0, base.clone(), None);
         assert!(is_authorized(true, "", &st));
         assert!(!is_authorized(false, "", &st));
         assert!(!is_authorized(false, "blueink_session=forged", &st));
-        st.sessions.insert("valid-tok".into());
+        st.session_hashes.insert(hash_session_token("valid-tok"));
         assert!(is_authorized(false, "blueink_session=valid-tok", &st));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn state_persists_identity_and_sessions_across_restarts_and_revokes() {
+        let root = env::temp_dir().join(format!("blueink_persist_root_{}", random_hex(4)));
+        let store = env::temp_dir().join(format!("blueink_persist_store_{}", random_hex(4)));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&store);
+        fs::create_dir_all(&root).unwrap();
+
+        let mut first = build_initial_state_with_store(0, root.clone(), Some(store.clone()));
+        let fp = first.identity.fingerprint();
+        first.session_hashes.insert(hash_session_token("phone-secret-token"));
+        first.clipboard = "persisted-clip".into();
+        persist_state(&first);
+
+        // Reload from disk — raw secret token must never appear in state.json
+        let raw_json = fs::read_to_string(store.join("state.json")).unwrap();
+        assert!(!raw_json.contains("phone-secret-token"));
+
+        let mut reloaded = build_initial_state_with_store(0, root.clone(), Some(store.clone()));
+        assert_eq!(reloaded.identity.fingerprint(), fp);
+        assert_eq!(reloaded.clipboard, "persisted-clip");
+        assert!(is_authorized(false, "blueink_session=phone-secret-token", &reloaded));
+
+        // Revoke clears sessions across reloads
+        reloaded.session_hashes.clear();
+        persist_state(&reloaded);
+        let after_revoke = build_initial_state_with_store(0, root.clone(), Some(store.clone()));
+        assert!(!is_authorized(false, "blueink_session=phone-secret-token", &after_revoke));
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&store);
+    }
+
+    #[test]
+    fn pin_lockout_blocks_after_five_failures_with_429() {
+        let base = env::temp_dir().join(format!("blueink_lockout_{}", random_hex(4)));
+        fs::create_dir_all(&base).unwrap();
+        let mut init = build_initial_state_with_store(0, base.clone(), None);
+        init.pair_pin = "246810".into();
+        let state = Arc::new(Mutex::new(init));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv_state = Arc::clone(&state);
+        let srv = thread::spawn(move || {
+            for _ in 0..6 {
+                if let Ok((stream, peer)) = listener.accept() {
+                    handle_client(stream, Some(peer), Arc::clone(&srv_state));
+                }
+            }
+        });
+
+        let send_pin = |pin: &str| -> String {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let body = format!("{{\"pin\":\"{}\"}}", pin);
+            let req = format!(
+                "POST /api/pair HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        for _ in 0..4 {
+            assert!(send_pin("000000").starts_with("HTTP/1.1 401 Unauthorized"));
+        }
+        let fifth = send_pin("000000");
+        assert!(fifth.starts_with("HTTP/1.1 429 Too Many Requests"));
+        assert!(fifth.contains("Retry-After: 60"));
+
+        // Even the correct PIN is blocked during lockout window
+        let sixth = send_pin("246810");
+        assert!(sixth.starts_with("HTTP/1.1 429 Too Many Requests"));
+
+        srv.join().unwrap();
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -711,7 +1045,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
 
-        let state = Arc::new(Mutex::new(build_initial_state(0, base.clone())));
+        let state = Arc::new(Mutex::new(build_initial_state_with_store(0, base.clone(), None)));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
 

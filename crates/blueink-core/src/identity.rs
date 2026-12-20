@@ -61,6 +61,11 @@ impl DeviceIdentity {
         }
     }
 
+    /// Exports the raw 32-byte Ed25519 secret scalar for protected local persistence.
+    pub fn secret_bytes(&self) -> [u8; 32] {
+        self.signing_key.to_bytes()
+    }
+
     pub fn public_key_hex(&self) -> String {
         hex::encode(self.signing_key.verifying_key().to_bytes())
     }

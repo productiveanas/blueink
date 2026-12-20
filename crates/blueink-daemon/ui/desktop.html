@@ -4,17 +4,15 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>BlueInk — Secure Local Personal Cloud</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
   :root {
     color-scheme: light;
     --canvas: #eef2f8;
     --mica-wash: radial-gradient(900px 600px at 14% 8%, rgba(219, 234, 254, 0.85), transparent 65%),
                  radial-gradient(800px 550px at 88% 12%, rgba(224, 231, 255, 0.72), transparent 60%);
-    --surface: rgba(255, 255, 255, 0.84);
+    --surface: rgba(255, 255, 255, 0.88);
     --surface-solid: #ffffff;
-    --border: rgba(15, 23, 42, 0.085);
+    --border: rgba(15, 23, 42, 0.09);
     --border-strong: rgba(15, 23, 42, 0.16);
     --ink: #0f172a;
     --muted: #475569;
@@ -22,10 +20,10 @@
     --cobalt-soft: rgba(29, 78, 216, 0.10);
     --ok: #15803d;
     --ok-soft: rgba(21, 128, 61, 0.11);
-    --warn: #b45309;
-    --warn-soft: rgba(180, 83, 9, 0.12);
-    --font: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-    --mono: 'JetBrains Mono', ui-monospace, monospace;
+    --danger: #b91c1c;
+    --danger-soft: rgba(185, 28, 28, 0.10);
+    --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, "Cascadia Code", Consolas, "Liberation Mono", Menlo, monospace;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
@@ -36,9 +34,7 @@
     min-block-size: 100dvh;
     -webkit-font-smoothing: antialiased;
   }
-  .pair-gate {
-    min-block-size: 100dvh; display: none; place-items: center; padding: 24px;
-  }
+  .pair-gate { min-block-size: 100dvh; display: none; place-items: center; padding: 24px; }
   .pair-card {
     inline-size: min(420px, 100%); background: #fff; border: 1px solid var(--border-strong);
     border-radius: 20px; padding: 28px; box-shadow: 0 24px 50px -28px rgba(15,23,42,0.3); text-align: center;
@@ -53,7 +49,7 @@
   .os-shell { display: grid; grid-template-columns: 74px minmax(0, 1fr); min-block-size: 100dvh; }
   .rail {
     display: flex; flex-direction: column; align-items: center; padding: 18px 8px; gap: 6px;
-    border-inline-end: 1px solid var(--border); background: rgba(248, 250, 254, 0.72); backdrop-filter: blur(20px);
+    border-inline-end: 1px solid var(--border); background: rgba(248, 250, 254, 0.78); backdrop-filter: blur(20px);
   }
   .brand-mark {
     inline-size: 42px; block-size: 42px; border-radius: 13px;
@@ -70,13 +66,14 @@
 
   .workspace { display: flex; flex-direction: column; padding: 18px 26px 26px; gap: 16px; min-inline-size: 0; }
   .topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-  .topbar h1 { font-size: 21px; font-weight: 700; letter-spacing: -0.02em; display: flex; align-items: center; gap: 10px; }
+  .topbar h1 { font-size: 21px; font-weight: 700; letter-spacing: -0.02em; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .beta-pill { font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 999px; background: var(--ok-soft); color: var(--ok); }
   .top-pill {
     display: inline-flex; align-items: center; gap: 6px; padding: 7px 13px; border-radius: 999px;
     border: 1px solid var(--border); background: var(--surface-solid); color: var(--ink); font-size: 12.5px; font-weight: 600; text-decoration: none; cursor: pointer;
   }
   .top-pill.primary { background: var(--cobalt); border-color: var(--cobalt); color: #fff; }
+  .top-pill.danger { color: var(--danger); border-color: rgba(185,28,28,0.22); }
 
   .main-grid { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(320px, 0.95fr); gap: 16px; align-items: start; }
   .col-stack { display: flex; flex-direction: column; gap: 14px; min-inline-size: 0; }
@@ -88,18 +85,18 @@
   .section-title { font-size: 15px; font-weight: 700; }
   .section-sub { font-size: 12.5px; color: var(--muted); }
 
-  /* Real Scannable QR + 6-Digit PIN Card */
-  .pair-banner { display: grid; grid-template-columns: 124px 1fr; gap: 18px; align-items: center; }
+  .pair-banner { display: grid; grid-template-columns: 128px 1fr; gap: 18px; align-items: center; }
   .qr-frame {
-    inline-size: 124px; block-size: 124px; border-radius: 14px; background: #fff;
+    inline-size: 128px; block-size: 128px; border-radius: 14px; background: #fff;
     border: 1px solid var(--border-strong); padding: 6px; display: grid; place-items: center; overflow: hidden;
   }
   .qr-frame img { inline-size: 100%; block-size: 100%; display: block; }
+  .pair-controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-block-start: 10px; }
   .pin-chip {
     display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 10px;
-    background: var(--cobalt-soft); color: var(--cobalt); font-family: var(--mono); font-size: 14px; font-weight: 700; margin-block-start: 8px;
+    background: var(--cobalt-soft); color: var(--cobalt); font-family: var(--mono); font-size: 14px; font-weight: 700;
   }
-  .lan-inline { font-family: var(--mono); font-size: 12px; color: var(--muted); margin-block-start: 6px; }
+  .inline-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-family: var(--mono); font-size: 12px; color: var(--muted); margin-block-start: 8px; }
 
   .folder-pills { display: flex; gap: 6px; flex-wrap: wrap; margin-block-end: 10px; }
   .folder-pill {
@@ -108,23 +105,35 @@
   }
   .folder-pill:hover { border-color: var(--cobalt); color: var(--cobalt); }
 
-  .upload-zone {
-    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-    padding: 13px 15px; border-radius: 14px; border: 1.5px dashed rgba(29, 78, 216, 0.35);
-    background: rgba(29, 78, 216, 0.04);
+  .search-input {
+    inline-size: 100%; padding: 8px 12px; border-radius: 10px; border: 1px solid var(--border-strong);
+    background: var(--surface-solid); font-family: var(--font); font-size: 12.5px; margin-block-start: 10px;
   }
+
+  .upload-zone {
+    display: flex; flex-direction: column; gap: 10px;
+    padding: 13px 15px; border-radius: 14px; border: 1.5px dashed rgba(29, 78, 216, 0.35);
+    background: rgba(29, 78, 216, 0.04); transition: background 140ms ease, border-color 140ms ease;
+  }
+  .upload-zone.drag-over { background: rgba(29, 78, 216, 0.11); border-color: var(--cobalt); }
+  .upload-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .progress-wrap { inline-size: 100%; block-size: 6px; border-radius: 999px; background: rgba(15,23,42,0.08); overflow: hidden; display: none; }
+  .progress-bar { block-size: 100%; inline-size: 0%; background: var(--cobalt); transition: inline-size 120ms ease; }
+
   .btn {
-    padding: 8px 14px; border-radius: 10px; border: 1px solid var(--cobalt); background: var(--cobalt);
+    padding: 7px 13px; border-radius: 10px; border: 1px solid var(--cobalt); background: var(--cobalt);
     color: #fff; font-size: 12.5px; font-weight: 600; cursor: pointer;
   }
   .btn.ghost { background: var(--surface-solid); color: var(--ink); border-color: var(--border-strong); }
+  .btn.danger { background: var(--danger-soft); color: var(--danger); border-color: rgba(185,28,28,0.22); }
+  .btn.xs { padding: 4px 9px; font-size: 11px; border-radius: 7px; }
 
-  .vfs-list { display: flex; flex-direction: column; gap: 6px; margin-block-start: 10px; max-block-size: 320px; overflow-y: auto; }
+  .vfs-list { display: flex; flex-direction: column; gap: 6px; margin-block-start: 10px; max-block-size: 340px; overflow-y: auto; }
   .vfs-row {
-    display: grid; grid-template-columns: 28px minmax(0, 1fr) auto auto; align-items: center; gap: 10px;
+    display: grid; grid-template-columns: 34px minmax(0, 1fr) auto auto; align-items: center; gap: 10px;
     padding: 9px 11px; border-radius: 11px; background: var(--surface-solid); border: 1px solid var(--border); font-size: 13px;
   }
-  .vfs-icon { inline-size: 26px; block-size: 26px; border-radius: 7px; background: var(--cobalt-soft); color: var(--cobalt); display: grid; place-items: center; font-size: 10.5px; font-weight: 700; }
+  .vfs-icon { inline-size: 32px; block-size: 26px; border-radius: 7px; background: var(--cobalt-soft); color: var(--cobalt); display: grid; place-items: center; font-size: 10px; font-weight: 700; }
   .vfs-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .vfs-name.dir-link { color: var(--cobalt); cursor: pointer; }
   .vfs-size { font-family: var(--mono); font-size: 11px; color: var(--muted); }
@@ -134,10 +143,11 @@
     inline-size: 100%; min-block-size: 92px; padding: 11px 12px; border-radius: 12px;
     border: 1px solid var(--border-strong); background: var(--surface-solid); font-family: var(--font); font-size: 13px; resize: vertical;
   }
-  .clip-actions { display: flex; justify-content: space-between; align-items: center; margin-block-start: 8px; gap: 8px; }
+  .clip-actions { display: flex; justify-content: space-between; align-items: center; margin-block-start: 8px; gap: 8px; flex-wrap: wrap; }
+  .mount-row { display: flex; gap: 8px; align-items: center; }
   .mount-code {
-    display: block; padding: 10px 12px; border-radius: 10px; background: var(--surface-solid);
-    border: 1px solid var(--border); font-family: var(--mono); font-size: 11.5px; color: var(--cobalt); overflow-x: auto;
+    flex: 1; display: block; padding: 9px 11px; border-radius: 10px; background: var(--surface-solid);
+    border: 1px solid var(--border); font-family: var(--mono); font-size: 11.5px; color: var(--cobalt); overflow-x: auto; white-space: nowrap;
   }
   .tl-item { font-size: 12.5px; padding: 6px 0; border-block-end: 1px solid var(--border); color: var(--muted); }
   .tl-item:last-child { border-block-end: none; }
@@ -150,15 +160,14 @@
 </style>
 </head>
 <body>
-<!-- Remote Device PIN Lock Screen (blocks random Wi-Fi devices until paired) -->
 <div class="pair-gate" id="pairGate">
   <div class="pair-card">
     <div class="brand-mark" style="margin-inline:auto;">Bi</div>
     <h2>Pair with <span id="pairHost">Host PC</span></h2>
-    <p>For your privacy, remote devices must scan the QR code on your computer or enter its 6-digit pairing PIN.</p>
-    <input class="pin-input" id="pinInput" maxlength="6" inputmode="numeric" placeholder="000000" />
-    <button class="btn" style="inline-size:100%;padding:12px;" type="button" onclick="submitPin()">Unlock &amp; Pair Device</button>
-    <div id="pinErr" style="color:#b91c1c;font-size:12.5px;margin-top:10px;font-weight:600;"></div>
+    <p>For your privacy, remote devices must scan the QR code on your computer or enter its 6-digit pairing PIN. 5 wrong attempts lock pairing for 60 seconds.</p>
+    <input class="pin-input" id="pinInput" maxlength="6" inputmode="numeric" placeholder="000000" aria-label="6-digit pairing PIN" />
+    <button class="btn" style="inline-size:100%;padding:12px;" type="button" id="unlockBtn">Unlock &amp; Pair Device</button>
+    <div id="pinErr" style="color:#b91c1c;font-size:12.5px;margin-top:10px;font-weight:600;" role="alert"></div>
   </div>
 </div>
 
@@ -175,35 +184,41 @@
     </a>
     <a class="rail-item" href="/guest">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="9"/><path d="M2 12h20"/></svg>
-      <span>Guest</span>
+      <span>RAM View</span>
     </a>
   </nav>
 
   <main class="workspace">
     <header class="topbar">
-      <h1>BlueInk <span class="beta-pill">v0.2 Beta · PIN Protected</span></h1>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <h1>BlueInk <span class="beta-pill" id="versionPill">v0.3.0-beta · PIN Protected</span></h1>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
         <span class="top-pill" id="deviceBadge">Local Wi-Fi Ready</span>
-        <a class="top-pill primary" href="/guest">Guest Mode</a>
+        <a class="top-pill primary" href="/guest">RAM Viewer</a>
+        <button class="top-pill danger" id="logoutBtn" style="display:none;" type="button">Sign Out</button>
       </div>
     </header>
 
     <div class="main-grid">
       <div class="col-stack">
-        <!-- Real Camera-Scannable QR + 6-Digit PIN Card (Host PC Only) -->
         <section class="card pair-banner" id="hostPairCard">
           <div class="qr-frame">
-            <img src="/api/qr.svg" alt="Scan with phone camera to pair instantly" />
+            <img id="qrImg" src="/api/qr.svg" alt="Scan with phone camera to pair instantly" />
           </div>
           <div>
             <div class="section-title">Scan With Your Phone Camera to Pair Once</div>
-            <p class="section-sub" style="margin-top:4px;">Your phone stays locked to this computer over your local Wi-Fi — nobody else on the network can open your files without this QR or 6-digit PIN.</p>
-            <div class="pin-chip">PIN: <span id="pairPinText">------</span></div>
-            <div class="lan-inline">Wi-Fi Link: <strong id="lanUrl">http://127.0.0.1:4310/</strong></div>
+            <p class="section-sub" style="margin-top:4px;">Your phone stays paired across PC restarts using hashed sessions — revoke any time if a device is lost.</p>
+            <div class="pair-controls">
+              <div class="pin-chip">PIN: <span id="pairPinText">------</span></div>
+              <button class="btn ghost xs" type="button" id="rotatePinBtn">New PIN &amp; QR</button>
+              <button class="btn danger xs" type="button" id="revokeBtn">Revoke Paired Devices</button>
+            </div>
+            <div class="inline-row">
+              <span>Wi-Fi Link: <strong id="lanUrl">http://127.0.0.1:4310/</strong></span>
+              <button class="btn ghost xs" type="button" id="copyLanBtn">Copy URL</button>
+            </div>
           </div>
         </section>
 
-        <!-- Shared Folder Switcher, Subfolder Breadcrumb, Upload & Download -->
         <section class="card" id="files">
           <div class="section-head">
             <div>
@@ -211,24 +226,28 @@
               <div class="section-sub" id="sharedFolder">Loading...</div>
             </div>
             <div style="display:flex;gap:6px;">
-              <button class="btn ghost" id="upBtn" style="display:none;" type="button" onclick="goUpDir()">↑ Back</button>
-              <button class="btn ghost" type="button" onclick="loadStatus()">Refresh</button>
+              <button class="btn ghost xs" id="upBtn" style="display:none;" type="button">↑ Back</button>
+              <button class="btn ghost xs" id="refreshBtn" type="button">Refresh</button>
             </div>
           </div>
 
           <div class="folder-pills" id="folderPills"></div>
 
-          <div class="upload-zone">
-            <div>
-              <strong style="font-size:13px;">Send a File Straight to This PC</strong>
-              <div style="font-size:12px;color:var(--muted);" id="uploadMsg">Saves into <code>BlueInk-Inbox/</code> and checks file integrity automatically.</div>
+          <div class="upload-zone" id="dropZone">
+            <div class="upload-row">
+              <div>
+                <strong style="font-size:13px;">Drop or Choose a File to Send to This PC</strong>
+                <div style="font-size:12px;color:var(--muted);" id="uploadMsg">Saves into BlueInk-Inbox/ with BLAKE3 integrity check.</div>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <input type="file" id="filePicker" style="font-size:12px;max-width:210px;" />
+                <button class="btn" type="button" id="uploadBtn">Send File</button>
+              </div>
             </div>
-            <div style="display:flex;gap:8px;align-items:center;">
-              <input type="file" id="filePicker" style="font-size:12px;max-width:210px;" />
-              <button class="btn" type="button" onclick="uploadSelected()">Send File</button>
-            </div>
+            <div class="progress-wrap" id="progressWrap"><div class="progress-bar" id="progressBar"></div></div>
           </div>
 
+          <input class="search-input" id="filterInput" type="search" placeholder="Filter files in this folder..." aria-label="Filter files" />
           <div class="vfs-list" id="vfsList"></div>
         </section>
       </div>
@@ -245,8 +264,8 @@
           <div class="clip-actions">
             <span style="font-size:12px;color:var(--ok);font-weight:600;" id="clipStatus"></span>
             <div style="display:flex;gap:6px;">
-              <button class="btn ghost" type="button" onclick="navigator.clipboard?.writeText(document.getElementById('clipInput').value);document.getElementById('clipStatus').textContent='Copied'">Copy</button>
-              <button class="btn" type="button" onclick="saveClipboard()">Sync Clipboard</button>
+              <button class="btn ghost" type="button" id="copyClipBtn">Copy</button>
+              <button class="btn" type="button" id="syncClipBtn">Sync Clipboard</button>
             </div>
           </div>
         </section>
@@ -255,14 +274,17 @@
           <div class="section-head" style="margin-block-end:8px;">
             <div class="section-title">Mount as a Drive in Windows Explorer</div>
           </div>
-          <p class="section-sub" style="margin-bottom:8px;">Run this in Windows Command Prompt to open this folder as drive <strong>Z:</strong></p>
-          <code class="mount-code" id="mountCmd">net use Z: http://127.0.0.1:4310/dav/</code>
+          <p class="section-sub" style="margin-bottom:8px;">Run in Command Prompt to open this folder as drive <strong>Z:</strong> (macOS Finder: <code>Cmd+K</code> → <code>/dav/</code>).</p>
+          <div class="mount-row">
+            <code class="mount-code" id="mountCmd">net use Z: http://127.0.0.1:4310/dav/</code>
+            <button class="btn ghost xs" type="button" id="copyMountBtn">Copy</button>
+          </div>
         </section>
 
         <section class="card">
           <div class="section-head" style="margin-block-end:6px;">
             <div class="section-title">Activity</div>
-            <span class="section-sub" id="pairedCounter">0 remote paired</span>
+            <span class="section-sub" id="pairedCounter">0 paired on Wi-Fi</span>
           </div>
           <div id="timelineBox"></div>
         </section>
@@ -273,12 +295,85 @@
 
 <script>
 let currentSub = '';
+let cachedFiles = [];
 
 function fmtBytes(b) {
   if (!b) return '0 B';
   if (b < 1024) return b + ' B';
   if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
   return (b / 1048576).toFixed(2) + ' MB';
+}
+
+function copyText(text, btn, doneLabel) {
+  const orig = btn.textContent;
+  const finish = () => {
+    btn.textContent = doneLabel || 'Copied';
+    setTimeout(() => { btn.textContent = orig; }, 1400);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(finish).catch(finish);
+  } else {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); } catch (_) {}
+    document.body.removeChild(ta);
+    finish();
+  }
+}
+
+function renderFiles() {
+  const list = document.getElementById('vfsList');
+  list.replaceChildren();
+  const q = document.getElementById('filterInput').value.trim().toLowerCase();
+  const filtered = cachedFiles.filter(f => !q || String(f.name).toLowerCase().includes(q));
+
+  if (!filtered.length) {
+    const empty = document.createElement('div');
+    empty.style.cssText = 'padding:14px;font-size:13px;color:var(--muted);';
+    empty.textContent = q ? 'No matching files in this folder.' : 'This folder is empty.';
+    list.appendChild(empty);
+    return;
+  }
+
+  for (const f of filtered) {
+    const row = document.createElement('div');
+    row.className = 'vfs-row';
+
+    const icon = document.createElement('div');
+    icon.className = 'vfs-icon';
+    icon.textContent = f.isDir ? 'DIR' : 'FILE';
+
+    const name = document.createElement('div');
+    name.className = f.isDir ? 'vfs-name dir-link' : 'vfs-name';
+    name.textContent = f.name;
+    name.title = f.relativePath;
+    if (f.isDir) {
+      name.addEventListener('click', () => loadStatus(f.relativePath));
+    }
+
+    const size = document.createElement('div');
+    size.className = 'vfs-size';
+    size.textContent = f.isDir ? 'Folder' : fmtBytes(f.sizeBytes);
+
+    let action;
+    if (f.isDir) {
+      action = document.createElement('button');
+      action.className = 'btn ghost xs';
+      action.type = 'button';
+      action.textContent = 'Open';
+      action.addEventListener('click', () => loadStatus(f.relativePath));
+    } else {
+      action = document.createElement('a');
+      action.className = 'dl-link';
+      action.href = '/api/download?path=' + encodeURIComponent(f.relativePath);
+      action.textContent = 'Download';
+    }
+
+    row.append(icon, name, size, action);
+    list.appendChild(row);
+  }
 }
 
 async function loadStatus(sub = currentSub) {
@@ -294,12 +389,14 @@ async function loadStatus(sub = currentSub) {
   const d = await r.json();
   document.getElementById('pairGate').style.display = 'none';
   document.getElementById('appShell').style.display = 'grid';
+  document.getElementById('versionPill').textContent = 'v' + (d.version || '0.3.0-beta') + ' · PIN Protected';
   document.getElementById('deviceBadge').textContent = d.deviceName + ' · Connected';
   document.getElementById('lanUrl').textContent = d.lanUrl;
   document.getElementById('sharedFolder').textContent = d.sharedFolder + (d.currentSub ? ' / ' + d.currentSub : '');
   document.getElementById('mountCmd').textContent = 'net use Z: ' + d.webdavUrl;
   document.getElementById('pairedCounter').textContent = (d.pairedCount || 0) + ' paired on Wi-Fi';
   document.getElementById('upBtn').style.display = d.currentSub ? 'inline-block' : 'none';
+  document.getElementById('logoutBtn').style.display = d.isHostPc ? 'none' : 'inline-flex';
 
   if (d.isHostPc && d.pairPin) {
     document.getElementById('hostPairCard').style.display = 'grid';
@@ -309,28 +406,32 @@ async function loadStatus(sub = currentSub) {
   }
 
   const pills = document.getElementById('folderPills');
-  pills.innerHTML = (d.isHostPc && d.quickFolders ? d.quickFolders : []).map(q =>
-    `<button class="folder-pill" type="button" onclick="switchFolder('${q.path.replace(/\\/g, '\\\\')}')">Switch to ${q.label}</button>`
-  ).join('');
+  pills.replaceChildren();
+  if (d.isHostPc && Array.isArray(d.quickFolders)) {
+    for (const q of d.quickFolders) {
+      const btn = document.createElement('button');
+      btn.className = 'folder-pill';
+      btn.type = 'button';
+      btn.textContent = 'Switch to ' + q.label;
+      btn.addEventListener('click', () => switchFolder(q.path));
+      pills.appendChild(btn);
+    }
+  }
 
   const clipEl = document.getElementById('clipInput');
   if (document.activeElement !== clipEl) clipEl.value = d.clipboard || '';
 
-  const list = document.getElementById('vfsList');
-  const files = d.files || [];
-  list.innerHTML = files.length ? files.map(f => `
-    <div class="vfs-row">
-      <div class="vfs-icon">${f.isDir ? 'DIR' : 'FILE'}</div>
-      ${f.isDir
-        ? `<div class="vfs-name dir-link" onclick="loadStatus('${f.relativePath.replace(/'/g, "\\'")}')">${f.name}</div>`
-        : `<div class="vfs-name" title="${f.relativePath}">${f.name}</div>`}
-      <div class="vfs-size">${f.isDir ? 'Folder' : fmtBytes(f.sizeBytes)}</div>
-      ${f.isDir
-        ? `<button class="btn ghost" style="padding:3px 9px;font-size:11px;" type="button" onclick="loadStatus('${f.relativePath.replace(/'/g, "\\'")}')">Open</button>`
-        : `<a class="dl-link" href="/api/download?path=${encodeURIComponent(f.relativePath)}">Download</a>`}
-    </div>`).join('') : '<div style="padding:14px;font-size:13px;color:var(--muted);">This folder is empty.</div>';
+  cachedFiles = Array.isArray(d.files) ? d.files : [];
+  renderFiles();
 
-  document.getElementById('timelineBox').innerHTML = (d.timeline || []).slice(0, 5).map(t => `<div class="tl-item">${t}</div>`).join('');
+  const tl = document.getElementById('timelineBox');
+  tl.replaceChildren();
+  for (const item of (d.timeline || []).slice(0, 6)) {
+    const div = document.createElement('div');
+    div.className = 'tl-item';
+    div.textContent = item;
+    tl.appendChild(div);
+  }
 }
 
 function goUpDir() {
@@ -340,42 +441,135 @@ function goUpDir() {
 }
 
 async function switchFolder(path) {
-  await fetch('/api/folder', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path }) });
+  await fetch('/api/folder', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path })
+  });
   loadStatus('');
 }
 
 async function submitPin() {
   const pin = document.getElementById('pinInput').value.trim();
-  const r = await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin }) });
+  const r = await fetch('/api/pair', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pin })
+  });
+  const data = await r.json().catch(() => ({}));
   if (r.ok) {
     document.getElementById('pinErr').textContent = '';
+    document.getElementById('pinInput').value = '';
     loadStatus('');
   } else {
-    document.getElementById('pinErr').textContent = 'Wrong PIN — check the 6-digit code shown on your PC.';
+    document.getElementById('pinErr').textContent = data.error || 'Incorrect PIN.';
   }
 }
 
-async function uploadSelected() {
-  const input = document.getElementById('filePicker');
-  const file = input.files && input.files[0];
-  if (!file) { document.getElementById('uploadMsg').textContent = 'Choose a file first.'; return; }
-  document.getElementById('uploadMsg').textContent = 'Sending ' + file.name + '...';
-  const buf = await file.arrayBuffer();
-  const res = await fetch('/api/upload?name=' + encodeURIComponent(file.name), { method: 'POST', body: buf });
-  const data = await res.json();
-  if (data.ok) {
-    document.getElementById('uploadMsg').textContent = 'Saved ' + data.relativePath + ' (' + fmtBytes(data.bytes) + ')';
-    input.value = '';
-    loadStatus(currentSub);
+function uploadFileObject(file) {
+  if (!file) {
+    document.getElementById('uploadMsg').textContent = 'Choose a file first.';
+    return;
   }
+  const msg = document.getElementById('uploadMsg');
+  const wrap = document.getElementById('progressWrap');
+  const bar = document.getElementById('progressBar');
+  msg.textContent = 'Sending ' + file.name + '...';
+  wrap.style.display = 'block';
+  bar.style.inlineSize = '0%';
+
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', '/api/upload?name=' + encodeURIComponent(file.name));
+  xhr.upload.onprogress = (ev) => {
+    if (ev.lengthComputable) {
+      bar.style.inlineSize = Math.round((ev.loaded / ev.total) * 100) + '%';
+    }
+  };
+  xhr.onload = () => {
+    wrap.style.display = 'none';
+    let data = {};
+    try { data = JSON.parse(xhr.responseText || '{}'); } catch (_) {}
+    if (xhr.status === 200 && data.ok) {
+      msg.textContent = 'Saved ' + data.relativePath + ' (' + fmtBytes(data.bytes) + ' · BLAKE3 ' + data.blake3 + ')';
+      document.getElementById('filePicker').value = '';
+      loadStatus(currentSub);
+    } else {
+      msg.textContent = data.error || ('Upload failed (HTTP ' + xhr.status + ').');
+    }
+  };
+  xhr.onerror = () => {
+    wrap.style.display = 'none';
+    msg.textContent = 'Upload failed — check Wi-Fi connection.';
+  };
+  xhr.send(file);
 }
 
 async function saveClipboard() {
   const text = document.getElementById('clipInput').value;
-  await fetch('/api/clipboard', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
+  await fetch('/api/clipboard', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text })
+  });
   document.getElementById('clipStatus').textContent = 'Synced ✓';
+  setTimeout(() => { document.getElementById('clipStatus').textContent = ''; }, 1800);
   loadStatus(currentSub);
 }
+
+async function rotatePin() {
+  const r = await fetch('/api/pin/rotate', { method: 'POST' });
+  if (r.ok) {
+    document.getElementById('qrImg').src = '/api/qr.svg?t=' + Date.now();
+    loadStatus(currentSub);
+  }
+}
+
+async function revokeSessions() {
+  const r = await fetch('/api/sessions/revoke', { method: 'POST' });
+  if (r.ok) {
+    document.getElementById('qrImg').src = '/api/qr.svg?t=' + Date.now();
+    loadStatus(currentSub);
+  }
+}
+
+async function logoutSession() {
+  await fetch('/api/logout', { method: 'POST' });
+  loadStatus('');
+}
+
+document.getElementById('unlockBtn').addEventListener('click', submitPin);
+document.getElementById('pinInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') submitPin(); });
+document.getElementById('upBtn').addEventListener('click', goUpDir);
+document.getElementById('refreshBtn').addEventListener('click', () => loadStatus(currentSub));
+document.getElementById('uploadBtn').addEventListener('click', () => {
+  const f = document.getElementById('filePicker').files?.[0];
+  uploadFileObject(f);
+});
+document.getElementById('filterInput').addEventListener('input', renderFiles);
+document.getElementById('syncClipBtn').addEventListener('click', saveClipboard);
+document.getElementById('copyClipBtn').addEventListener('click', (e) => copyText(document.getElementById('clipInput').value, e.currentTarget));
+document.getElementById('copyLanBtn').addEventListener('click', (e) => copyText(document.getElementById('lanUrl').textContent, e.currentTarget, 'Copied'));
+document.getElementById('copyMountBtn').addEventListener('click', (e) => copyText(document.getElementById('mountCmd').textContent, e.currentTarget));
+document.getElementById('rotatePinBtn').addEventListener('click', rotatePin);
+document.getElementById('revokeBtn').addEventListener('click', revokeSessions);
+document.getElementById('logoutBtn').addEventListener('click', logoutSession);
+
+const dropZone = document.getElementById('dropZone');
+dropZone.addEventListener('dragover', (e) => { e.preventDefault(); dropZone.classList.add('drag-over'); });
+dropZone.addEventListener('dragleave', () => dropZone.classList.remove('drag-over'));
+dropZone.addEventListener('drop', (e) => {
+  e.preventDefault();
+  dropZone.classList.remove('drag-over');
+  const file = e.dataTransfer?.files?.[0];
+  if (file) uploadFileObject(file);
+});
+
+setInterval(() => {
+  const active = document.activeElement?.id;
+  if (['clipInput', 'filterInput', 'pinInput'].includes(active)) return;
+  if (document.getElementById('pairGate').style.display === 'grid') return;
+  loadStatus(currentSub);
+}, 5000);
 
 loadStatus('');
 </script>

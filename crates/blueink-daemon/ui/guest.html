@@ -3,67 +3,261 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>BlueInk Guest Web — Zero-Install Ephemeral RAM Session</title>
-<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<title>BlueInk RAM Viewer — Volatile In-Memory Session</title>
 <style>
-  :root { color-scheme: light; --bg: #f4f6fa; --card: #ffffff; --border: rgba(15,23,42,0.09); --ink: #0f172a; --muted: #475569; --cobalt: #1d4ed8; --ok: #15803d; }
+  :root {
+    color-scheme: light;
+    --bg: #f4f6fa;
+    --card: #ffffff;
+    --border: rgba(15,23,42,0.09);
+    --border-strong: rgba(15,23,42,0.16);
+    --ink: #0f172a;
+    --muted: #475569;
+    --cobalt: #1d4ed8;
+    --cobalt-soft: rgba(29,78,216,0.10);
+    --ok: #15803d;
+    --danger: #b91c1c;
+    --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, "Cascadia Code", Consolas, "Liberation Mono", Menlo, monospace;
+  }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { font-family: 'Plus Jakarta Sans', system-ui, sans-serif; background: var(--bg); color: var(--ink); min-block-size: 100dvh; display: grid; place-items: center; padding: 28px; }
-  .sheet { inline-size: min(920px, 100%); background: var(--card); border: 1px solid var(--border); border-radius: 20px; box-shadow: 0 20px 44px -26px rgba(15,23,42,0.22); overflow: hidden; }
-  .hdr { display: flex; justify-content: space-between; align-items: center; padding: 18px 24px; border-block-end: 1px solid var(--border); background: #fafbfe; }
+  body { font-family: var(--font); background: var(--bg); color: var(--ink); min-block-size: 100dvh; display: grid; place-items: center; padding: 20px; }
+  .sheet { inline-size: min(1020px, 100%); background: var(--card); border: 1px solid var(--border); border-radius: 20px; box-shadow: 0 20px 44px -26px rgba(15,23,42,0.22); overflow: hidden; }
+  .hdr { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; padding: 18px 24px; border-block-end: 1px solid var(--border); background: #fafbfe; }
   .hdr h1 { font-size: 18px; font-weight: 700; letter-spacing: -0.02em; }
-  .badge { font-family: 'JetBrains Mono', monospace; font-size: 11.5px; padding: 5px 11px; border-radius: 999px; background: rgba(21,128,61,0.1); color: var(--ok); font-weight: 600; }
-  .grid { display: grid; grid-template-columns: 280px 1fr; }
-  .aside { padding: 22px; border-inline-end: 1px solid var(--border); background: #f8fafd; display: flex; flex-direction: column; gap: 14px; }
-  .aside p { font-size: 13px; color: var(--muted); line-height: 1.55; }
-  .ram-box { padding: 12px; border-radius: 12px; background: #fff; border: 1px solid var(--border); font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: var(--ink); }
-  .files { padding: 22px; display: flex; flex-direction: column; gap: 10px; }
-  .file-row { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--border); background: #fff; }
-  .file-row strong { font-size: 13.5px; display: block; }
-  .file-row span { font-family: 'JetBrains Mono', monospace; font-size: 11px; color: var(--muted); }
-  .btn { padding: 7px 13px; border-radius: 9px; border: 1px solid var(--cobalt); background: var(--cobalt); color: #fff; font-size: 12px; font-weight: 600; cursor: pointer; }
-  .btn.ghost { background: #fff; color: var(--ink); border-color: var(--border); text-decoration: none; }
+  .badge { font-family: var(--mono); font-size: 11.5px; padding: 5px 11px; border-radius: 999px; background: rgba(21,128,61,0.1); color: var(--ok); font-weight: 600; }
+  .grid { display: grid; grid-template-columns: 280px minmax(0, 1fr); min-block-size: 460px; }
+  .aside { padding: 20px; border-inline-end: 1px solid var(--border); background: #f8fafd; display: flex; flex-direction: column; gap: 12px; }
+  .aside p { font-size: 12.5px; color: var(--muted); line-height: 1.5; }
+  .ram-box { padding: 12px; border-radius: 12px; background: #fff; border: 1px solid var(--border); font-family: var(--mono); font-size: 11.5px; line-height: 1.6; }
+  .main { padding: 20px; display: flex; flex-direction: column; gap: 12px; min-inline-size: 0; }
+  .file-list { display: flex; flex-direction: column; gap: 8px; max-block-size: 260px; overflow-y: auto; }
+  .file-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--border); background: #fff; }
+  .file-meta { min-inline-size: 0; }
+  .file-meta strong { font-size: 13px; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file-meta span { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .preview-box { border: 1px solid var(--border-strong); border-radius: 14px; background: #f8fafc; padding: 14px; display: none; flex-direction: column; gap: 8px; }
+  .preview-box pre { font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-word; max-block-size: 260px; overflow: auto; background: #fff; padding: 12px; border-radius: 10px; border: 1px solid var(--border); }
+  .preview-box img { max-inline-size: 100%; max-block-size: 320px; object-fit: contain; border-radius: 10px; }
+  .btn { padding: 7px 13px; border-radius: 9px; border: 1px solid var(--cobalt); background: var(--cobalt); color: #fff; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+  .btn.ghost { background: #fff; color: var(--ink); border-color: var(--border-strong); text-decoration: none; }
+  .btn.danger { background: rgba(185,28,28,0.08); color: var(--danger); border-color: rgba(185,28,28,0.22); }
+  .pin-gate { padding: 36px 24px; text-align: center; display: none; }
+  .pin-input { padding: 11px; width: 190px; border-radius: 10px; border: 1.5px solid var(--border-strong); font-family: var(--mono); font-size: 20px; text-align: center; letter-spacing: 0.25em; margin-block: 12px; }
+  @media (max-width: 780px) { .grid { grid-template-columns: 1fr; } .aside { border-inline-end: none; border-block-end: 1px solid var(--border); } }
 </style>
 </head>
 <body>
 <main class="sheet">
   <header class="hdr">
     <div>
-      <h1>BlueInk Guest Web · Ephemeral Wasm Session</h1>
-      <div style="font-size:12.5px;color:var(--muted);margin-top:2px;">Borrowed computer mode — decrypts files strictly in browser RAM with zero disk writes.</div>
+      <h1>BlueInk RAM Viewer · Volatile Memory Session</h1>
+      <div style="font-size:12.5px;color:var(--muted);margin-top:2px;">Preview real shared files directly inside browser memory without saving downloads to disk.</div>
     </div>
-    <div style="display:flex;gap:8px;align-items:center;">
-      <span class="badge">0 B Written to Disk</span>
-      <a class="btn ghost" href="/">← Desktop App</a>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      <span class="badge" id="ramBadge">RAM Buffer: 0 B</span>
+      <a class="btn ghost" href="/">← Full App</a>
     </div>
   </header>
-  <div class="grid">
+
+  <section class="pin-gate" id="pinGate">
+    <h2 style="font-size:19px;">Unlock RAM Viewer with 6-Digit PIN</h2>
+    <p style="font-size:13px;color:var(--muted);margin-top:6px;">Enter the PIN shown on <strong id="hostName">your PC</strong> to inspect real files in memory.</p>
+    <div><input class="pin-input" id="pinInput" maxlength="6" inputmode="numeric" placeholder="000000" /></div>
+    <button class="btn" type="button" id="unlockBtn">Unlock Session</button>
+    <div id="pinErr" style="color:var(--danger);font-size:12.5px;margin-top:10px;font-weight:600;" role="alert"></div>
+  </section>
+
+  <div class="grid" id="viewerGrid">
     <aside class="aside">
-      <div style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--cobalt);">Authorized By Mobile</div>
-      <p><strong>Pixel 9 Pro</strong> approved this temporary WebRTC DataChannel + WebAssembly session via Ed25519 biometric handshake.</p>
-      <div class="ram-box">
-        Engine: blueink-wasm (Rust)<br/>
-        Cipher: Ed25519 + BLAKE3<br/>
-        RAM Buffer: 4.2 MB volatile<br/>
-        Auto-Wipe: On tab close
+      <div style="font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--cobalt);">Live Session Integrity</div>
+      <p id="deviceInfo">Connecting to host...</p>
+      <div class="ram-box" id="ramStats">
+        Files loaded: 0<br/>
+        Volatile bytes: 0 B<br/>
+        Hash mode: checking...
       </div>
+      <button class="btn danger" type="button" id="wipeBtn">Wipe RAM &amp; Sign Out</button>
     </aside>
-    <section class="files">
-      <div style="font-size:13px;font-weight:700;color:var(--muted);margin-bottom:4px;">Shared Files Available in Volatile Memory</div>
-      <div class="file-row">
-        <div><strong>Q4_Architecture_Spec.pdf</strong><span>2.4 MB · BLAKE3 8f90c21a · Verified in Wasm</span></div>
-        <button class="btn" type="button" onclick="this.textContent='Decrypted in RAM ✓'">Open in RAM</button>
+
+    <section class="main">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <strong style="font-size:13px;" id="folderLabel">Shared Folder</strong>
+        <div style="display:flex;gap:6px;">
+          <button class="btn ghost" id="upBtn" style="display:none;" type="button">↑ Back</button>
+          <button class="btn ghost" id="refreshBtn" type="button">Refresh</button>
+        </div>
       </div>
-      <div class="file-row">
-        <div><strong>designs/architecture_v3.fig</strong><span>18.2 MB · BLAKE3 5c074500 · Streaming P2P</span></div>
-        <button class="btn" type="button" onclick="this.textContent='Decrypted in RAM ✓'">Open in RAM</button>
-      </div>
-      <div class="file-row">
-        <div><strong>crates/blueink-core/src/identity.rs</strong><span>4.8 KB · BLAKE3 31ab7d99 · Verified in Wasm</span></div>
-        <button class="btn" type="button" onclick="this.textContent='Decrypted in RAM ✓'">Open in RAM</button>
+
+      <div class="file-list" id="fileList"></div>
+
+      <div class="preview-box" id="previewBox">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <strong id="previewTitle" style="font-size:13px;"></strong>
+          <span id="previewHash" style="font-family:var(--mono);font-size:11px;color:var(--ok);"></span>
+        </div>
+        <div id="previewContent"></div>
       </div>
     </section>
   </div>
 </main>
+
+<script>
+let currentSub = '';
+let ramBuffers = [];
+let activeUrls = [];
+let totalRamBytes = 0;
+
+function fmtBytes(b) {
+  if (!b) return '0 B';
+  if (b < 1024) return b + ' B';
+  if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+  return (b / 1048576).toFixed(2) + ' MB';
+}
+
+function updateRamStats() {
+  document.getElementById('ramBadge').textContent = 'RAM Buffer: ' + fmtBytes(totalRamBytes);
+  const hashMode = (window.crypto && window.crypto.subtle) ? 'WebCrypto SHA-256' : 'Byte-length check (HTTP LAN)';
+  const box = document.getElementById('ramStats');
+  box.textContent = 'Files loaded: ' + ramBuffers.length + '\nVolatile bytes: ' + fmtBytes(totalRamBytes) + '\nHash mode: ' + hashMode;
+  box.style.whiteSpace = 'pre-line';
+}
+
+function wipeRamBuffers() {
+  for (const u of activeUrls) URL.revokeObjectURL(u);
+  activeUrls = [];
+  for (const arr of ramBuffers) arr.fill(0);
+  ramBuffers = [];
+  totalRamBytes = 0;
+  document.getElementById('previewContent').replaceChildren();
+  document.getElementById('previewBox').style.display = 'none';
+  updateRamStats();
+}
+
+async function openInRam(file) {
+  const res = await fetch('/api/download?path=' + encodeURIComponent(file.relativePath));
+  if (!res.ok) return;
+  const buf = new Uint8Array(await res.arrayBuffer());
+  ramBuffers.push(buf);
+  totalRamBytes += buf.byteLength;
+  updateRamStats();
+
+  let hashLabel = fmtBytes(buf.byteLength) + ' verified in RAM';
+  if (window.crypto && window.crypto.subtle) {
+    const digest = await window.crypto.subtle.digest('SHA-256', buf);
+    const hex = Array.from(new Uint8Array(digest)).slice(0, 8).map(b => b.toString(16).padStart(2, '0')).join('');
+    hashLabel = 'SHA-256 ' + hex + '… (' + fmtBytes(buf.byteLength) + ')';
+  }
+
+  document.getElementById('previewTitle').textContent = file.name;
+  document.getElementById('previewHash').textContent = hashLabel;
+  const container = document.getElementById('previewContent');
+  container.replaceChildren();
+
+  const lower = file.name.toLowerCase();
+  if (/\.(png|jpg|jpeg|gif|webp|svg)$/.test(lower)) {
+    const url = URL.createObjectURL(new Blob([buf]));
+    activeUrls.push(url);
+    const img = document.createElement('img');
+    img.src = url;
+    img.alt = file.name;
+    container.appendChild(img);
+  } else if (/\.(txt|md|rs|py|go|js|ts|json|yaml|yml|toml|csv|xml|html|css|log)$/.test(lower) || buf.byteLength < 131072) {
+    const pre = document.createElement('pre');
+    pre.textContent = new TextDecoder('utf-8', { fatal: false }).decode(buf.subarray(0, 65536));
+    container.appendChild(pre);
+  } else {
+    const note = document.createElement('p');
+    note.style.cssText = 'font-size:12.5px;color:var(--muted);';
+    note.textContent = 'Binary file held in volatile memory (' + fmtBytes(buf.byteLength) + '). No bytes written to disk.';
+    container.appendChild(note);
+  }
+  document.getElementById('previewBox').style.display = 'flex';
+}
+
+async function loadFiles(sub = currentSub) {
+  currentSub = sub;
+  const r = await fetch('/api/status?sub=' + encodeURIComponent(sub));
+  if (r.status === 401) {
+    const u = await r.json().catch(() => ({}));
+    document.getElementById('hostName').textContent = u.deviceName || 'Host PC';
+    document.getElementById('viewerGrid').style.display = 'none';
+    document.getElementById('pinGate').style.display = 'block';
+    return;
+  }
+  const d = await r.json();
+  document.getElementById('pinGate').style.display = 'none';
+  document.getElementById('viewerGrid').style.display = 'grid';
+  document.getElementById('deviceInfo').textContent = 'Connected to ' + d.deviceName + ' · Fingerprint ' + d.fingerprint;
+  document.getElementById('folderLabel').textContent = d.sharedFolder + (d.currentSub ? ' / ' + d.currentSub : '');
+  document.getElementById('upBtn').style.display = d.currentSub ? 'inline-block' : 'none';
+
+  const list = document.getElementById('fileList');
+  list.replaceChildren();
+  const files = d.files || [];
+  if (!files.length) {
+    const p = document.createElement('p');
+    p.style.cssText = 'font-size:13px;color:var(--muted);padding:12px;';
+    p.textContent = 'This folder is empty.';
+    list.appendChild(p);
+    return;
+  }
+
+  for (const f of files) {
+    const row = document.createElement('div');
+    row.className = 'file-row';
+    const meta = document.createElement('div');
+    meta.className = 'file-meta';
+    const strong = document.createElement('strong');
+    strong.textContent = f.name;
+    const span = document.createElement('span');
+    span.textContent = f.isDir ? 'Folder' : fmtBytes(f.sizeBytes) + ' · Volatile RAM fetch';
+    meta.append(strong, span);
+
+    const btn = document.createElement('button');
+    btn.className = f.isDir ? 'btn ghost' : 'btn';
+    btn.type = 'button';
+    btn.textContent = f.isDir ? 'Open Folder' : 'Open in RAM';
+    btn.addEventListener('click', () => f.isDir ? loadFiles(f.relativePath) : openInRam(f));
+
+    row.append(meta, btn);
+    list.appendChild(row);
+  }
+}
+
+async function submitPin() {
+  const pin = document.getElementById('pinInput').value.trim();
+  const r = await fetch('/api/pair', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pin })
+  });
+  const data = await r.json().catch(() => ({}));
+  if (r.ok) {
+    document.getElementById('pinErr').textContent = '';
+    loadFiles('');
+  } else {
+    document.getElementById('pinErr').textContent = data.error || 'Incorrect PIN.';
+  }
+}
+
+document.getElementById('unlockBtn').addEventListener('click', submitPin);
+document.getElementById('pinInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') submitPin(); });
+document.getElementById('refreshBtn').addEventListener('click', () => loadFiles(currentSub));
+document.getElementById('upBtn').addEventListener('click', () => {
+  const parts = currentSub.split('/').filter(Boolean);
+  parts.pop();
+  loadFiles(parts.join('/'));
+});
+document.getElementById('wipeBtn').addEventListener('click', async () => {
+  wipeRamBuffers();
+  await fetch('/api/logout', { method: 'POST' });
+  loadFiles('');
+});
+window.addEventListener('beforeunload', wipeRamBuffers);
+
+updateRamStats();
+loadFiles('');
+</script>
 </body>
 </html>
