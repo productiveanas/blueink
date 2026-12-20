@@ -81,10 +81,25 @@ fn url_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+fn xml_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn safe_filename(raw: &str) -> String {
     let decoded = url_decode(raw);
     let base = decoded
-        .rsplit(|c| c == '/' || c == '\\')
+        .rsplit(['/', '\\'])
         .next()
         .unwrap_or("uploaded_file.bin");
     let cleaned: String = base
@@ -553,7 +568,7 @@ fn handle_client(mut stream: TcpStream, peer: Option<SocketAddr>, state: Arc<Mut
                 let res_type = if e.is_dir { "<D:collection/>" } else { "" };
                 xml.push_str(&format!(
                     "<D:response><D:href>/dav/{}</D:href><D:propstat><D:prop><D:resourcetype>{}</D:resourcetype><D:getcontentlength>{}</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
-                    e.relative_path, res_type, e.size_bytes
+                    xml_escape(&e.relative_path), res_type, e.size_bytes
                 ));
             }
             xml.push_str("</D:multistatus>");
@@ -601,7 +616,7 @@ fn main() {
                 .unwrap()
             );
         }
-        "serve" | _ => {
+        _ => {
             let initial = build_initial_state(port, root_dir);
             let lan_ip = initial.lan_ip.clone();
             let pin = initial.pair_pin.clone();
@@ -635,5 +650,132 @@ fn main() {
                 thread::spawn(move || handle_client(stream, peer, st));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn safe_filename_neutralizes_traversal_and_special_chars() {
+        assert_eq!(safe_filename("../../Windows/System32/evil.exe"), "evil.exe");
+        assert_eq!(safe_filename("%2e%2e%2fsecret.txt"), "secret.txt");
+        assert!(safe_filename("").starts_with("file_"));
+        assert!(safe_filename("..").starts_with("file_"));
+        assert_eq!(safe_filename("notes <v1> & final.txt"), "notes v1  final.txt");
+    }
+
+    #[test]
+    fn xml_escape_prevents_webdav_injection() {
+        assert_eq!(
+            xml_escape("R&D <report> \"2026\" 'v1'"),
+            "R&amp;D &lt;report&gt; &quot;2026&quot; &apos;v1&apos;"
+        );
+    }
+
+    #[test]
+    fn resolve_jailed_path_blocks_parent_escape_and_allows_nested_files() {
+        let base = env::temp_dir().join(format!("blueink_jail_test_{}", unix_now()));
+        let nested = base.join("docs");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("hello.txt");
+        fs::write(&file, b"ok").unwrap();
+
+        let ok = resolve_jailed_path(&base, "docs/hello.txt");
+        assert!(ok.is_some());
+        assert!(resolve_jailed_path(&base, "../outside.txt").is_none());
+        assert!(resolve_jailed_path(&base, "docs/../../outside.txt").is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn authorization_blocks_unpaired_remote_and_allows_paired_session() {
+        let base = env::temp_dir().join(format!("blueink_auth_test_{}", unix_now()));
+        fs::create_dir_all(&base).unwrap();
+        let mut st = build_initial_state(0, base.clone());
+        assert!(is_authorized(true, "", &st));
+        assert!(!is_authorized(false, "", &st));
+        assert!(!is_authorized(false, "blueink_session=forged", &st));
+        st.sessions.insert("valid-tok".into());
+        assert!(is_authorized(false, "blueink_session=valid-tok", &st));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn loopback_upload_blake3_and_download_roundtrip_benchmark() {
+        let base = env::temp_dir().join(format!("blueink_bench_{}", random_hex(4)));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let state = Arc::new(Mutex::new(build_initial_state(0, base.clone())));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_state = Arc::clone(&state);
+        let server_thread = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((stream, peer)) = listener.accept() {
+                    handle_client(stream, Some(peer), Arc::clone(&server_state));
+                }
+            }
+        });
+
+        let size: usize = 4 * 1024 * 1024; // 4 MiB round-trip
+        let payload: Vec<u8> = (0..size).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+        let expected_hash = blake3::hash(&payload).to_hex().to_string();
+
+        // Upload 4 MiB
+        let t_up = Instant::now();
+        let mut up_stream = TcpStream::connect(addr).unwrap();
+        let up_hdr = format!(
+            "POST /api/upload?name=bench.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        up_stream.write_all(up_hdr.as_bytes()).unwrap();
+        up_stream.write_all(&payload).unwrap();
+        up_stream.flush().unwrap();
+        let mut up_resp = Vec::new();
+        up_stream.read_to_end(&mut up_resp).unwrap();
+        let up_ms = t_up.elapsed().as_secs_f64() * 1000.0;
+
+        let up_text = String::from_utf8_lossy(&up_resp);
+        assert!(up_text.starts_with("HTTP/1.1 200 OK"), "unexpected upload resp: {}", up_text);
+        let up_body = up_text.split("\r\n\r\n").nth(1).unwrap_or("{}");
+        let up_json: serde_json::Value = serde_json::from_str(up_body).unwrap();
+        assert_eq!(up_json["ok"], true);
+        assert_eq!(up_json["bytes"], size as u64);
+        assert_eq!(up_json["blake3"], &expected_hash[..12]);
+
+        // Download 4 MiB back
+        let t_dl = Instant::now();
+        let mut dl_stream = TcpStream::connect(addr).unwrap();
+        let dl_req = "GET /api/download?path=BlueInk-Inbox/bench.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        dl_stream.write_all(dl_req.as_bytes()).unwrap();
+        dl_stream.flush().unwrap();
+        let mut dl_resp = Vec::new();
+        dl_stream.read_to_end(&mut dl_resp).unwrap();
+        let dl_ms = t_dl.elapsed().as_secs_f64() * 1000.0;
+
+        server_thread.join().unwrap();
+        let hdr_end = dl_resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let dl_body = &dl_resp[hdr_end..];
+        assert_eq!(dl_body.len(), payload.len());
+        assert_eq!(dl_body, payload.as_slice());
+
+        let mib = size as f64 / (1024.0 * 1024.0);
+        println!(
+            "BLUEINK_DAEMON_BENCHMARK bytes={} upload_ms={:.2} upload_mbps={:.1} download_ms={:.2} download_mbps={:.1}",
+            size,
+            up_ms,
+            mib / (up_ms / 1000.0),
+            dl_ms,
+            mib / (dl_ms / 1000.0)
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

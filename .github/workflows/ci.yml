@@ -18,5 +18,6 @@ jobs:
         with:
           components: clippy
       - run: cargo test --workspace
-      - run: cargo clippy --workspace --all-targets
-      - run: cargo build --bin blueink
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo run --release --example bench_blueink
+      - run: cargo build --release --bin blueink

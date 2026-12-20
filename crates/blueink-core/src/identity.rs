@@ -71,10 +71,10 @@ impl DeviceIdentity {
         let h = hash.to_hex();
         format!(
             "{}-{}-{}-{}",
-            &h[0..4].to_uppercase(),
-            &h[4..8].to_uppercase(),
-            &h[8..12].to_uppercase(),
-            &h[12..16].to_uppercase()
+            h[0..4].to_uppercase(),
+            h[4..8].to_uppercase(),
+            h[8..12].to_uppercase(),
+            h[12..16].to_uppercase()
         )
     }
 
