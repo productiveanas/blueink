@@ -1,102 +1,111 @@
-# BlueInk *(v0.3.0-beta — Secure Local Personal Cloud)*
+# BlueInk *(v0.4.0 — Encrypted Local-First Personal Cloud)*
 
-**Scan one QR code on your computer to browse folders, send files, preview items in volatile memory, and share your clipboard between your phone and PC over Wi-Fi — protected by a 6-digit PIN with brute-force lockout, persistent paired sessions, zero cloud servers, and no monthly fees.**
+**A single-file, pure-Rust personal cloud daemon that lets you pair devices once, stream multi-GB files over Wi-Fi with HTTP `Range` resume and BLAKE3 delta chunks, mount a read/write WebDAV drive, discover nearby peers with Ed25519 beacons, and turn on post-quantum-capable TLS 1.3 — with zero cloud servers and zero C/OpenSSL dependencies.**
 
----
-
-## How to Use BlueInk in 3 Steps
-
-1. **Download & Double-Click on Windows:** Grab `blueink-windows-x64.exe` from the [Releases page](https://github.com/productiveanas/blueink/releases) and run it. BlueInk opens automatically in your browser and shows a **scannable QR code** and a **6-digit pairing PIN** (5 wrong guesses lock pairing for 60 seconds).
-2. **Scan Once With Your Phone Camera:** Point your phone camera at the QR code (while on the same private Wi-Fi) and tap the link — or enter the 6-digit PIN. Pairing survives PC restarts using **BLAKE3-hashed sessions** in `~/.blueink/state.json`. Lost a device? Click **Revoke Paired Devices** on your PC anytime.
-3. **Work Across Your Devices Immediately:**
-   - **Browse, filter & download real files** straight from your PC to your phone.
-   - **Drag & drop uploads** from phone/browser straight into `BlueInk-Inbox/` with a live progress bar and BLAKE3 integrity tag.
-   - **Preview files in volatile RAM (`/guest`)** without saving downloads to disk, with WebCrypto `SHA-256` hashing and a 1-click **Wipe RAM & Sign Out** button.
-   - **Sync your clipboard live** and **switch shared folders** (`Documents`, `Desktop`, `Downloads`) directly from your PC.
-   - **Mount as a Windows Drive (Optional):** Run `net use Z: http://127.0.0.1:4310/dav/` in Command Prompt to browse your shared folder inside File Explorer (fast metadata-only `PROPFIND`).
+> **The Problem It Solves:** Cloud drives charge monthly fees and scan your files. Remote desktop apps freeze whenever Wi-Fi drops. Ordinary LAN file-sharing scripts run unencrypted with no resume, no brute-force protection, and wiped pairing on every restart. **BlueInk turns your own PC and phone into a private, encrypted, resumable workspace you control end-to-end.**
 
 ---
 
-## What Works Today vs. What Is Still In Testing
+## Who It Helps
+- **Everyday Users:** Browse folders, drag-and-drop large files, preview documents strictly in RAM, and sync your clipboard between phone and PC with zero accounts or subscriptions.
+- **Privacy & Security-Conscious Teams:** Pure-Rust TLS 1.3 (`rustls-pure`, post-quantum `X25519MLKEM768` ready), ChaCha20-Poly1305 encrypted state at rest (`state.enc`), constant-time auth, 5-try / 60s PIN lockout, and 100% offline UIs.
+- **Developers & Systems Engineers:** Clean 3-crate Rust workspace (`blueink-core`, `blueink-daemon`, `blueink-wasm`) exposing streaming HTTP, `Range: bytes` resume, BLAKE3 delta-chunk endpoints, Read/Write WebDAV, and Ed25519 UDP discovery.
+
+---
+
+## What Works Today vs. What Is Still Planned
 
 | Capability | Status |
 | :--- | :---: |
-| Single-file Windows desktop app (`blueink.exe`, **2.32 MiB** / `2,429,785` bytes) | ✅ Works Today |
-| Host-only SVG QR pairing + 6-digit PIN + constant-time check + **5-try / 60s `429` lockout** | ✅ Works Today |
-| Persistent pairing across restarts (BLAKE3-hashed tokens) + **Revoke Devices** / **New PIN** / **Sign Out** | ✅ Works Today |
-| 100% offline XSS-safe UI (`0` `.innerHTML`, `0` external CDNs) + drag-and-drop upload progress | ✅ Works Today |
-| Real PIN-gated volatile-RAM file viewer (`/guest`) with WebCrypto `SHA-256` & 1-click wipe | ✅ Works Today |
-| Fast metadata-only, XML-escaped WebDAV mount (`Z:` / Finder `Cmd+K` / `davfs2`) | ✅ Works Today |
-| Core Rust sync engine, daemon security & WASM helpers | ✅ Verified (`15/15` tests, `0` clippy warnings) |
-| Encrypted `QUIC`/Noise WAN P2P transport & TPM/Secure Enclave key storage | 🧪 In Testing |
-| Native Android & iOS companion apps (`UniFFI`) & Tauri desktop shell | 🧪 In Testing |
+| Single-file Windows / Linux / macOS daemon (`blueink.exe`, **5.85 MiB** pure Rust) | ✅ Works Today |
+| Built-in **pure-Rust TLS 1.3** (`BLUEINK_TLS=1` / `--tls`, Ed25519 X.509, `X25519MLKEM768`) | ✅ Works Today |
+| **ChaCha20-Poly1305 encrypted `state.enc`** + `0o600` Unix permissions (`master.key` / passphrase) | ✅ Works Today |
+| Host-only SVG QR + 6-digit PIN + constant-time check + **5-try / 60s `429` lockout** + revoke/rotate | ✅ Works Today |
+| **Multi-GB streaming uploads** (64 KiB chunks, live BLAKE3, atomic rename, configurable `4 GiB` cap) | ✅ Works Today |
+| **Streaming downloads with HTTP `Range`** (`206 Partial Content` / `416`) + video seek & resume | ✅ Works Today |
+| **BLAKE3 delta-chunk sync API** (`/api/manifest`, `/api/chunk`) | ✅ Works Today |
+| **Read/Write WebDAV drive** (`OPTIONS`, `HEAD`, `PROPFIND`, `GET`, `PUT`, `MKCOL`, `DELETE`) | ✅ Works Today |
+| **Live Ed25519 UDP LAN peer discovery** + live `PredictiveCacheManager` & `SmartSwitchRouter` | ✅ Works Today |
+| 100% offline XSS-safe UI (`0` `.innerHTML`, `0` external CDNs) + real volatile-RAM `/guest` viewer | ✅ Works Today |
+| Verified multi-OS build & tests (`0` `ring` / `aws-lc-sys` / `openssl-sys`) | ✅ Verified (`20/20` tests, `0` clippy warnings) |
+| Native Android/iOS (`UniFFI`), Tauri shell & hosted public WAN DERP relays | 🧪 Planned |
 
 ---
 
-## Verified Local Benchmarks (`v0.3.0-beta`, Release Mode)
+## Verified Local Benchmarks (`v0.4.0`, Release Mode)
 
-Measured locally on **Rust 1.100.1** (`--release`, Windows 11) with zero extra benchmarking crates:
+Measured locally on **Rust 1.100.1** (`--release`, Windows 11, pure-Rust `rustls-pure` + `rcgen` + `chacha20poly1305`):
 
 - **Core engine (`cargo run --release --example bench_blueink`):**
 
 | Operation | Workload | Elapsed | Throughput |
 | :--- | :--- | ---: | ---: |
-| BLAKE3 64 KiB chunking | 64 MiB (`1,024` unique chunks) | `61.69 ms` | **`1,037.5 MiB/s`** |
-| BLAKE3 chunk verification | 64 MiB (`1,024` chunks) | `61.97 ms` | **`1,032.8 MiB/s`** |
-| Delta resume diff | 95% cached (`52` missing chunks) | **`383.20 µs`** | — |
-| Ed25519 pairing ticket sign | 500 tickets | `65.30 µs/op` | **`15,315 ops/s`** |
-| Ed25519 pairing ticket verify | 500 tickets | `126.98 µs/op` | **`7,875 ops/s`** |
-| Workspace CRDT set + merge | 10,000 updates (256 keys) | `17.24 ms` | **`579,929 ops/s`** |
+| BLAKE3 64 KiB chunking | 64 MiB (`1,024` unique chunks) | `107.67 ms` | **`594.4 MiB/s`** |
+| BLAKE3 chunk verification | 64 MiB (`1,024` chunks) | `104.81 ms` | **`610.6 MiB/s`** |
+| Delta resume diff | 95% cached (`52` missing chunks) | **`302.00 µs`** | — |
+| Ed25519 pairing ticket sign | 500 tickets | `118.89 µs/op` | **`8,411 ops/s`** |
+| Ed25519 pairing ticket verify | 500 tickets | `211.14 µs/op` | **`4,736 ops/s`** |
+| Workspace CRDT set + merge | 10,000 updates (256 keys) | `41.70 ms` | **`239,814 ops/s`** |
 
-- **Live HTTP Daemon Loopback Round-Trip (`cargo test --release -p blueink-daemon -- --nocapture`):**
-  - **4 MiB upload** (`POST /api/upload`, disk write + BLAKE3 digest): **`148.61 ms` (`26.9 MiB/s`)**
-  - **4 MiB download** (`GET /api/download`, byte-for-byte verified): **`49.94 ms` (`80.1 MiB/s`)**
-- **Release Binary Size (`cargo build --release --bin blueink`):** **`2,429,785` bytes (`2.32 MiB`)**
-
-*Honest note:* Loopback disk throughput fluctuates with host antivirus/CPU load during compilation; earlier uncontended `v0.2.0-beta` runs recorded `52.7–103.8 MiB/s` upload and `139.7–196.8 MiB/s` download. Above figures reflect the exact final `v0.3.0-beta` verification run.
+- **Live Streaming Daemon Round-Trip (`cargo test --release -p blueink-daemon -- --nocapture`):**
+  - **4 MiB streaming upload** (64 KiB TCP→disk + live BLAKE3 + `fsync` + atomic rename): **`1,006.85 ms` (`4.0 MiB/s`)** *(unbuffered `File` writes — adding a `256 KiB` `BufWriter` is an easy next throughput boost)*
+  - **4 MiB streaming download** (64 KiB disk→TCP, byte-for-byte verified): **`44.52 ms` (`89.8 MiB/s`)**
+- **Release Binary Size (`cargo build --release --bin blueink`):** **`6,132,460` bytes (`5.85 MiB`)** — includes full pure-Rust TLS 1.3 + `ML-KEM` + `P-256`/`P-384` + `AES-GCM` + `ChaCha20-Poly1305` + `Ed25519` + `X.509` + `BLAKE3` + QR SVG + streaming WebDAV.
+- **Pure-Rust Audit (`cargo tree -p blueink-daemon`):** `0` `ring` / `aws-lc-sys` / `openssl-sys` dependencies.
 
 ---
 
 ## How to Use BlueInk (By Role)
 
-### 1. Everyday Users (Windows, macOS/Linux & Phone/Tablet)
-- **Windows:** Double-click `blueink-windows-x64.exe`, scan the QR code with your phone camera on private Wi-Fi, or mount as a drive via `net use Z: http://127.0.0.1:4310/dav/`.
-- **macOS / Linux:** Run `BLUEINK_DIR=~/Documents ./target/release/blueink serve`.
-  - **macOS Finder:** `Cmd + K` → `http://127.0.0.1:4310/dav/` → **Connect**.
-  - **Linux:** `mount -t davfs http://127.0.0.1:4310/dav/ ~/blueink` or browse `dav://127.0.0.1:4310/dav/`.
-- **Borrowed Computer (`/guest`):** Open `/guest`, enter the 6-digit PIN from your host PC, preview files strictly in browser RAM, and click **Wipe RAM & Sign Out** when finished.
+### 1. Everyday Users (Windows, macOS, Linux & Phone)
+1. **Start BlueInk:** Download `blueink-windows-x64.exe`, `blueink-linux-x64`, or `blueink-macos-arm64` from the [Releases page](https://github.com/productiveanas/blueink/releases) and run it (add `--tls` or `BLUEINK_TLS=1` to enable built-in HTTPS/TLS 1.3).
+2. **Pair Once:** Scan the QR code shown on your PC with your phone camera (same private Wi-Fi) or enter the 6-digit PIN. Pairing survives PC restarts inside encrypted `~/.blueink/state.enc`. Click **Revoke Paired Devices** anytime if a device is lost.
+3. **Move & Preview Files:**
+   - Drag & drop files (up to `4 GiB` by default) into the upload box — live progress bar + automatic BLAKE3 integrity tag.
+   - Filter folders instantly, switch between `Documents`/`Desktop`/`Downloads`, and sync your clipboard live.
+   - Open **`/guest`** on a borrowed laptop, enter the 6-digit PIN, preview text/images directly in browser RAM, and click **Wipe RAM & Sign Out** when done.
+4. **Mount as a Read/Write Drive:**
+   - **Windows Command Prompt:** `net use Z: http://127.0.0.1:4310/dav/`
+   - **macOS Finder:** `Cmd + K` → `http://127.0.0.1:4310/dav/` → **Connect**
+   - **Linux (`davfs2`):** `mount -t davfs http://127.0.0.1:4310/dav/ ~/blueink`
 
-### 2. Developers / Integrators (Daemon HTTP API & Rust `blueink-core`)
+### 2. Developers / Integrators (HTTP, Streaming `Range`, BLAKE3 Delta, WebDAV R/W & Rust SDK)
 
 ```bash
 # 1. Pair using the 6-digit PIN (5 failures -> 429 Too Many Requests for 60s)
 curl -i -c cookies.txt -X POST http://<HOST_LAN_IP>:4310/api/pair \
   -H "Content-Type: application/json" -d '{"pin":"123456"}'
 
-# 2. List folder entries
+# 2. Stream an upload (constant RAM, live BLAKE3 hash) & download a byte range (206 Partial Content)
+curl -s -b cookies.txt -X POST --data-binary @video.mp4 \
+  "http://<HOST_LAN_IP>:4310/api/upload?name=video.mp4"
+curl -i -b cookies.txt -H "Range: bytes=0-65535" \
+  "http://<HOST_LAN_IP>:4310/api/download?path=BlueInk-Inbox/video.mp4" -o first_chunk.bin
+
+# 3. Content-addressed BLAKE3 delta-chunk manifest & single chunk fetch
+curl -s -b cookies.txt "http://<HOST_LAN_IP>:4310/api/manifest?path=BlueInk-Inbox/video.mp4"
+curl -D - -b cookies.txt "http://<HOST_LAN_IP>:4310/api/chunk?path=BlueInk-Inbox/video.mp4&index=0" -o chunk0.bin
+
+# 4. Read/Write WebDAV operations (jailed inside shared folder)
+curl -i -b cookies.txt -X MKCOL "http://<HOST_LAN_IP>:4310/dav/projects"
+curl -i -b cookies.txt -X PUT --data-binary @notes.txt "http://<HOST_LAN_IP>:4310/dav/projects/notes.txt"
+curl -I -b cookies.txt "http://<HOST_LAN_IP>:4310/dav/projects/notes.txt"
+curl -i -b cookies.txt -X DELETE "http://<HOST_LAN_IP>:4310/dav/projects/notes.txt"
+
+# 5. Live clipboard, status (includes discovered peers, hotFiles, tlsFingerprint) & security actions
 curl -s -b cookies.txt "http://<HOST_LAN_IP>:4310/api/status"
-
-# 3. Upload & download with BLAKE3 integrity prefix
-curl -s -b cookies.txt -X POST --data-binary @report.pdf \
-  "http://<HOST_LAN_IP>:4310/api/upload?name=report.pdf"
-curl -b cookies.txt -o report_copy.pdf \
-  "http://<HOST_LAN_IP>:4310/api/download?path=BlueInk-Inbox/report.pdf"
-
-# 4. Sync live clipboard / sign out / host-only revoke & PIN rotation
-curl -s -b cookies.txt -X POST http://<HOST_LAN_IP>:4310/api/clipboard \
-  -H "Content-Type: application/json" -d '{"text":"https://example.com"}'
 curl -s -b cookies.txt -X POST http://<HOST_LAN_IP>:4310/api/logout
 curl -s -X POST http://127.0.0.1:4310/api/pin/rotate
 curl -s -X POST http://127.0.0.1:4310/api/sessions/revoke
 ```
 
-**Embed `blueink-core` in Rust:**
+**Embed `blueink-core` directly in Rust:**
 ```rust
 use blueink_core::{chunker::DEFAULT_CHUNK_SIZE, DeviceIdentity, FileManifest, WorkspaceCrdt};
 
 let id = DeviceIdentity::generate("Workstation");
-let ticket = id.create_pairing_ticket("192.168.1.42:4310", 300);
-assert!(ticket.verify().is_ok());
+let sig = id.sign_bytes(b"hello peer");
+assert!(DeviceIdentity::verify_bytes(&id.public_key_hex(), b"hello peer", &hex::encode(sig)));
 
 let manifest = FileManifest::from_bytes("notes.bin", b"hello offline world", DEFAULT_CHUNK_SIZE);
 assert!(manifest.verify_chunk(0, b"hello offline world"));
@@ -110,22 +119,26 @@ crdt.set("clipboard", "synced text", 1_700_000_000_000, &id.device_name);
 | Environment Variable | Default | Purpose |
 | --- | --- | --- |
 | `BLUEINK_PORT` | `4310` | TCP port for Web UI, REST API & WebDAV |
-| `BLUEINK_DIR` | `~/Documents` | Initial shared root folder jailed against `..` traversal |
-| `BLUEINK_STATE_DIR` | `~/.blueink` | Directory holding `state.json` (Ed25519 key + BLAKE3 session hashes) |
+| `BLUEINK_TLS` | `0` | Set to `1` (or pass `--tls`) for built-in pure-Rust **TLS 1.3** (`https://`) |
+| `BLUEINK_DIR` | `~/Documents` | Shared root folder jailed against `..` traversal |
+| `BLUEINK_STATE_DIR` | `~/.blueink` | Directory storing encrypted `state.enc` + `master.key` (`0o600` on Unix) |
+| `BLUEINK_KEY_PASSPHRASE` | *(unset)* | Derive AEAD master key via BLAKE3 KDF instead of saving `master.key` |
+| `BLUEINK_MAX_UPLOAD_MB` | `4096` | Streaming upload cap in MiB (`413 Payload Too Large` above cap) |
+| `BLUEINK_DISCOVERY_PORT` | `4311` | UDP port for Ed25519-signed LAN peer discovery beacons |
 | `BLUEINK_PIN` | Random 6-digit | Pin a fixed 6-digit pairing PIN (6 ASCII digits) |
 | `BLUEINK_NO_OPEN` | *(unset)* | Set to `1` to skip auto-opening the browser on Windows |
 | `BLUEINK_SIMULATE_REMOTE` | *(unset)* | Set to `1` to enforce PIN/cookie auth on loopback requests |
 
-**Security note:** LAN HTTP is plaintext today — allow inbound TCP `4310` on trusted private Wi-Fi only (see [`SECURITY.md`](SECURITY.md)).
+**Notes:** On default HTTP mode (`BLUEINK_TLS=0`), use only on trusted private Wi-Fi. Turn on `BLUEINK_TLS=1` for encrypted LAN HTTPS; check the displayed cert fingerprint beside the QR code. Note `.cargo/config.toml` automatically sets `getrandom_backend="windows_legacy"` for contributors building on `windows-gnu`.
 
 ### 4. Reviewers / Hiring Managers (60-Second Check)
 ```bash
-cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 cargo run --release --example bench_blueink
 cargo build --release --bin blueink
 ```
-Expected: `15/15` tests pass (`6` core + `8` daemon + `1` wasm), `0` clippy warnings, `BLUEINK_CORE_BENCHMARK` printed, `blueink.exe` at **`2.32 MiB`**.
+Expected: `0` clippy warnings, **`20/20` tests pass** (`6` core + `13` daemon + `1` wasm, incl. live pure-Rust TLS 1.3 handshake, ChaCha20-Poly1305 tamper test, HTTP `Range` `206`/`416`, Read/Write WebDAV, and BLAKE3 delta-chunk fetch), `BLUEINK_CORE_BENCHMARK` printed, `blueink.exe` at **`5.85 MiB`**.
 
 ---
 

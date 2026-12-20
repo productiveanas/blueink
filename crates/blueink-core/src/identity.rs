@@ -66,6 +66,32 @@ impl DeviceIdentity {
         self.signing_key.to_bytes()
     }
 
+    /// Signs arbitrary bytes using this device's Ed25519 private key.
+    pub fn sign_bytes(&self, msg: &[u8]) -> [u8; 64] {
+        self.signing_key.sign(msg).to_bytes()
+    }
+
+    /// Verifies an Ed25519 signature hex string against a 32-byte public key hex string.
+    pub fn verify_bytes(pub_hex: &str, msg: &[u8], sig_hex: &str) -> bool {
+        let Ok(pk_bytes) = hex::decode(pub_hex) else {
+            return false;
+        };
+        let Ok(pk_arr) = <[u8; 32]>::try_from(pk_bytes) else {
+            return false;
+        };
+        let Ok(verifying_key) = VerifyingKey::from_bytes(&pk_arr) else {
+            return false;
+        };
+        let Ok(sig_bytes) = hex::decode(sig_hex) else {
+            return false;
+        };
+        let Ok(sig_arr) = <[u8; 64]>::try_from(sig_bytes) else {
+            return false;
+        };
+        let signature = Signature::from_bytes(&sig_arr);
+        verifying_key.verify(msg, &signature).is_ok()
+    }
+
     pub fn public_key_hex(&self) -> String {
         hex::encode(self.signing_key.verifying_key().to_bytes())
     }

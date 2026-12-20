@@ -190,8 +190,9 @@
 
   <main class="workspace">
     <header class="topbar">
-      <h1>BlueInk <span class="beta-pill" id="versionPill">v0.3.0-beta · PIN Protected</span></h1>
+      <h1>BlueInk <span class="beta-pill" id="versionPill">v0.4.0 · PIN Protected</span></h1>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <span class="top-pill" id="tlsBadge" style="display:none;color:var(--ok);border-color:rgba(21,128,61,0.28);">TLS 1.3</span>
         <span class="top-pill" id="deviceBadge">Local Wi-Fi Ready</span>
         <a class="top-pill primary" href="/guest">RAM Viewer</a>
         <button class="top-pill danger" id="logoutBtn" style="display:none;" type="button">Sign Out</button>
@@ -279,6 +280,22 @@
             <code class="mount-code" id="mountCmd">net use Z: http://127.0.0.1:4310/dav/</code>
             <button class="btn ghost xs" type="button" id="copyMountBtn">Copy</button>
           </div>
+        </section>
+
+        <section class="card">
+          <div class="section-head" style="margin-block-end:6px;">
+            <div class="section-title">Discovered Wi-Fi Peers</div>
+            <span class="section-sub" id="peerTransport">LocalLan</span>
+          </div>
+          <div id="peersBox"></div>
+        </section>
+
+        <section class="card">
+          <div class="section-head" style="margin-block-end:6px;">
+            <div class="section-title">Hot Files (Predictive Cache)</div>
+            <span class="section-sub" id="cacheUsedLabel">0 B tracked</span>
+          </div>
+          <div id="hotBox"></div>
         </section>
 
         <section class="card">
@@ -389,8 +406,17 @@ async function loadStatus(sub = currentSub) {
   const d = await r.json();
   document.getElementById('pairGate').style.display = 'none';
   document.getElementById('appShell').style.display = 'grid';
-  document.getElementById('versionPill').textContent = 'v' + (d.version || '0.3.0-beta') + ' · PIN Protected';
+  document.getElementById('versionPill').textContent = 'v' + (d.version || '0.4.0') + (d.tlsEnabled ? ' · TLS 1.3' : ' · PIN Protected');
+  const tlsBadge = document.getElementById('tlsBadge');
+  if (d.tlsEnabled && d.tlsFingerprint) {
+    tlsBadge.style.display = 'inline-flex';
+    tlsBadge.textContent = 'TLS ' + d.tlsFingerprint;
+  } else {
+    tlsBadge.style.display = 'none';
+  }
   document.getElementById('deviceBadge').textContent = d.deviceName + ' · Connected';
+  document.getElementById('peerTransport').textContent = d.activeTransport || 'LocalLan';
+  document.getElementById('cacheUsedLabel').textContent = fmtBytes(d.cacheUsedBytes || 0) + ' tracked';
   document.getElementById('lanUrl').textContent = d.lanUrl;
   document.getElementById('sharedFolder').textContent = d.sharedFolder + (d.currentSub ? ' / ' + d.currentSub : '');
   document.getElementById('mountCmd').textContent = 'net use Z: ' + d.webdavUrl;
@@ -423,6 +449,40 @@ async function loadStatus(sub = currentSub) {
 
   cachedFiles = Array.isArray(d.files) ? d.files : [];
   renderFiles();
+
+  const peersBox = document.getElementById('peersBox');
+  peersBox.replaceChildren();
+  const peers = Array.isArray(d.peers) ? d.peers : [];
+  if (!peers.length) {
+    const ep = document.createElement('div');
+    ep.className = 'tl-item';
+    ep.textContent = 'Listening for Ed25519 LAN beacons...';
+    peersBox.appendChild(ep);
+  } else {
+    for (const p of peers) {
+      const div = document.createElement('div');
+      div.className = 'tl-item';
+      div.textContent = p.device_name + ' · ' + p.lan_url + (p.tls ? ' (TLS)' : '');
+      peersBox.appendChild(div);
+    }
+  }
+
+  const hotBox = document.getElementById('hotBox');
+  hotBox.replaceChildren();
+  const hot = Array.isArray(d.hotFiles) ? d.hotFiles : [];
+  if (!hot.length) {
+    const eh = document.createElement('div');
+    eh.className = 'tl-item';
+    eh.textContent = 'Accessed files will rank here for offline caching.';
+    hotBox.appendChild(eh);
+  } else {
+    for (const h of hot) {
+      const div = document.createElement('div');
+      div.className = 'tl-item';
+      div.textContent = h.path + ' (' + h.access_count + '× · ' + fmtBytes(h.size_bytes) + ')';
+      hotBox.appendChild(div);
+    }
+  }
 
   const tl = document.getElementById('timelineBox');
   tl.replaceChildren();
