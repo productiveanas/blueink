@@ -4,7 +4,7 @@
 
 # BlueInk *(v0.4.0 — Encrypted Local-First Personal Cloud)*
 
-**A single-file, pure-Rust personal cloud daemon that lets you pair devices once, stream multi-GB files over Wi-Fi with HTTP `Range` resume and BLAKE3 delta chunks, mount a read/write WebDAV drive, discover nearby peers with Ed25519 beacons, and turn on post-quantum-capable TLS 1.3 — with zero cloud servers and zero C/OpenSSL dependencies.**
+**Access and share your files across your devices over local Wi-Fi. Windows, Mac, and Linux. Encrypted, offline-first, no cloud fees.**
 
 > **The Problem It Solves:** Cloud drives charge monthly fees and scan your files. Remote desktop apps freeze whenever Wi-Fi drops. Ordinary LAN file-sharing scripts run unencrypted with no resume, no brute-force protection, and wiped pairing on every restart. **BlueInk turns your own PC and phone into a private, encrypted, resumable workspace you control end-to-end.**
 
