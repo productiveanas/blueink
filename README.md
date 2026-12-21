@@ -54,8 +54,19 @@ Measured locally on **Rust 1.100.1** (`--release`, Windows 11, pure-Rust `rustls
 - **Live Streaming Daemon Round-Trip (`cargo test --release -p blueink-daemon -- --nocapture`):**
   - **4 MiB streaming upload** (64 KiB TCP→disk + live BLAKE3 + `fsync` + atomic rename): **`1,006.85 ms` (`4.0 MiB/s`)** *(unbuffered `File` writes — adding a `256 KiB` `BufWriter` is an easy next throughput boost)*
   - **4 MiB streaming download** (64 KiB disk→TCP, byte-for-byte verified): **`44.52 ms` (`89.8 MiB/s`)**
-- **Release Binary Size (`cargo build --release --bin blueink`):** **`6,132,460` bytes (`5.85 MiB`)** — includes full pure-Rust TLS 1.3 + `ML-KEM` + `P-256`/`P-384` + `AES-GCM` + `ChaCha20-Poly1305` + `Ed25519` + `X.509` + `BLAKE3` + QR SVG + streaming WebDAV.
+- **Release Binary Size (`cargo build --release --bin blueink`):** **`6,139,116` bytes (`5.85 MiB`)** — includes full pure-Rust TLS 1.3 + `ML-KEM` + `P-256`/`P-384` + `AES-GCM` + `ChaCha20-Poly1305` + `Ed25519` + `X.509` + `BLAKE3` + QR SVG + streaming WebDAV.
+- **Embedded Zero-Dependency UI (`desktop.html` + `guest.html`):** **`48,642` bytes (`47.5 KiB`)** (`desktop.html` `33,814 B` + `guest.html` `14,828 B` — only `+6.5 KiB` over the previous UI, CI-guarded at `≤ 64 KiB` UI and `≤ 7.0 MiB` release binary).
 - **Pure-Rust Audit (`cargo tree -p blueink-daemon`):** `0` `ring` / `aws-lc-sys` / `openssl-sys` dependencies.
+
+---
+
+## 3-Path How to Access BlueInk
+
+| Path | Best For | Command / Steps |
+| :--- | :--- | :--- |
+| **1. Prebuilt Single-File Binary** | Everyday users (zero Rust or runtime deps) | Download `blueink-windows-x64.exe`, `blueink-linux-x64`, or `blueink-macos-arm64` from [GitHub Releases](https://github.com/productiveanas/blueink/releases) and launch (add `--tls` for built-in HTTPS). |
+| **2. Build & Run from Source** | Developers & reviewers | `cargo run --release --bin blueink` (opens `http://127.0.0.1:4310` with zero external packages). |
+| **3. Phone & Borrowed Laptop over LAN** | Instant cross-device access | Scan the QR code inside the pairing dialog to open `/` (Personal Cloud Finder), open **`/guest`** on a borrowed laptop for the volatile-RAM viewer, or mount `/dav/` via OS-tabbed WebDAV commands (`Windows`, `macOS`, `Linux`). |
 
 ---
 
@@ -142,7 +153,7 @@ cargo test --workspace
 cargo run --release --example bench_blueink
 cargo build --release --bin blueink
 ```
-Expected: `0` clippy warnings, **`20/20` tests pass** (`6` core + `13` daemon + `1` wasm, incl. live pure-Rust TLS 1.3 handshake, ChaCha20-Poly1305 tamper test, HTTP `Range` `206`/`416`, Read/Write WebDAV, and BLAKE3 delta-chunk fetch), `BLUEINK_CORE_BENCHMARK` printed, `blueink.exe` at **`5.85 MiB`**.
+Expected: `0` clippy warnings, **`20/20` tests pass** (`6` core + `13` daemon + `1` wasm, incl. live pure-Rust TLS 1.3 handshake, ChaCha20-Poly1305 tamper test, HTTP `Range` `206`/`416`, Read/Write WebDAV, and BLAKE3 delta-chunk fetch), `BLUEINK_CORE_BENCHMARK` printed, embedded UI **`47.5 KiB`** (`≤ 64 KiB` CI gate), `blueink.exe` at **`5.85 MiB`** (`≤ 7.0 MiB` CI gate).
 
 ---
 
