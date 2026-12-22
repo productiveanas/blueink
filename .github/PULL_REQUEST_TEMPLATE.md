@@ -1,9 +1,10 @@
-## Summary
-<!-- What does this PR change and why? -->
+## What Changed
+-
 
-## Checklist
-- [ ] `cargo test --workspace` passes
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` passes
-- [ ] No external CDN links or unsafe `.innerHTML` added to `crates/blueink-daemon/ui/*.html`
-- [ ] Docs (`README.md`, `SECURITY.md`, `CHANGELOG.md`) updated if behavior changed
-- [ ] Contributions licensed under `MIT OR Apache-2.0`
+## Why
+-
+
+## Verification
+- [ ] Local tests & linter pass cleanly
+- [ ] Docs / README updated if behavior, routes, or config changed
+- [ ] No secrets, tokens, or `.env` files committed

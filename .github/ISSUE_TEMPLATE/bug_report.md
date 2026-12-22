@@ -1,18 +1,23 @@
 ---
 name: Bug report
-about: Report a reproducible bug in BlueInk
+about: Report a reproducible bug or unexpected behavior
+title: "[Bug]: "
 labels: bug
 ---
 
-**BlueInk version:** (e.g. `v0.3.0-beta`)
-**OS / Browser / Phone:** (e.g. Windows 11, macOS 15, Ubuntu 24.04, iOS Safari)
+## Summary
+A clear, concise description of what went wrong.
 
-**Steps to reproduce:**
+## Steps to Reproduce
 1.
 2.
 3.
 
-**Expected behavior:**
+## Expected vs. Actual Behavior
+- **Expected:**
+- **Actual:**
 
-**Actual behavior / logs:**
-*(Please redact any personal file paths or pairing PINs.)*
+## Environment
+- OS / version:
+- Runtime / binary version:
+- Logs or screenshots (remove any secrets/tokens first):

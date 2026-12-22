@@ -4,6 +4,9 @@
 
 # BlueInk *(v0.4.0 — Encrypted Local-First Personal Cloud)*
 
+[![CI](https://github.com/productiveanas/blueink/actions/workflows/ci.yml/badge.svg)](https://github.com/productiveanas/blueink/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-2563EB.svg)](LICENSE)
+
 **Access and share your files across your devices over local Wi-Fi. Windows, Mac, and Linux. Encrypted, offline-first, no cloud fees.**
 
 > **The Problem It Solves:** Cloud drives charge monthly fees and scan your files. Remote desktop apps freeze whenever Wi-Fi drops. Ordinary LAN file-sharing scripts run unencrypted with no resume, no brute-force protection, and wiped pairing on every restart. **BlueInk turns your own PC and phone into a private, encrypted, resumable workspace you control end-to-end.**
@@ -160,4 +163,4 @@ Expected: `0` clippy warnings, **`20/20` tests pass** (`6` core + `13` daemon + 
 ## Documentation & Licensing
 
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`SECURITY.md`](SECURITY.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)
-- Dual-licensed under **`MIT OR Apache-2.0`** ([`LICENSE-MIT`](LICENSE-MIT) / [`LICENSE-APACHE`](LICENSE-APACHE)).
+- Licensed under the **MIT License** ([`LICENSE`](LICENSE)).

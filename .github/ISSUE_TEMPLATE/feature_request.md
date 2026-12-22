@@ -1,11 +1,15 @@
 ---
 name: Feature request
-about: Suggest an improvement for BlueInk
+about: Suggest a practical improvement or enhancement
+title: "[Feature]: "
 labels: enhancement
 ---
 
-**Problem you are trying to solve:**
+## Problem / Use Case
+Who does this help and what problem does it solve?
 
-**Proposed solution:**
+## Proposed Solution
+Describe the behavior or API you would like to see.
 
-**Alternatives considered:**
+## Alternatives Considered
+Any simpler options or workarounds already tried?
