@@ -2563,6 +2563,7 @@ fn handle_anywhere_rpc(
                 fs::OpenOptions::new()
                     .create(true)
                     .write(true)
+                    .truncate(false)
                     .open(&safe_dest)
             };
             let Ok(mut f) = open_res else {
