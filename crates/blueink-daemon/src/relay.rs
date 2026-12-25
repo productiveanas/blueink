@@ -347,20 +347,35 @@ fn handle_relay_conn(mut stream: TcpStream, store: Arc<Mutex<RelayStore>>) {
     write_http_bytes(&mut stream, "404 Not Found", "application/json", br#"{"ok":false,"error":"Not found"}"#, cors);
 }
 
+pub const DEFAULT_GUEST_CONNECT_URL: &str = "https://redlineseal.com/blueink";
+
+/// Active end-to-end encrypted Anywhere session keyed by relay `session_id`.
+#[derive(Debug, Clone)]
+pub struct AnywhereSession {
+    pub key: [u8; 32],
+    pub last_guest_seq: u64,
+    pub device_name: String,
+    pub os_label: String,
+}
+
 /// Holds daemon-side state for opt-in Anywhere Mode (E2E encrypted blind relay).
 pub struct AnywhereState {
     pub enabled: bool,
+    pub connected: bool,
+    pub last_error: Option<String>,
     pub phrase: String,
     pub relay_url: String,
     pub keypair: RelayKeypair,
     pub host_secret: Option<String>,
-    pub active_sessions: HashMap<String, [u8; 32]>, // session_id -> derived ChaCha20 key
+    pub active_sessions: HashMap<String, AnywhereSession>,
 }
 
 impl AnywhereState {
     pub fn new(phrase: String, relay_url: String) -> Self {
         Self {
             enabled: false,
+            connected: false,
+            last_error: None,
             phrase,
             relay_url,
             keypair: RelayKeypair::generate(),
@@ -369,16 +384,262 @@ impl AnywhereState {
         }
     }
 
+    pub fn connect_url(&self) -> String {
+        format!("{}?code={}", DEFAULT_GUEST_CONNECT_URL, self.phrase)
+    }
+
     pub fn public_status(&self) -> serde_json::Value {
         serde_json::json!({
             "enabled": self.enabled,
+            "connected": self.connected,
+            "lastError": self.last_error,
             "phrase": self.phrase,
             "relayUrl": self.relay_url,
+            "connectUrl": self.connect_url(),
             "hostPubKeyHex": self.keypair.public_hex(),
             "activeSessions": self.active_sessions.len(),
             "encryption": "X25519 + ChaCha20-Poly1305 (zero-disk relay)",
         })
     }
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    while idx < raw.len() {
+        let Some(rel_end) = raw[idx..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = std::str::from_utf8(&raw[idx..idx + rel_end]).unwrap_or("0");
+        let hex_part = size_line.split(';').next().unwrap_or("0").trim();
+        let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
+            break;
+        };
+        idx += rel_end + 2;
+        if chunk_len == 0 || idx + chunk_len > raw.len() {
+            break;
+        }
+        out.extend_from_slice(&raw[idx..idx + chunk_len]);
+        idx += chunk_len;
+        if raw.get(idx..idx + 2) == Some(b"\r\n") {
+            idx += 2;
+        }
+    }
+    out
+}
+
+fn parse_http_url(url: &str) -> Result<(bool, String, u16, String), String> {
+    let (is_tls, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(format!("Unsupported relay URL scheme: {}", url));
+    };
+    let (host_port, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (
+            h.to_string(),
+            p.parse::<u16>().map_err(|_| "Invalid port in relay URL".to_string())?,
+        ),
+        None => (host_port.to_string(), if is_tls { 443 } else { 80 }),
+    };
+    Ok((is_tls, host, port, path.to_string()))
+}
+
+/// Minimal HTTP/HTTPS JSON client using OS-native TLS (`native-tls`: Schannel on Windows,
+/// Security.framework on macOS, OpenSSL on Linux) so all RSA/ECDSA cloud certs verify cleanly.
+pub fn http_json_request(
+    method: &str,
+    url: &str,
+    secret: Option<&str>,
+    body: Option<&serde_json::Value>,
+) -> Result<(u16, serde_json::Value), String> {
+    use std::io::{Read, Write};
+    use std::net::ToSocketAddrs;
+
+    let (is_tls, host, port, path) = parse_http_url(url)?;
+    let addr = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS lookup failed for {}: {}", host, e))?
+        .next()
+        .ok_or_else(|| format!("No address resolved for {}", host))?;
+    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(6))
+        .map_err(|e| format!("Could not connect to {}: {}", host, e))?;
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let body_bytes = match body {
+        Some(v) => serde_json::to_vec(v).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    let host_hdr = if (is_tls && port == 443) || (!is_tls && port == 80) {
+        host.clone()
+    } else {
+        format!("{}:{}", host, port)
+    };
+    let sec_hdr = secret
+        .map(|s| format!("X-Relay-Secret: {}\r\n", s))
+        .unwrap_or_default();
+    let req = format!(
+        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: BlueInk/1.0\r\nAccept: application/json\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        method, path, host_hdr, sec_hdr, body_bytes.len()
+    );
+
+    let mut raw_resp = Vec::new();
+    if is_tls {
+        let connector = native_tls::TlsConnector::new()
+            .map_err(|e| format!("TLS init failed: {}", e))?;
+        let mut tls_stream = connector
+            .connect(&host, tcp)
+            .map_err(|e| format!("TLS handshake failed for {}: {}", host, e))?;
+        tls_stream.write_all(req.as_bytes()).map_err(|e| format!("TLS write error: {}", e))?;
+        if !body_bytes.is_empty() {
+            tls_stream.write_all(&body_bytes).map_err(|e| format!("TLS body write error: {}", e))?;
+        }
+        tls_stream.flush().ok();
+        let _ = tls_stream.read_to_end(&mut raw_resp);
+    } else {
+        let mut s = tcp;
+        s.write_all(req.as_bytes()).map_err(|e| format!("HTTP write error: {}", e))?;
+        if !body_bytes.is_empty() {
+            s.write_all(&body_bytes).map_err(|e| format!("HTTP body write error: {}", e))?;
+        }
+        s.flush().ok();
+        let _ = s.read_to_end(&mut raw_resp);
+    }
+
+    let Some(split) = raw_resp.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("Empty or truncated relay response".into());
+    };
+    let headers_str = String::from_utf8_lossy(&raw_resp[..split]);
+    let status_code = headers_str
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body_slice = &raw_resp[split + 4..];
+    let decoded = if headers_str.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        decode_chunked_body(body_slice)
+    } else {
+        body_slice.to_vec()
+    };
+    let json = serde_json::from_slice::<serde_json::Value>(&decoded)
+        .unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": format!("HTTP {}", status_code) }));
+    Ok((status_code, json))
+}
+
+pub fn relay_register_room(
+    relay_url: &str,
+    phrase: &str,
+    host_pub_hex: &str,
+    device_name: &str,
+    os_label: &str,
+) -> Result<String, String> {
+    let url = format!("{}/relay/room", relay_url.trim_end_matches('/'));
+    let body = serde_json::json!({
+        "phrase": phrase,
+        "hostPubKeyHex": host_pub_hex,
+        "deviceName": device_name,
+        "osLabel": os_label,
+    });
+    let (code, json) = http_json_request("POST", &url, None, Some(&body))?;
+    if code >= 400 || json["ok"].as_bool() != Some(true) {
+        return Err(json["error"].as_str().unwrap_or("Relay rejected room").to_string());
+    }
+    json["hostSecret"]
+        .as_str()
+        .map(|s| s.to_string())
+        .ok_or_else(|| "Relay did not return hostSecret".to_string())
+}
+
+pub fn relay_fetch_pending(
+    relay_url: &str,
+    phrase: &str,
+    host_secret: &str,
+) -> Result<Vec<RelayJoinRequest>, String> {
+    let url = format!("{}/relay/room/{}/pending", relay_url.trim_end_matches('/'), phrase);
+    let (code, json) = http_json_request("GET", &url, Some(host_secret), None)?;
+    if code >= 400 || json["ok"].as_bool() != Some(true) {
+        return Err(json["error"].as_str().unwrap_or("Relay pending error").to_string());
+    }
+    let arr = json["pending"].as_array().cloned().unwrap_or_default();
+    let mut out = Vec::new();
+    for item in arr {
+        if let Ok(req) = serde_json::from_value::<RelayJoinRequest>(item) {
+            out.push(req);
+        }
+    }
+    Ok(out)
+}
+
+pub fn relay_approve_request(
+    relay_url: &str,
+    phrase: &str,
+    host_secret: &str,
+    req_id: &str,
+    accept: bool,
+) -> Result<Option<String>, String> {
+    let url = format!("{}/relay/room/{}/approve", relay_url.trim_end_matches('/'), phrase);
+    let body = serde_json::json!({
+        "reqId": req_id,
+        "accept": accept,
+    });
+    let (code, json) = http_json_request("POST", &url, Some(host_secret), Some(&body))?;
+    if code >= 400 || json["ok"].as_bool() != Some(true) {
+        return Err(json["error"].as_str().unwrap_or("Relay approve error").to_string());
+    }
+    Ok(json["guestPubKeyHex"].as_str().map(|s| s.to_string()))
+}
+
+pub fn relay_poll_frames(
+    relay_url: &str,
+    phrase: &str,
+    session_id: &str,
+    since: u64,
+) -> Result<Vec<RelayEncryptedFrame>, String> {
+    let url = format!(
+        "{}/relay/room/{}/poll?sessionId={}&from=guest&since={}",
+        relay_url.trim_end_matches('/'),
+        phrase,
+        session_id,
+        since
+    );
+    let (code, json) = http_json_request("GET", &url, None, None)?;
+    if code >= 400 || json["ok"].as_bool() != Some(true) {
+        return Err(json["error"].as_str().unwrap_or("Relay poll error").to_string());
+    }
+    let arr = json["frames"].as_array().cloned().unwrap_or_default();
+    let mut out = Vec::new();
+    for item in arr {
+        if let Ok(fr) = serde_json::from_value::<RelayEncryptedFrame>(item) {
+            out.push(fr);
+        }
+    }
+    Ok(out)
+}
+
+pub fn relay_send_frame(
+    relay_url: &str,
+    phrase: &str,
+    session_id: &str,
+    payload_b64: &str,
+) -> Result<u64, String> {
+    let url = format!("{}/relay/room/{}/send", relay_url.trim_end_matches('/'), phrase);
+    let body = serde_json::json!({
+        "sessionId": session_id,
+        "fromRole": "host",
+        "payloadB64": payload_b64,
+    });
+    let (code, json) = http_json_request("POST", &url, None, Some(&body))?;
+    if code >= 400 || json["ok"].as_bool() != Some(true) {
+        return Err(json["error"].as_str().unwrap_or("Relay send error").to_string());
+    }
+    Ok(json["seq"].as_u64().unwrap_or(0))
 }
 
 #[cfg(test)]

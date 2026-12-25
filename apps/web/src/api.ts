@@ -119,7 +119,7 @@ export const api = {
       body: JSON.stringify({ phrase }),
     }),
   connectByWord: (word: string) =>
-    reqJson<{ ok: boolean; url?: string; mdnsUrl?: string; deviceName?: string; error?: string }>(
+    reqJson<{ ok: boolean; method?: string; url?: string; mdnsUrl?: string; deviceName?: string; error?: string }>(
       '/api/connect/word',
       { method: 'POST', body: JSON.stringify({ word }) }
     ),

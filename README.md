@@ -16,8 +16,8 @@
     <img src="https://img.shields.io/badge/Download_Latest-Windows_%C2%B7_macOS_%C2%B7_Linux-2563EB?style=for-the-badge" alt="Download Latest Release" />
   </a>
   &nbsp;
-  <a href="https://github.com/productiveanas/blueink/releases/tag/v1.0.0">
-    <img src="https://img.shields.io/badge/Release-v1.0.0-0F172A?style=for-the-badge" alt="Release v1.0.0" />
+  <a href="https://github.com/productiveanas/blueink/releases/tag/v1.0.1">
+    <img src="https://img.shields.io/badge/Release-v1.0.1-0F172A?style=for-the-badge" alt="Release v1.0.1" />
   </a>
   &nbsp;
   <a href="https://anas.redlineseal.com">
@@ -39,10 +39,10 @@ Grab the latest build directly from **[BlueInk Releases (Latest)](https://github
 
 | Platform | Recommended Download | Notes |
 | :--- | :--- | :--- |
-| **Windows 10 / 11 (x64)** | `BlueInk_1.0.0_x64-setup.exe` or `.msi` | Creates Start Menu/Desktop shortcuts, System Tray mode, and auto-configures your Private Wi-Fi Firewall rule. *(Not yet code-signed — if SmartScreen warns, click **More info → Run anyway**.)* |
-| **macOS 14+ (Apple Silicon)** | `BlueInk_1.0.0_aarch64.dmg` | Drag **BlueInk** into **Applications**. *(Unsigned preview — right-click → **Open** on first launch.)* |
-| **Linux (x64)** | `BlueInk_1.0.0_amd64.AppImage` or `.deb` | Make AppImage executable (`chmod +x *.AppImage`) or install the `.deb` package. |
-| **Phone / Tablet (iOS & Android)** | Zero install (Browser / PWA) | Open the friendly address shown in BlueInk (e.g. `http://imonline.local`) or scan the QR code, then tap **Add to Home Screen**. *(Native store builds planned later.)* |
+| **Windows 10 / 11 (x64)** | `BlueInk_1.0.1_x64-setup.exe` or `.msi` | Creates Start Menu/Desktop shortcuts, System Tray mode, zero console flashing, and Private + Public Wi-Fi Firewall rules. *(Not yet code-signed — if SmartScreen warns, click **More info → Run anyway**.)* |
+| **macOS 14+ (Apple Silicon)** | `BlueInk_1.0.1_aarch64.dmg` | Drag **BlueInk** into **Applications**. *(Unsigned preview — right-click → **Open** on first launch.)* |
+| **Linux (x64)** | `BlueInk_1.0.1_amd64.AppImage` or `.deb` | Make AppImage executable (`chmod +x *.AppImage`) or install the `.deb` package. |
+| **Phone / Tablet (iOS & Android)** | Zero install (Browser / PWA) | On local Wi-Fi: scan the QR code or open the IP/`imonline.local` address. Over 4G/5G/public Wi-Fi: open **[redlineseal.com/blueink](https://redlineseal.com/blueink)** and enter your 2-word Anywhere code. |
 | **Headless Server / Docker** | `blueink-cli-*` binaries on [Releases](https://github.com/productiveanas/blueink/releases/latest) | Optional CLI daemon and zero-disk E2E blind relay (`blueink relay --port 4320`). |
 
 ---
@@ -53,7 +53,7 @@ Grab the latest build directly from **[BlueInk Releases (Latest)](https://github
 - **No ugly IP addresses or ports:** Advertises rotating everyday local names like `imonline.local` or `senditover.local` (with 1-click Shuffle, custom words, and **Connect by Word**), automatically preferring port `80` with silent fallback to `:4310`.
 - **Finds your real Wi-Fi network:** Automatically skips virtual WSL, Hyper-V, VirtualBox (`192.168.56.x`), Docker, and VPN switches, plus includes an **Adapter Switcher** and **Windows Firewall** helper.
 - **Seamless across every device:** Laptop ↔ Laptop discovery needs zero QR codes — just click the nearby device and tap **Accept**. Phones pair with a camera QR scan, 6-digit PIN, or 1-tap approval.
-- **Works even on strict campus/hotel Wi-Fi:** Local Wi-Fi (offline) is the default. Toggle on **Anywhere Mode** for a two-word room (`imonline-mango`) protected by end-to-end `X25519 + ChaCha20-Poly1305` encryption through a zero-disk blind relay (`https://api.redlineseal.com` by default, or self-host your own).
+- **Works even on strict campus/hotel Wi-Fi or 4G/5G:** Local Wi-Fi (offline) is the default. Toggle on **Anywhere Mode** to register a live two-word room (`catchthis-meadow`) protected by end-to-end `X25519 + ChaCha20-Poly1305` encryption through a zero-disk blind relay (`https://api.redlineseal.com`), and connect from any phone or laptop browser at **[redlineseal.com/blueink](https://redlineseal.com/blueink)** (or scan the inline QR code).
 - **Selective sharing & full folder transfers:** Never dumps your raw `Documents` folder by default. Create named **Shared Spaces** (**View Only RAM**, **View & Download**, **Two-Way Drop**), share expiring PIN-protected `/s/:code` links, drag-and-drop nested folders, download folders as ZIPs, and preview images, PDFs, videos, audio, and code inline with **BLAKE3 Verified** integrity badges.
 
 ---
@@ -64,8 +64,9 @@ Grab the latest build directly from **[BlueInk Releases (Latest)](https://github
 1. Install **BlueInk** from **[Releases](https://github.com/productiveanas/blueink/releases/latest)** and open it.
 2. BlueInk starts with one safe empty space (`~/BlueInk Shared`). Click **+** next to **Shared Spaces** to add any specific folder and choose guest permissions.
 3. On another laptop, open BlueInk on the same Wi-Fi → click your computer in **Nearby Devices** (or type its single word in **Connect by Word**) → tap **Accept**.
-4. On a phone, click **Pair Phone / Guest** to scan the QR code — or visit `http://imonline.local` in your phone browser.
-5. Drag and drop files or entire folders anywhere into the window to watch live progress, speed, ETA, and **BLAKE3 Verified** checks inside **Transfers**.
+4. On a phone on the **same Wi-Fi**, click **Pair Phone / Guest** to scan the QR code (direct IP fallback works reliably on Android & iOS) — or visit `http://imonline.local`. If Windows blocks the first connection, click **Allow Firewall** once inside **Wi-Fi Adapters & Firewall**.
+5. On a **phone hotspot, campus Wi-Fi, 4G/5G, or another city**, open **Devices**, toggle **Anywhere Mode** ON, and scan the QR code or visit **[redlineseal.com/blueink](https://redlineseal.com/blueink)** with the 2-word code. Click **Accept** on your computer to start browsing and sending files end-to-end encrypted.
+6. Drag and drop files or entire folders anywhere into the window to watch live progress, speed, ETA, and **BLAKE3 Verified** checks inside **Transfers**.
 
 ### Developers & Integrators
 

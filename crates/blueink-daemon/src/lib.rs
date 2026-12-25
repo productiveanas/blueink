@@ -5,12 +5,13 @@ pub mod network;
 pub mod relay;
 pub mod stream_io;
 
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use blueink_core::chunker::DEFAULT_CHUNK_SIZE;
 use blueink_core::{
-    random_anywhere_phrase, random_local_phrase, sanitize_anywhere_phrase, sanitize_local_phrase,
-    shuffle_anywhere_phrase, shuffle_local_phrase, CacheEntry, DeviceIdentity, FileManifest,
-    GhostDriveMount, LinkCandidate, PredictiveCacheManager, SmartSwitchRouter, TransportTier,
-    WorkspaceCrdt,
+    open_frame, parse_public_key_hex, random_anywhere_phrase, random_local_phrase,
+    sanitize_anywhere_phrase, sanitize_local_phrase, seal_frame, shuffle_anywhere_phrase,
+    shuffle_local_phrase, CacheEntry, DeviceIdentity, FileManifest, GhostDriveMount, LinkCandidate,
+    PredictiveCacheManager, SmartSwitchRouter, TransportTier, WorkspaceCrdt,
 };
 use discovery::{
     prune_expired_peers, spawn_lan_discovery, DiscoveredPeer, DiscoveryConfig,
@@ -19,11 +20,14 @@ use discovery::{
 use mdns::MdnsHandle;
 use network::{
     bind_http_listener, check_windows_firewall, current_os_label, format_origin,
-    list_network_adapters, pick_best_lan_ip, request_windows_firewall_allow,
+    list_network_adapters, pick_best_lan_ip, request_windows_firewall_allow, FirewallStatus,
 };
 use qrcode::{render::svg, QrCode};
 use rand_core::{OsRng, RngCore};
-use relay::AnywhereState;
+use relay::{
+    relay_approve_request, relay_fetch_pending, relay_poll_frames, relay_register_room,
+    relay_send_frame, AnywhereSession, AnywhereState,
+};
 use rust_embed::Embed;
 use rustls::{ServerConnection, StreamOwned};
 use serde::{Deserialize, Serialize};
@@ -55,6 +59,11 @@ const DEFAULT_MAX_UPLOAD_MB: u64 = 4096; // 4 GiB streaming limit
 const DEFAULT_DISCOVERY_PORT: u16 = 4311;
 const DEFAULT_RELAY_URL: &str = "https://api.redlineseal.com";
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024 * 1024;
+const ANYWHERE_CHUNK_BYTES: usize = 128 * 1024; // 128 KiB keeps base64 safely under 256 KB DynamoDB cap
+
+fn default_lan_source() -> String {
+    "lan".into()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SharedSpace {
@@ -82,12 +91,16 @@ pub struct PendingConsentRequest {
     pub peer_ip: String,
     pub device_name: String,
     pub os_label: String,
-    pub mode: String, // "pair" | "transfer"
+    pub mode: String, // "pair" | "transfer" | "anywhere"
     pub summary: String,
     pub total_bytes: u64,
     pub file_count: usize,
     pub status: String, // "pending" | "accepted" | "declined"
     pub issued_session_token: Option<String>,
+    #[serde(default = "default_lan_source")]
+    pub source: String, // "lan" | "relay"
+    #[serde(default)]
+    pub guest_pub_hex: Option<String>,
     pub created_unix: u64,
 }
 
@@ -140,6 +153,7 @@ pub struct DaemonState {
     pub share_links: Vec<ScopedShareLink>,
     pub pending_requests: Vec<PendingConsentRequest>,
     pub anywhere: AnywhereState,
+    pub cached_firewall: FirewallStatus,
     pub clipboard: String,
     pub timeline: Vec<String>,
 }
@@ -773,6 +787,7 @@ fn build_initial_state_with_store(
         paused: false,
     }));
 
+    let cached_firewall = check_windows_firewall(port);
     let st = DaemonState {
         identity,
         crdt,
@@ -802,6 +817,7 @@ fn build_initial_state_with_store(
         share_links,
         pending_requests: Vec::new(),
         anywhere: AnywhereState::new(anywhere_phrase, relay_url),
+        cached_firewall,
         clipboard: final_clip,
         timeline: vec![start_msg],
     };
@@ -1147,6 +1163,8 @@ fn handle_client<S: Read + Write>(
             file_count,
             status: "pending".into(),
             issued_session_token: None,
+            source: "lan".into(),
+            guest_pub_hex: None,
             created_unix: now,
         });
         st.timeline.insert(0, format!("{} requested to {}", device_name, if mode == "transfer" { "send files" } else { "pair" }));
@@ -1238,14 +1256,19 @@ fn handle_client<S: Read + Write>(
         return;
     }
 
-    // Host-only QR Code SVG
+    // Host-only QR Code SVG (supports ?mode=anywhere for cross-network relay connect)
     if head.method == "GET" && path_only == "/api/qr.svg" {
+        let mode = query_param(&head.full_path, "mode").unwrap_or_default();
         let st = state.lock().unwrap();
         if !is_local {
             write_http_bytes(&mut stream, "403 Forbidden", "text/plain", b"QR code is only shown on the host PC", &cors);
             return;
         }
-        let pair_url = format!("{}?pair={}", lan_origin(&st), st.pair_token);
+        let pair_url = if mode == "anywhere" {
+            st.anywhere.connect_url()
+        } else {
+            format!("{}?pair={}", lan_origin(&st), st.pair_token)
+        };
         let code = QrCode::new(pair_url.as_bytes()).unwrap();
         let svg_xml = code
             .render::<svg::Color>()
@@ -1371,8 +1394,64 @@ fn handle_client<S: Read + Write>(
         ("POST", "/api/pair/respond") if is_local => {
             let body = read_small_body(&mut stream, &head, 4096);
             let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-            let req_id = v["reqId"].as_str().unwrap_or("");
+            let req_id = v["reqId"].as_str().unwrap_or("").to_string();
             let accept = v["accept"].as_bool().unwrap_or(false);
+
+            let relay_info = {
+                let st = state.lock().unwrap();
+                let Some(entry) = st.pending_requests.iter().find(|r| r.req_id == req_id) else {
+                    write_json(&mut stream, "404 Not Found", &serde_json::json!({ "ok": false, "error": "Request not found" }), &cors);
+                    return;
+                };
+                if entry.source == "relay" {
+                    Some((
+                        st.anywhere.relay_url.clone(),
+                        st.anywhere.phrase.clone(),
+                        st.anywhere.host_secret.clone().unwrap_or_default(),
+                        entry.guest_pub_hex.clone(),
+                        entry.device_name.clone(),
+                        entry.os_label.clone(),
+                    ))
+                } else {
+                    None
+                }
+            };
+
+            if let Some((relay_url, phrase, host_secret, guest_pub_opt, dev_name, os_label)) = relay_info {
+                if !host_secret.is_empty() {
+                    if let Err(err) = relay_approve_request(&relay_url, &phrase, &host_secret, &req_id, accept) {
+                        write_json(&mut stream, "502 Bad Gateway", &serde_json::json!({ "ok": false, "error": err }), &cors);
+                        return;
+                    }
+                }
+                let mut st = state.lock().unwrap();
+                if let Some(entry) = st.pending_requests.iter_mut().find(|r| r.req_id == req_id) {
+                    entry.status = if accept { "accepted".into() } else { "declined".into() };
+                }
+                if accept {
+                    if let Some(guest_hex) = guest_pub_opt {
+                        if let Some(guest_pub) = parse_public_key_hex(&guest_hex) {
+                            let key = st.anywhere.keypair.derive_session_key(&guest_pub, &phrase);
+                            st.anywhere.active_sessions.insert(
+                                req_id.clone(),
+                                AnywhereSession {
+                                    key,
+                                    last_guest_seq: 0,
+                                    device_name: dev_name.clone(),
+                                    os_label,
+                                },
+                            );
+                        }
+                    }
+                    st.timeline.insert(0, format!("Accepted Anywhere connection from {}", dev_name));
+                } else {
+                    st.timeline.insert(0, format!("Declined Anywhere connection from {}", dev_name));
+                }
+                st.timeline.truncate(20);
+                write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "status": if accept { "accepted" } else { "declined" } }), &cors);
+                return;
+            }
+
             let mut st = state.lock().unwrap();
             let Some(entry) = st.pending_requests.iter_mut().find(|r| r.req_id == req_id) else {
                 write_json(&mut stream, "404 Not Found", &serde_json::json!({ "ok": false, "error": "Request not found" }), &cors);
@@ -1395,9 +1474,11 @@ fn handle_client<S: Read + Write>(
             write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "status": if accept { "accepted" } else { "declined" } }), &cors);
         }
         ("GET", "/api/network") => {
-            let st = state.lock().unwrap();
+            let port = state.lock().unwrap().port;
+            let firewall = check_windows_firewall(port);
             let adapters = list_network_adapters();
-            let firewall = check_windows_firewall(st.port);
+            let mut st = state.lock().unwrap();
+            st.cached_firewall = firewall.clone();
             write_json(
                 &mut stream,
                 "200 OK",
@@ -1439,7 +1520,11 @@ fn handle_client<S: Read + Write>(
         ("POST", "/api/network/firewall") if is_local => {
             let port = state.lock().unwrap().port;
             match request_windows_firewall_allow(port) {
-                Ok(msg) => write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "message": msg, "firewall": check_windows_firewall(port) }), &cors),
+                Ok(msg) => {
+                    let fw = check_windows_firewall(port);
+                    state.lock().unwrap().cached_firewall = fw.clone();
+                    write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "message": msg, "firewall": fw }), &cors);
+                }
                 Err(err) => write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": err }), &cors),
             }
         }
@@ -1480,7 +1565,27 @@ fn handle_client<S: Read + Write>(
         ("POST", "/api/connect/word") => {
             let body = read_small_body(&mut stream, &head, 4096);
             let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-            let word = sanitize_local_phrase(v["word"].as_str().unwrap_or(""));
+            let raw_input = v["word"].as_str().unwrap_or("").trim().to_string();
+            // Two-word codes containing '-' route straight to the E2E encrypted Anywhere relay web client
+            if raw_input.contains('-') {
+                let code = sanitize_anywhere_phrase(&raw_input);
+                let url = format!("{}?code={}", relay::DEFAULT_GUEST_CONNECT_URL, code);
+                write_json(
+                    &mut stream,
+                    "200 OK",
+                    &serde_json::json!({
+                        "ok": true,
+                        "method": "anywhere",
+                        "word": code,
+                        "url": url,
+                        "mdnsUrl": url,
+                        "deviceName": code,
+                    }),
+                    &cors,
+                );
+                return;
+            }
+            let word = sanitize_local_phrase(&raw_input);
             let now = unix_now();
             let match_peer = {
                 let st = state.lock().unwrap();
@@ -1550,38 +1655,129 @@ fn handle_client<S: Read + Write>(
         ("POST", "/api/anywhere/toggle") if is_local => {
             let body = read_small_body(&mut stream, &head, 4096);
             let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-            let mut st = state.lock().unwrap();
-            let enable = v["enabled"].as_bool().unwrap_or(!st.anywhere.enabled);
-            st.anywhere.enabled = enable;
-            if !enable {
+            let (enable, relay_url, phrase, pub_hex, dev_name, os_lbl) = {
+                let st = state.lock().unwrap();
+                let en = v["enabled"].as_bool().unwrap_or(!st.anywhere.enabled);
+                (
+                    en,
+                    st.anywhere.relay_url.clone(),
+                    st.anywhere.phrase.clone(),
+                    st.anywhere.keypair.public_hex(),
+                    st.identity.device_name.clone(),
+                    current_os_label().to_string(),
+                )
+            };
+            if enable {
+                let reg_res = relay_register_room(&relay_url, &phrase, &pub_hex, &dev_name, &os_lbl);
+                let mut st = state.lock().unwrap();
+                st.anywhere.enabled = true;
+                st.anywhere.active_sessions.clear();
+                match reg_res {
+                    Ok(secret) => {
+                        st.anywhere.host_secret = Some(secret);
+                        st.anywhere.connected = true;
+                        st.anywhere.last_error = None;
+                        let msg = format!("Anywhere Mode live on relay ({})", st.anywhere.phrase);
+                        st.timeline.insert(0, msg);
+                    }
+                    Err(err) => {
+                        st.anywhere.host_secret = None;
+                        st.anywhere.connected = false;
+                        st.anywhere.last_error = Some(err.clone());
+                        st.timeline.insert(0, format!("Anywhere Mode relay error: {}", err));
+                    }
+                }
+                st.timeline.truncate(20);
+                write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "anywhere": st.anywhere.public_status() }), &cors);
+            } else {
+                let mut st = state.lock().unwrap();
+                st.anywhere.enabled = false;
+                st.anywhere.connected = false;
+                st.anywhere.last_error = None;
                 st.anywhere.host_secret = None;
                 st.anywhere.active_sessions.clear();
+                st.timeline.insert(0, "Anywhere Mode turned off (Local Wi-Fi only)".into());
+                st.timeline.truncate(20);
+                write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "anywhere": st.anywhere.public_status() }), &cors);
             }
-            let msg = if enable {
-                format!("Anywhere Mode enabled ({})", st.anywhere.phrase)
-            } else {
-                "Anywhere Mode turned off (Local Wi-Fi only)".into()
-            };
-            st.timeline.insert(0, msg);
-            st.timeline.truncate(20);
-            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "anywhere": st.anywhere.public_status() }), &cors);
         }
         ("POST", "/api/anywhere/shuffle") if is_local => {
-            let mut st = state.lock().unwrap();
-            st.anywhere.phrase = shuffle_anywhere_phrase(&st.anywhere.phrase);
-            persist_state(&st);
-            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "anywhere": st.anywhere.public_status() }), &cors);
+            let (is_enabled, relay_url, next_phrase, pub_hex, dev_name, os_lbl) = {
+                let mut st = state.lock().unwrap();
+                let next = shuffle_anywhere_phrase(&st.anywhere.phrase);
+                st.anywhere.phrase = next.clone();
+                st.anywhere.active_sessions.clear();
+                persist_state(&st);
+                (
+                    st.anywhere.enabled,
+                    st.anywhere.relay_url.clone(),
+                    next,
+                    st.anywhere.keypair.public_hex(),
+                    st.identity.device_name.clone(),
+                    current_os_label().to_string(),
+                )
+            };
+            if is_enabled {
+                let reg_res = relay_register_room(&relay_url, &next_phrase, &pub_hex, &dev_name, &os_lbl);
+                let mut st = state.lock().unwrap();
+                match reg_res {
+                    Ok(secret) => {
+                        st.anywhere.host_secret = Some(secret);
+                        st.anywhere.connected = true;
+                        st.anywhere.last_error = None;
+                    }
+                    Err(err) => {
+                        st.anywhere.host_secret = None;
+                        st.anywhere.connected = false;
+                        st.anywhere.last_error = Some(err);
+                    }
+                }
+                write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "anywhere": st.anywhere.public_status() }), &cors);
+            } else {
+                let st = state.lock().unwrap();
+                write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "anywhere": st.anywhere.public_status() }), &cors);
+            }
         }
         ("POST", "/api/anywhere/phrase") if is_local => {
             let body = read_small_body(&mut stream, &head, 4096);
             let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-            let mut st = state.lock().unwrap();
-            st.anywhere.phrase = sanitize_anywhere_phrase(v["phrase"].as_str().unwrap_or(""));
-            if let Some(ru) = v["relayUrl"].as_str().map(|s| s.trim()).filter(|s| s.starts_with("http")) {
-                st.anywhere.relay_url = ru.trim_end_matches('/').to_string();
+            let (is_enabled, relay_url, phrase, pub_hex, dev_name, os_lbl) = {
+                let mut st = state.lock().unwrap();
+                st.anywhere.phrase = sanitize_anywhere_phrase(v["phrase"].as_str().unwrap_or(""));
+                if let Some(ru) = v["relayUrl"].as_str().map(|s| s.trim()).filter(|s| s.starts_with("http")) {
+                    st.anywhere.relay_url = ru.trim_end_matches('/').to_string();
+                }
+                st.anywhere.active_sessions.clear();
+                persist_state(&st);
+                (
+                    st.anywhere.enabled,
+                    st.anywhere.relay_url.clone(),
+                    st.anywhere.phrase.clone(),
+                    st.anywhere.keypair.public_hex(),
+                    st.identity.device_name.clone(),
+                    current_os_label().to_string(),
+                )
+            };
+            if is_enabled {
+                let reg_res = relay_register_room(&relay_url, &phrase, &pub_hex, &dev_name, &os_lbl);
+                let mut st = state.lock().unwrap();
+                match reg_res {
+                    Ok(secret) => {
+                        st.anywhere.host_secret = Some(secret);
+                        st.anywhere.connected = true;
+                        st.anywhere.last_error = None;
+                    }
+                    Err(err) => {
+                        st.anywhere.host_secret = None;
+                        st.anywhere.connected = false;
+                        st.anywhere.last_error = Some(err);
+                    }
+                }
+                write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "anywhere": st.anywhere.public_status() }), &cors);
+            } else {
+                let st = state.lock().unwrap();
+                write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "anywhere": st.anywhere.public_status() }), &cors);
             }
-            persist_state(&st);
-            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "anywhere": st.anywhere.public_status() }), &cors);
         }
         ("GET", "/api/spaces") if !scoped_only => {
             let st = state.lock().unwrap();
@@ -1772,7 +1968,7 @@ fn handle_client<S: Read + Write>(
                 "files": files,
                 "clipboard": st.clipboard,
                 "anywhere": if is_local { Some(st.anywhere.public_status()) } else { None },
-                "firewall": if is_local { Some(check_windows_firewall(st.port)) } else { None },
+                "firewall": if is_local { Some(st.cached_firewall.clone()) } else { None },
                 "webdavUrl": st.mount.webdav_endpoint,
                 "timeline": st.timeline,
             });
@@ -2209,6 +2405,340 @@ fn serve_tcp_connection(
     }
 }
 
+fn handle_anywhere_rpc(
+    state: &Arc<Mutex<DaemonState>>,
+    req: &serde_json::Value,
+) -> serde_json::Value {
+    let op = req["op"].as_str().unwrap_or("");
+    let id = req["id"].clone();
+    match op {
+        "list" => {
+            let space_q = req["spaceId"].as_str().filter(|s| !s.is_empty());
+            let sub = req["sub"].as_str().unwrap_or("");
+            let st = state.lock().unwrap();
+            let (root, perm, active_space_id) = space_root_for(&st, space_q);
+            let files = list_dir_entries(&root, sub);
+            let spaces: Vec<_> = st
+                .spaces
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "id": s.id,
+                        "name": s.name,
+                        "permission": s.permission,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "op": "list_ok",
+                "ok": true,
+                "id": id,
+                "deviceName": st.identity.device_name,
+                "spaces": spaces,
+                "activeSpaceId": active_space_id,
+                "permission": perm,
+                "currentSub": sub,
+                "files": files,
+            })
+        }
+        "download" => {
+            let space_q = req["spaceId"].as_str().filter(|s| !s.is_empty());
+            let rel = req["path"].as_str().unwrap_or("");
+            let inline = req["inline"].as_bool().unwrap_or(false);
+            let offset = req["offset"].as_u64().unwrap_or(0);
+            let want_len = (req["length"].as_u64().unwrap_or(ANYWHERE_CHUNK_BYTES as u64) as usize)
+                .clamp(1, ANYWHERE_CHUNK_BYTES);
+            let (root, perm) = {
+                let st = state.lock().unwrap();
+                let (r, p, _) = space_root_for(&st, space_q);
+                (r, p)
+            };
+            if !inline && perm == "view_only" {
+                return serde_json::json!({
+                    "op": "error",
+                    "ok": false,
+                    "id": id,
+                    "error": "This Shared Space is View-Only.",
+                });
+            }
+            let Some(target) = resolve_jailed_path(&root, rel) else {
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "File not found." });
+            };
+            if !target.is_file() {
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Not a file." });
+            }
+            let Ok(mut f) = File::open(&target) else {
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Could not open file." });
+            };
+            let total_size = f.metadata().map(|m| m.len()).unwrap_or(0);
+            if offset > total_size {
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Offset past EOF." });
+            }
+            let _ = f.seek(SeekFrom::Start(offset));
+            let mut buf = vec![0u8; want_len];
+            let read_n = f.read(&mut buf).unwrap_or(0);
+            buf.truncate(read_n);
+            let eof = offset + (read_n as u64) >= total_size;
+            let name = target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file.bin")
+                .to_string();
+            serde_json::json!({
+                "op": "download_chunk",
+                "ok": true,
+                "id": id,
+                "offset": offset,
+                "readBytes": read_n,
+                "totalSize": total_size,
+                "eof": eof,
+                "name": name,
+                "mime": guess_mime(&target),
+                "dataB64": B64.encode(&buf),
+            })
+        }
+        "upload_chunk" => {
+            let space_q = req["spaceId"].as_str().filter(|s| !s.is_empty());
+            let raw_rel = req["relPath"].as_str().unwrap_or("").trim();
+            let offset = req["offset"].as_u64().unwrap_or(0);
+            let is_final = req["final"].as_bool().unwrap_or(false);
+            let data_b64 = req["dataB64"].as_str().unwrap_or("");
+            let (root, perm, max_bytes) = {
+                let st = state.lock().unwrap();
+                let (r, p, _) = space_root_for(&st, space_q);
+                (r, p, st.max_upload_bytes)
+            };
+            if perm != "drop_two_way" {
+                return serde_json::json!({
+                    "op": "error",
+                    "ok": false,
+                    "id": id,
+                    "error": "This Shared Space does not allow uploads.",
+                });
+            }
+            let Some(safe_rel) = safe_relative_path(raw_rel) else {
+                return serde_json::json!({
+                    "op": "error",
+                    "ok": false,
+                    "id": id,
+                    "error": "Invalid relative file path.",
+                });
+            };
+            let Ok(bytes) = B64.decode(data_b64) else {
+                return serde_json::json!({
+                    "op": "error",
+                    "ok": false,
+                    "id": id,
+                    "error": "Invalid base64 upload chunk.",
+                });
+            };
+            if offset.saturating_add(bytes.len() as u64) > max_bytes {
+                return serde_json::json!({
+                    "op": "error",
+                    "ok": false,
+                    "id": id,
+                    "error": "Upload exceeds host size limit.",
+                });
+            }
+            let display_rel = safe_rel.to_string_lossy().replace('\\', "/");
+            let dest = root.join(&safe_rel);
+            if let Some(parent) = dest.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let Some(safe_dest) = resolve_jailed_write_target(&root, &display_rel) else {
+                return serde_json::json!({
+                    "op": "error",
+                    "ok": false,
+                    "id": id,
+                    "error": "Path escapes Shared Space boundary.",
+                });
+            };
+            let open_res = if offset == 0 {
+                fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&safe_dest)
+            } else {
+                fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .open(&safe_dest)
+            };
+            let Ok(mut f) = open_res else {
+                return serde_json::json!({
+                    "op": "error",
+                    "ok": false,
+                    "id": id,
+                    "error": "Could not write uploaded file.",
+                });
+            };
+            if f.seek(SeekFrom::Start(offset)).is_err() || f.write_all(&bytes).is_err() {
+                return serde_json::json!({
+                    "op": "error",
+                    "ok": false,
+                    "id": id,
+                    "error": "Failed to persist upload chunk.",
+                });
+            }
+            let written = offset + bytes.len() as u64;
+            if is_final {
+                let mut st = state.lock().unwrap();
+                record_file_access(&mut st, &display_rel, written);
+                st.timeline.insert(0, format!("Received {} via Anywhere Mode ({} B)", display_rel, written));
+                st.timeline.truncate(20);
+            }
+            serde_json::json!({
+                "op": "upload_ok",
+                "ok": true,
+                "id": id,
+                "relativePath": display_rel,
+                "writtenBytes": written,
+                "done": is_final,
+            })
+        }
+        "clipboard_get" => {
+            let clip = state.lock().unwrap().clipboard.clone();
+            serde_json::json!({ "op": "clipboard_ok", "ok": true, "id": id, "text": clip })
+        }
+        "clipboard_set" => {
+            let text = req["text"].as_str().unwrap_or("").chars().take(64 * 1024).collect::<String>();
+            let mut st = state.lock().unwrap();
+            let now_ms = unix_now() * 1000;
+            let host = st.identity.device_name.clone();
+            st.crdt.set("clipboard", &text, now_ms, &host);
+            st.clipboard = text.clone();
+            persist_state(&st);
+            serde_json::json!({ "op": "clipboard_ok", "ok": true, "id": id, "text": text })
+        }
+        _ => serde_json::json!({
+            "op": "error",
+            "ok": false,
+            "id": id,
+            "error": format!("Unsupported Anywhere RPC op: {}", op),
+        }),
+    }
+}
+
+fn anywhere_worker_tick(state: &Arc<Mutex<DaemonState>>, poll_pending_now: bool) -> bool {
+    let snapshot = {
+        let st = state.lock().unwrap();
+        if !st.anywhere.enabled {
+            return false;
+        }
+        let Some(secret) = st.anywhere.host_secret.clone() else {
+            return false;
+        };
+        let sessions: Vec<(String, [u8; 32], u64)> = st
+            .anywhere
+            .active_sessions
+            .iter()
+            .map(|(sid, s)| (sid.clone(), s.key, s.last_guest_seq))
+            .collect();
+        (st.anywhere.relay_url.clone(), st.anywhere.phrase.clone(), secret, sessions)
+    };
+
+    let (relay_url, phrase, host_secret, sessions) = snapshot;
+    let mut did_activity = false;
+
+    if poll_pending_now {
+        match relay_fetch_pending(&relay_url, &phrase, &host_secret) {
+            Ok(pend) => {
+                let mut st = state.lock().unwrap();
+                st.anywhere.connected = true;
+                st.anywhere.last_error = None;
+                let now = unix_now();
+                for req in pend {
+                    if !st.pending_requests.iter().any(|r| r.req_id == req.req_id) {
+                        st.pending_requests.push(PendingConsentRequest {
+                            req_id: req.req_id,
+                            peer_ip: "Anywhere Relay".into(),
+                            device_name: req.device_name.clone(),
+                            os_label: req.os_label,
+                            mode: "anywhere".into(),
+                            summary: "Via Anywhere encrypted relay (X25519 + ChaCha20)".into(),
+                            total_bytes: 0,
+                            file_count: 0,
+                            status: "pending".into(),
+                            issued_session_token: None,
+                            source: "relay".into(),
+                            guest_pub_hex: Some(req.guest_pub_hex),
+                            created_unix: now,
+                        });
+                        st.timeline.insert(0, format!("{} wants to connect via Anywhere Mode", req.device_name));
+                        st.timeline.truncate(20);
+                        did_activity = true;
+                    }
+                }
+            }
+            Err(err) => {
+                let mut st = state.lock().unwrap();
+                st.anywhere.last_error = Some(err);
+            }
+        }
+    }
+
+    for (session_id, key, since) in sessions {
+        let Ok(frames) = relay_poll_frames(&relay_url, &phrase, &session_id, since) else {
+            continue;
+        };
+        if frames.is_empty() {
+            continue;
+        }
+        did_activity = true;
+        let mut max_seq = since;
+        for frame in frames {
+            if frame.seq > max_seq {
+                max_seq = frame.seq;
+            }
+            let Ok(raw_ct) = B64.decode(&frame.payload_b64) else {
+                continue;
+            };
+            let Ok(plain) = open_frame(&key, &raw_ct) else {
+                continue;
+            };
+            let Ok(rpc_req) = serde_json::from_slice::<serde_json::Value>(&plain) else {
+                continue;
+            };
+            let rpc_resp = handle_anywhere_rpc(state, &rpc_req);
+            if let Ok(resp_bytes) = serde_json::to_vec(&rpc_resp) {
+                if let Ok(sealed) = seal_frame(&key, &resp_bytes) {
+                    let _ = relay_send_frame(&relay_url, &phrase, &session_id, &B64.encode(&sealed));
+                }
+            }
+        }
+        let mut st = state.lock().unwrap();
+        if let Some(sess) = st.anywhere.active_sessions.get_mut(&session_id) {
+            if max_seq > sess.last_guest_seq {
+                sess.last_guest_seq = max_seq;
+            }
+        }
+    }
+
+    did_activity
+}
+
+pub fn spawn_anywhere_worker(state: Arc<Mutex<DaemonState>>) {
+    thread::spawn(move || {
+        let mut tick: u64 = 0;
+        loop {
+            let enabled = state.lock().unwrap().anywhere.enabled;
+            if !enabled {
+                thread::sleep(Duration::from_millis(1200));
+                continue;
+            }
+            let poll_pending = tick % 2 == 0;
+            let active = anywhere_worker_tick(&state, poll_pending);
+            tick = tick.wrapping_add(1);
+            if active {
+                thread::sleep(Duration::from_millis(350));
+            } else {
+                thread::sleep(Duration::from_millis(1500));
+            }
+        }
+    });
+}
+
 /// Starts the full BlueInk daemon (multi-NIC Wi-Fi engine, mDNS `<phrase>.local`,
 /// Ed25519 UDP discovery, Named Shared Spaces, folder ZIPs, thumbnails, WebDAV, and embedded PWA)
 /// in a background thread and returns a [`DaemonHandle`] for Tauri v2 or CLI.
@@ -2281,11 +2811,15 @@ pub fn start_daemon(preferred_port: Option<u16>, enable_tls: bool, open_browser:
     if open_browser {
         #[cfg(target_os = "windows")]
         {
+            use std::os::windows::process::CommandExt;
             let _ = std::process::Command::new("cmd")
+                .creation_flags(0x0800_0000)
                 .args(["/C", "start", "", &format!("{}/", local_api_base)])
                 .spawn();
         }
     }
+
+    spawn_anywhere_worker(Arc::clone(&state));
 
     let srv_state = Arc::clone(&state);
     thread::spawn(move || {
@@ -2417,6 +2951,137 @@ mod tests {
         assert!(t3.contains("Set-Cookie: blueink_session="));
 
         srv.join().unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn anywhere_worker_handles_encrypted_list_upload_and_download() {
+        let relay_port = relay::spawn_relay_server_for_tests();
+        let relay_url = format!("http://127.0.0.1:{}", relay_port);
+        let phrase = "catchthis-meadow";
+
+        let base = env::temp_dir().join(format!("blueink_aw_{}", random_hex(4)));
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("hello.txt"), b"hello over anywhere relay!").unwrap();
+
+        let state = Arc::new(Mutex::new(build_initial_state_with_store(
+            0, false, base.clone(), None, false, None,
+        )));
+
+        let host_pub_hex = {
+            let mut st = state.lock().unwrap();
+            st.anywhere.phrase = phrase.into();
+            st.anywhere.relay_url = relay_url.clone();
+            st.anywhere.enabled = true;
+            st.anywhere.keypair.public_hex()
+        };
+
+        let host_secret = relay_register_room(&relay_url, phrase, &host_pub_hex, "Test-PC", "windows").unwrap();
+        state.lock().unwrap().anywhere.host_secret = Some(host_secret.clone());
+
+        // Guest joins relay with ephemeral X25519 keypair
+        let guest = blueink_core::RelayKeypair::generate();
+        let (_, join_resp) = relay::http_json_request(
+            "POST",
+            &format!("{}/relay/room/{}/join", relay_url, phrase),
+            None,
+            Some(&serde_json::json!({
+                "guestPubKeyHex": guest.public_hex(),
+                "deviceName": "Phone-4G",
+                "osLabel": "mobile",
+            })),
+        )
+        .unwrap();
+        let req_id = join_resp["reqId"].as_str().unwrap().to_string();
+        let host_pub_bytes = parse_public_key_hex(join_resp["hostPubKeyHex"].as_str().unwrap()).unwrap();
+        let guest_key = guest.derive_session_key(&host_pub_bytes, phrase);
+
+        // Worker discovers pending request
+        assert!(anywhere_worker_tick(&state, true));
+        assert_eq!(state.lock().unwrap().pending_requests.len(), 1);
+
+        // Host approves via relay & stores session key
+        let guest_hex_ack = relay_approve_request(&relay_url, phrase, &host_secret, &req_id, true)
+            .unwrap()
+            .unwrap();
+        let host_key = state
+            .lock()
+            .unwrap()
+            .anywhere
+            .keypair
+            .derive_session_key(&parse_public_key_hex(&guest_hex_ack).unwrap(), phrase);
+        assert_eq!(host_key, guest_key);
+        state.lock().unwrap().anywhere.active_sessions.insert(
+            req_id.clone(),
+            AnywhereSession {
+                key: host_key,
+                last_guest_seq: 0,
+                device_name: "Phone-4G".into(),
+                os_label: "mobile".into(),
+            },
+        );
+
+        let send_guest = |payload: serde_json::Value| {
+            let ct = seal_frame(&guest_key, &serde_json::to_vec(&payload).unwrap()).unwrap();
+            let _ = relay::http_json_request(
+                "POST",
+                &format!("{}/relay/room/{}/send", relay_url, phrase),
+                None,
+                Some(&serde_json::json!({
+                    "sessionId": req_id,
+                    "fromRole": "guest",
+                    "payloadB64": B64.encode(&ct),
+                })),
+            )
+            .unwrap();
+        };
+
+        let mut guest_since = 0u64;
+        let mut poll_host = || {
+            let (_, r) = relay::http_json_request(
+                "GET",
+                &format!(
+                    "{}/relay/room/{}/poll?sessionId={}&from=host&since={}",
+                    relay_url, phrase, req_id, guest_since
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+            let fr = r["frames"].as_array().unwrap().last().unwrap();
+            guest_since = fr["seq"].as_u64().unwrap();
+            let plain = open_frame(&guest_key, &B64.decode(fr["payload_b64"].as_str().unwrap()).unwrap()).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&plain).unwrap()
+        };
+
+        // 1. Encrypted LIST
+        send_guest(serde_json::json!({ "op": "list", "id": 1 }));
+        assert!(anywhere_worker_tick(&state, false));
+        let list_res = poll_host();
+        assert_eq!(list_res["ok"], true);
+        assert_eq!(list_res["files"][0]["name"], "hello.txt");
+
+        // 2. Encrypted DOWNLOAD
+        send_guest(serde_json::json!({ "op": "download", "id": 2, "path": "hello.txt", "offset": 0, "length": 1024 }));
+        assert!(anywhere_worker_tick(&state, false));
+        let dl_res = poll_host();
+        assert_eq!(dl_res["ok"], true);
+        assert_eq!(B64.decode(dl_res["dataB64"].as_str().unwrap()).unwrap(), b"hello over anywhere relay!");
+
+        // 3. Encrypted UPLOAD
+        send_guest(serde_json::json!({
+            "op": "upload_chunk",
+            "id": 3,
+            "relPath": "Received/note.txt",
+            "offset": 0,
+            "dataB64": B64.encode(b"uploaded from 4G phone"),
+            "final": true
+        }));
+        assert!(anywhere_worker_tick(&state, false));
+        let up_res = poll_host();
+        assert_eq!(up_res["ok"], true);
+        assert_eq!(fs::read(base.join("Received/note.txt")).unwrap(), b"uploaded from 4G phone");
+
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -1264,8 +1264,11 @@ export default function App() {
               style={{ borderRadius: 12, border: '1px solid var(--border)', background: '#fff', padding: 6 }}
             />
           )}
-          <div style={{ fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
-            Scan with your phone camera, or type <strong className="mono">{friendlyHost}</strong> in any browser on the same Wi-Fi.
+          <div style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+            Scan with your phone camera, or open <strong className="mono">{ipHost}</strong> (or <strong className="mono">{friendlyHost}</strong>) in any browser on the same Wi-Fi.
+          </div>
+          <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', lineHeight: 1.45 }}>
+            On a phone hotspot or campus/public Wi-Fi that blocks direct device access? Open <strong>Devices</strong> and turn on <strong>Anywhere Mode</strong>.
           </div>
           {status.pairPin && (
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>

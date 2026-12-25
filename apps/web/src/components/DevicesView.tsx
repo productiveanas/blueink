@@ -12,7 +12,7 @@ import {
   Check,
 } from 'lucide-react';
 import type { AnywhereStatus, DiscoveredPeer } from '../types';
-import { api } from '../api';
+import { api, apiUrl } from '../api';
 import { stripHostDecorations } from '../utils/format';
 
 interface DevicesViewProps {
@@ -36,6 +36,8 @@ export function DevicesView({
   const [busy, setBusy] = useState(false);
   const [found, setFound] = useState<{ url: string; deviceName: string; mdnsUrl?: string } | null>(null);
   const [copiedAw, setCopiedAw] = useState(false);
+  const [copiedUrl, setCopiedUrl] = useState(false);
+  const [togglingAw, setTogglingAw] = useState(false);
 
   const handleWordConnect = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -50,7 +52,11 @@ export function DevicesView({
         mdnsUrl: res.data.mdnsUrl,
         deviceName: res.data.deviceName || word.trim(),
       });
-      onToast(`Found ${res.data.deviceName || word.trim()} on local Wi-Fi`);
+      onToast(
+        res.data.method === 'anywhere'
+          ? `Ready to connect via Anywhere Mode (${res.data.deviceName || word.trim()})`
+          : `Found ${res.data.deviceName || word.trim()} on local Wi-Fi`
+      );
     } else {
       onToast(res.data.error || 'No nearby device found for that word.');
     }
@@ -64,7 +70,7 @@ export function DevicesView({
           <div>
             <h3 style={{ margin: 0, fontSize: '0.98rem', fontWeight: 800 }}>Connect by Word</h3>
             <p style={{ margin: '2px 0 0', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
-              Type the single word shown on another laptop or phone (like <span className="mono">imonline</span>) — no IP address or port needed.
+              Type a 1-word local name (like <span className="mono">imonline</span>) for Wi-Fi, or a 2-word Anywhere code (like <span className="mono">catchthis-meadow</span>) over the internet.
             </p>
           </div>
           {isHostPc && (
@@ -78,7 +84,7 @@ export function DevicesView({
           <div className="search-box" style={{ flex: 1, minWidth: 200, height: 38 }}>
             <Search size={15} color="var(--text-muted)" />
             <input
-              placeholder="e.g. imonline or senditover"
+              placeholder="e.g. imonline or catchthis-meadow"
               value={word}
               onChange={(e) => setWord(e.target.value)}
               aria-label="Connect by word"
@@ -203,49 +209,141 @@ export function DevicesView({
               className="toggle-switch"
               aria-checked={anywhere.enabled}
               aria-label="Toggle Anywhere Mode"
+              disabled={togglingAw}
               onClick={async () => {
-                await api.toggleAnywhere(!anywhere.enabled);
+                setTogglingAw(true);
+                const r = await api.toggleAnywhere(!anywhere.enabled);
+                setTogglingAw(false);
                 onRefresh();
-                onToast(!anywhere.enabled ? 'Anywhere Mode enabled (encrypted relay)' : 'Anywhere Mode off (Local Wi-Fi only)');
+                if (!anywhere.enabled) {
+                  if (r.data.anywhere?.connected) {
+                    onToast('Anywhere Mode is live on encrypted relay');
+                  } else {
+                    onToast(r.data.anywhere?.lastError || 'Could not reach relay server');
+                  }
+                } else {
+                  onToast('Anywhere Mode off (Local Wi-Fi only)');
+                }
               }}
             />
           </div>
 
-          {anywhere.enabled && (
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, paddingTop: 6, flexWrap: 'wrap' }}>
-              <div className="phrase-pill" style={{ flex: 1, minWidth: 200 }}>
-                <span className="phrase-text">{anywhere.phrase}</span>
-                <div className="phrase-actions">
-                  <button
-                    type="button"
-                    className="phrase-mini-btn"
-                    title="Copy 2-word code"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(anywhere.phrase).catch(() => {});
-                      setCopiedAw(true);
-                      setTimeout(() => setCopiedAw(false), 1400);
-                    }}
-                  >
-                    {copiedAw ? <Check size={14} /> : <Copy size={14} />}
-                  </button>
-                  <button
-                    type="button"
-                    className="phrase-mini-btn"
-                    title="Shuffle 2-word code"
-                    onClick={async () => {
-                      await api.shuffleAnywhere();
-                      onRefresh();
-                    }}
-                  >
-                    <RefreshCw size={13} />
-                  </button>
+          {anywhere.enabled && (() => {
+            const connectUrl = anywhere.connectUrl || `https://redlineseal.com/blueink?code=${anywhere.phrase}`;
+            return (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 12, paddingTop: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <div className="phrase-pill" style={{ flex: 1, minWidth: 200 }}>
+                    <span className="phrase-text">{anywhere.phrase}</span>
+                    <div className="phrase-actions">
+                      <button
+                        type="button"
+                        className="phrase-mini-btn"
+                        title="Copy 2-word code"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(anywhere.phrase).catch(() => {});
+                          setCopiedAw(true);
+                          setTimeout(() => setCopiedAw(false), 1400);
+                          onToast(`Copied ${anywhere.phrase}`);
+                        }}
+                      >
+                        {copiedAw ? <Check size={14} /> : <Copy size={14} />}
+                      </button>
+                      <button
+                        type="button"
+                        className="phrase-mini-btn"
+                        title="Shuffle 2-word code"
+                        onClick={async () => {
+                          setTogglingAw(true);
+                          await api.shuffleAnywhere();
+                          setTogglingAw(false);
+                          onRefresh();
+                        }}
+                      >
+                        <RefreshCw size={13} />
+                      </button>
+                    </div>
+                  </div>
+                  {anywhere.connected ? (
+                    <span className="tag ok">
+                      <ShieldCheck size={12} /> Live on Relay · E2E Encrypted
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={togglingAw}
+                      onClick={async () => {
+                        setTogglingAw(true);
+                        const r = await api.toggleAnywhere(true);
+                        setTogglingAw(false);
+                        onRefresh();
+                        if (r.data.anywhere?.connected) onToast('Connected to encrypted relay');
+                      }}
+                    >
+                      <RefreshCw size={12} /> Retry Relay
+                    </button>
+                  )}
                 </div>
+
+                {anywhere.lastError && !anywhere.connected && (
+                  <div style={{ fontSize: '0.78rem', color: 'var(--danger-text)', fontWeight: 600 }}>
+                    Relay offline: {anywhere.lastError}
+                  </div>
+                )}
+
+                {anywhere.connected && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      gap: 14,
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      padding: 12,
+                      borderRadius: 12,
+                      border: '1px solid var(--border)',
+                      background: 'var(--surface-soft)',
+                    }}
+                  >
+                    <img
+                      src={apiUrl(`/api/qr.svg?mode=anywhere&c=${encodeURIComponent(anywhere.phrase)}`)}
+                      alt={`Scan to open ${connectUrl}`}
+                      width={108}
+                      height={108}
+                      style={{ borderRadius: 10, background: '#fff', padding: 4, border: '1px solid var(--border)', flexShrink: 0 }}
+                    />
+                    <div style={{ flex: 1, minWidth: 200, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <div style={{ fontSize: '0.82rem', fontWeight: 700 }}>
+                        Open on any phone or computer (4G, 5G, or public Wi-Fi):
+                      </div>
+                      <div className="mono" style={{ fontSize: '0.76rem', color: 'var(--accent-text)', wordBreak: 'break-all' }}>
+                        {connectUrl}
+                      </div>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 2 }}>
+                        <button
+                          type="button"
+                          className="btn sm primary"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(connectUrl).catch(() => {});
+                            setCopiedUrl(true);
+                            setTimeout(() => setCopiedUrl(false), 1400);
+                            onToast('Copied share link');
+                          }}
+                        >
+                          {copiedUrl ? <Check size={13} /> : <Copy size={13} />} {copiedUrl ? 'Copied' : 'Copy Link'}
+                        </button>
+                        <span style={{ fontSize: '0.73rem', color: 'var(--text-muted)', alignSelf: 'center' }}>
+                          {anywhere.activeSessions > 0
+                            ? `${anywhere.activeSessions} device(s) connected`
+                            : 'You will get an Accept/Decline prompt when someone connects.'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
-              <span className="tag ok">
-                <ShieldCheck size={12} /> End-to-End Encrypted
-              </span>
-            </div>
-          )}
+            );
+          })()}
         </div>
       )}
     </div>

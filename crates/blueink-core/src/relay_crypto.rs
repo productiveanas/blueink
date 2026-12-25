@@ -122,4 +122,28 @@ mod tests {
         tampered[last] ^= 0x01;
         assert!(open_frame(&host_key, &tampered).is_err());
     }
+
+    #[test]
+    fn js_noble_crypto_cross_language_parity() {
+        let host = RelayKeypair::from_secret_bytes([0x11; 32]);
+        let guest = RelayKeypair::from_secret_bytes([0x22; 32]);
+        assert_eq!(
+            host.public_hex(),
+            "7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13"
+        );
+        assert_eq!(
+            guest.public_hex(),
+            "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20"
+        );
+        let key = host.derive_session_key(&guest.public_bytes(), "imonline-mango");
+        assert_eq!(
+            hex::encode(key),
+            "23eb5a4baa74d30a621ba80378ed0a8cb91272c2e88de46f3e34540a8d88071d"
+        );
+        let js_frame = hex::decode(
+            "42495231333333333333333333333333aa93e53cad7b2f009611b7bb2bc6f60c531983c6730628a573baaa8bf9f8cb9f4edac541"
+        ).unwrap();
+        let plain = open_frame(&key, &js_frame).unwrap();
+        assert_eq!(plain, b"blueink-parity-check");
+    }
 }

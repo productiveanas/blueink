@@ -53,8 +53,11 @@ export interface FirewallStatus {
 
 export interface AnywhereStatus {
   enabled: boolean;
+  connected: boolean;
+  lastError?: string | null;
   phrase: string;
   relayUrl: string;
+  connectUrl?: string;
   hostPubKeyHex: string;
   activeSessions: number;
   encryption: string;
