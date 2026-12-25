@@ -1,0 +1,125 @@
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use rand_core::{OsRng, RngCore};
+use x25519_dalek::{PublicKey, StaticSecret};
+
+pub const RELAY_FRAME_MAGIC: &[u8; 4] = b"BIR1";
+pub const RELAY_NONCE_LEN: usize = 12;
+
+/// Ephemeral X25519 keypair for BlueInk Anywhere Mode end-to-end encrypted blind relay sessions.
+/// The relay server only ever sees opaque `BIR1 || nonce || ciphertext || poly1305_tag` frames.
+pub struct RelayKeypair {
+    secret: StaticSecret,
+    public: PublicKey,
+}
+
+impl RelayKeypair {
+    pub fn generate() -> Self {
+        let secret = StaticSecret::random_from_rng(OsRng);
+        let public = PublicKey::from(&secret);
+        Self { secret, public }
+    }
+
+    pub fn from_secret_bytes(bytes: [u8; 32]) -> Self {
+        let secret = StaticSecret::from(bytes);
+        let public = PublicKey::from(&secret);
+        Self { secret, public }
+    }
+
+    pub fn public_bytes(&self) -> [u8; 32] {
+        *self.public.as_bytes()
+    }
+
+    pub fn public_hex(&self) -> String {
+        hex::encode(self.public_bytes())
+    }
+
+    pub fn secret_bytes(&self) -> [u8; 32] {
+        self.secret.to_bytes()
+    }
+
+    /// Derives a symmetric 32-byte ChaCha20-Poly1305 session key bound to both X25519 ECDH
+    /// output and the normalized 2-word room phrase so frames cannot be replayed across rooms.
+    pub fn derive_session_key(&self, peer_public: &[u8; 32], room_phrase: &str) -> [u8; 32] {
+        let peer_pk = PublicKey::from(*peer_public);
+        let shared = self.secret.diffie_hellman(&peer_pk);
+        let mut material = Vec::with_capacity(32 + 1 + room_phrase.len());
+        material.extend_from_slice(shared.as_bytes());
+        material.push(b'|');
+        material.extend_from_slice(room_phrase.trim().to_ascii_lowercase().as_bytes());
+        blake3::derive_key("blueink-anywhere-relay-e2ee-v1", &material)
+    }
+}
+
+/// Parses a 64-character hex-encoded X25519 public key.
+pub fn parse_public_key_hex(s: &str) -> Option<[u8; 32]> {
+    let bytes = hex::decode(s.trim()).ok()?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Some(out)
+}
+
+/// Encrypts a relay payload using ChaCha20-Poly1305 (`BIR1 || nonce(12) || ciphertext+tag`).
+pub fn seal_frame(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    let cipher = ChaCha20Poly1305::new(key.into());
+    let mut nonce_bytes = [0u8; RELAY_NONCE_LEN];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+        .map_err(|_| "Relay AEAD encryption failed".to_string())?;
+    let mut out = Vec::with_capacity(RELAY_FRAME_MAGIC.len() + RELAY_NONCE_LEN + ct.len());
+    out.extend_from_slice(RELAY_FRAME_MAGIC);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Decrypts and authenticates a `BIR1` relay frame. Rejects wrong keys, wrong rooms, or tampering.
+pub fn open_frame(key: &[u8; 32], frame: &[u8]) -> Result<Vec<u8>, String> {
+    let min_len = RELAY_FRAME_MAGIC.len() + RELAY_NONCE_LEN + 16;
+    if frame.len() < min_len || &frame[..4] != RELAY_FRAME_MAGIC {
+        return Err("Invalid or truncated relay frame".into());
+    }
+    let nonce_bytes = &frame[4..4 + RELAY_NONCE_LEN];
+    let ct = &frame[4 + RELAY_NONCE_LEN..];
+    let cipher = ChaCha20Poly1305::new(key.into());
+    cipher
+        .decrypt(Nonce::from_slice(nonce_bytes), ct)
+        .map_err(|_| "Relay frame authentication failed".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x25519_chacha_relay_roundtrip_and_room_binding() {
+        let host = RelayKeypair::generate();
+        let guest = RelayKeypair::generate();
+        let room = "imonline-mango";
+
+        let host_key = host.derive_session_key(&guest.public_bytes(), room);
+        let guest_key = guest.derive_session_key(&host.public_bytes(), room);
+        assert_eq!(host_key, guest_key);
+
+        let payload = b"{\"type\":\"file_offer\",\"name\":\"design.fig\",\"size\":4096}";
+        let frame = seal_frame(&guest_key, payload).unwrap();
+        // Confirm relay frame exposes zero plaintext metadata
+        assert!(!frame.windows(10).any(|w| w == b"design.fig"));
+        let opened = open_frame(&host_key, &frame).unwrap();
+        assert_eq!(opened, payload);
+
+        // Wrong room phrase derives a completely different key and fails authentication
+        let wrong_room_key = host.derive_session_key(&guest.public_bytes(), "ready-cobalt");
+        assert!(open_frame(&wrong_room_key, &frame).is_err());
+
+        // Single-bit tampering fails Poly1305 authentication
+        let mut tampered = frame.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(open_frame(&host_key, &tampered).is_err());
+    }
+}

@@ -1,0 +1,23 @@
+{
+  "name": "BlueInk — Personal Cloud",
+  "short_name": "BlueInk",
+  "description": "Share files and folders across your laptop and phone over Wi-Fi with zero cloud fees.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b1120",
+  "theme_color": "#2563eb",
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

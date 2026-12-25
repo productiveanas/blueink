@@ -4,19 +4,40 @@
   "version": "1.0.0",
   "identifier": "dev.blueink.desktop",
   "build": {
-    "frontendDist": "../../../crates/blueink-daemon/ui"
+    "frontendDist": "../../web/dist"
   },
   "app": {
     "windows": [
       {
-        "title": "BlueInk — Offline-First Personal Cloud",
+        "label": "main",
+        "title": "BlueInk — Personal Cloud",
         "width": 1280,
         "height": 840,
-        "resizable": true
+        "minWidth": 880,
+        "minHeight": 580,
+        "resizable": true,
+        "center": true
       }
     ],
-    "trayIcon": {
-      "tooltip": "BlueInk Personal Cloud — Ghost Drive Active"
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "perMachine",
+        "installerHooks": "nsis/installer-hooks.nsh"
+      }
     }
   }
 }

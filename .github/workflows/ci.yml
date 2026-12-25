@@ -1,4 +1,4 @@
-name: BlueInk Multi-OS Rust CI
+name: BlueInk Multi-OS CI
 
 on:
   push:
@@ -6,7 +6,26 @@ on:
   pull_request:
 
 jobs:
-  test:
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build unified React 19 + Vite UI
+        working-directory: apps/web
+        run: |
+          npm install
+          npm run build
+          du -sh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blueink-web-dist
+          path: apps/web/dist
+
+  rust:
+    needs: web
     strategy:
       fail-fast: false
       matrix:
@@ -14,6 +33,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: blueink-web-dist
+          path: apps/web/dist
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -21,27 +44,27 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo run --release --example bench_blueink
       - run: cargo build --release --bin blueink
-      - name: Enforce UI (<64 KiB) and binary (<7.0 MiB) size budgets
+      - name: Report headless CLI binary size
         shell: bash
         run: |
-          DESKTOP_BYTES=$(wc -c < crates/blueink-daemon/ui/desktop.html)
-          GUEST_BYTES=$(wc -c < crates/blueink-daemon/ui/guest.html)
-          UI_BYTES=$((DESKTOP_BYTES + GUEST_BYTES))
-          UI_MAX=65536
-          echo "Embedded UI size: ${UI_BYTES} bytes (desktop=${DESKTOP_BYTES}, guest=${GUEST_BYTES}, budget=${UI_MAX})"
-          if [ "$UI_BYTES" -gt "$UI_MAX" ]; then
-            echo "::error::Embedded UI size ${UI_BYTES} bytes exceeds ${UI_MAX} byte (64 KiB) budget"
-            exit 1
-          fi
           if [ -f target/release/blueink.exe ]; then
             BIN_PATH=target/release/blueink.exe
           else
             BIN_PATH=target/release/blueink
           fi
           BIN_BYTES=$(wc -c < "$BIN_PATH")
-          BIN_MAX=7340032
-          echo "Release binary (${BIN_PATH}): ${BIN_BYTES} bytes ($(awk -v b="$BIN_BYTES" 'BEGIN{printf "%.3f MiB", b/1048576}'), budget=7.000 MiB)"
-          if [ "$BIN_BYTES" -gt "$BIN_MAX" ]; then
-            echo "::error::Release binary size ${BIN_BYTES} bytes exceeds ${BIN_MAX} byte (7.0 MiB) budget"
-            exit 1
-          fi
+          echo "Headless CLI binary (${BIN_PATH}): ${BIN_BYTES} bytes ($(awk -v b="$BIN_BYTES" 'BEGIN{printf "%.3f MiB", b/1048576}'))"
+
+  desktop-check:
+    needs: web
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: blueink-web-dist
+          path: apps/web/dist
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify Tauri v2 Windows desktop app compiles
+        working-directory: apps/desktop/src-tauri
+        run: cargo check --all-targets

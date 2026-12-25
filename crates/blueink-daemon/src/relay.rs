@@ -1,0 +1,497 @@
+use crate::stream_io::{read_http_head, write_http_bytes};
+use blueink_core::{sanitize_anywhere_phrase, RelayKeypair};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const ROOM_TTL_SECS: u64 = 60 * 60 * 4; // 4 hours max idle room lifetime
+const MAX_FRAME_QUEUE: usize = 256;
+const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024; // 8 MiB per encrypted chunk frame
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn random_id(bytes_len: usize) -> String {
+    use rand_core::{OsRng, RngCore};
+    let mut b = vec![0u8; bytes_len];
+    OsRng.fill_bytes(&mut b);
+    hex::encode(b)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayJoinRequest {
+    pub req_id: String,
+    pub device_name: String,
+    pub os_label: String,
+    pub guest_pub_hex: String,
+    pub status: String, // "pending" | "approved" | "declined"
+    pub created_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayEncryptedFrame {
+    pub seq: u64,
+    pub from_role: String, // "host" | "guest"
+    pub session_id: String,
+    pub payload_b64: String, // opaque ChaCha20-Poly1305 BIR1 frame — relay NEVER decrypts
+    pub sent_unix: u64,
+}
+
+struct RelayRoom {
+    phrase: String,
+    host_pub_hex: String,
+    host_device_name: String,
+    host_os_label: String,
+    host_secret: String,
+    pending: Vec<RelayJoinRequest>,
+    approved_sessions: HashMap<String, String>, // session_id -> guest_pub_hex
+    frames: VecDeque<RelayEncryptedFrame>,
+    next_seq: u64,
+    last_active_unix: u64,
+}
+
+#[derive(Default)]
+struct RelayStore {
+    rooms: HashMap<String, RelayRoom>,
+}
+
+impl RelayStore {
+    fn prune(&mut self, now: u64) {
+        self.rooms
+            .retain(|_, r| now.saturating_sub(r.last_active_unix) <= ROOM_TTL_SECS);
+    }
+}
+
+/// Starts the self-hostable, ZERO-DISK in-memory E2E encrypted blind relay server (`blueink relay`).
+/// The relay only forwards opaque `BIR1` ChaCha20-Poly1305 ciphertext frames and never stores files on disk.
+pub fn run_relay_server(port: u16) -> Result<(), String> {
+    let listener = TcpListener::bind(("0.0.0.0", port))
+        .map_err(|e| format!("Failed to bind relay port {}: {}", port, e))?;
+    let store = Arc::new(Mutex::new(RelayStore::default()));
+    println!("BlueInk Blind Relay listening on 0.0.0.0:{} (zero-disk, X25519 + ChaCha20-Poly1305)", port);
+
+    for stream in listener.incoming().flatten() {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
+        let st = Arc::clone(&store);
+        thread::spawn(move || handle_relay_conn(stream, st));
+    }
+    Ok(())
+}
+
+/// Spawns a relay server on an ephemeral or chosen port in a background thread (used in tests).
+#[cfg(test)]
+pub fn spawn_relay_server_for_tests() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let store = Arc::new(Mutex::new(RelayStore::default()));
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let st = Arc::clone(&store);
+            thread::spawn(move || handle_relay_conn(stream, st));
+        }
+    });
+    port
+}
+
+fn read_body(stream: &mut TcpStream, initial: &[u8], content_length: u64, max: usize) -> Vec<u8> {
+    use std::io::Read;
+    let want = (content_length as usize).min(max);
+    let mut out = Vec::with_capacity(want.min(64 * 1024));
+    let take = initial.len().min(want);
+    out.extend_from_slice(&initial[..take]);
+    let mut buf = [0u8; 8192];
+    while out.len() < want {
+        let rem = (want - out.len()).min(buf.len());
+        match stream.read(&mut buf[..rem]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+        }
+    }
+    out
+}
+
+fn query_val(full_path: &str, key: &str) -> Option<String> {
+    let qs = full_path.split('?').nth(1)?;
+    for pair in qs.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn handle_relay_conn(mut stream: TcpStream, store: Arc<Mutex<RelayStore>>) {
+    let Some(head) = read_http_head(&mut stream) else {
+        return;
+    };
+    let cors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-Relay-Secret\r\n";
+    if head.method == "OPTIONS" {
+        write_http_bytes(&mut stream, "204 No Content", "text/plain", b"", cors);
+        return;
+    }
+
+    let path = head.full_path.split('?').next().unwrap_or("/");
+    if head.method == "GET" && path == "/relay/health" {
+        let st = store.lock().unwrap();
+        let body = serde_json::json!({
+            "ok": true,
+            "service": "blueink-blind-relay",
+            "mode": "zero-disk-memory-only",
+            "activeRooms": st.rooms.len(),
+        });
+        write_http_bytes(&mut stream, "200 OK", "application/json", &serde_json::to_vec(&body).unwrap(), cors);
+        return;
+    }
+
+    if head.method == "POST" && path == "/relay/room" {
+        let body = read_body(&mut stream, &head.initial_body, head.content_length, 16 * 1024);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let phrase = sanitize_anywhere_phrase(v["phrase"].as_str().unwrap_or(""));
+        let host_pub_hex = v["hostPubKeyHex"].as_str().unwrap_or("").trim().to_string();
+        if host_pub_hex.len() != 64 {
+            write_http_bytes(&mut stream, "400 Bad Request", "application/json", br#"{"ok":false,"error":"Valid X25519 hostPubKeyHex required"}"#, cors);
+            return;
+        }
+        let host_secret = random_id(16);
+        let now = unix_now();
+        let mut st = store.lock().unwrap();
+        st.prune(now);
+        st.rooms.insert(
+            phrase.clone(),
+            RelayRoom {
+                phrase: phrase.clone(),
+                host_pub_hex,
+                host_device_name: v["deviceName"].as_str().unwrap_or("BlueInk Host").to_string(),
+                host_os_label: v["osLabel"].as_str().unwrap_or("desktop").to_string(),
+                host_secret: host_secret.clone(),
+                pending: Vec::new(),
+                approved_sessions: HashMap::new(),
+                frames: VecDeque::new(),
+                next_seq: 1,
+                last_active_unix: now,
+            },
+        );
+        let resp = serde_json::json!({ "ok": true, "phrase": phrase, "hostSecret": host_secret });
+        write_http_bytes(&mut stream, "200 OK", "application/json", &serde_json::to_vec(&resp).unwrap(), cors);
+        return;
+    }
+
+    if let Some(rest) = path.strip_prefix("/relay/room/") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() < 2 {
+            write_http_bytes(&mut stream, "404 Not Found", "application/json", br#"{"ok":false,"error":"Not found"}"#, cors);
+            return;
+        }
+        let phrase = sanitize_anywhere_phrase(parts[0]);
+        let action = parts[1];
+
+        match (head.method.as_str(), action) {
+            ("POST", "join") => {
+                let body = read_body(&mut stream, &head.initial_body, head.content_length, 16 * 1024);
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let guest_pub_hex = v["guestPubKeyHex"].as_str().unwrap_or("").trim().to_string();
+                if guest_pub_hex.len() != 64 {
+                    write_http_bytes(&mut stream, "400 Bad Request", "application/json", br#"{"ok":false,"error":"Valid X25519 guestPubKeyHex required"}"#, cors);
+                    return;
+                }
+                let mut st = store.lock().unwrap();
+                let Some(room) = st.rooms.get_mut(&phrase) else {
+                    write_http_bytes(&mut stream, "404 Not Found", "application/json", br#"{"ok":false,"error":"Room not found. Check the two-word phrase."}"#, cors);
+                    return;
+                };
+                let req_id = random_id(10);
+                room.pending.push(RelayJoinRequest {
+                    req_id: req_id.clone(),
+                    device_name: v["deviceName"].as_str().unwrap_or("Guest Device").to_string(),
+                    os_label: v["osLabel"].as_str().unwrap_or("mobile").to_string(),
+                    guest_pub_hex,
+                    status: "pending".into(),
+                    created_unix: unix_now(),
+                });
+                room.last_active_unix = unix_now();
+                let resp = serde_json::json!({
+                    "ok": true,
+                    "reqId": req_id,
+                    "hostPubKeyHex": room.host_pub_hex,
+                    "hostDeviceName": room.host_device_name,
+                    "hostOsLabel": room.host_os_label,
+                });
+                write_http_bytes(&mut stream, "200 OK", "application/json", &serde_json::to_vec(&resp).unwrap(), cors);
+            }
+            ("GET", "pending") => {
+                let secret = head.header("x-relay-secret").unwrap_or("").to_string();
+                let st = store.lock().unwrap();
+                let Some(room) = st.rooms.get(&phrase) else {
+                    write_http_bytes(&mut stream, "404 Not Found", "application/json", br#"{"ok":false,"error":"Room not found"}"#, cors);
+                    return;
+                };
+                if room.host_secret != secret {
+                    write_http_bytes(&mut stream, "403 Forbidden", "application/json", br#"{"ok":false,"error":"Forbidden"}"#, cors);
+                    return;
+                }
+                let pend: Vec<_> = room.pending.iter().filter(|r| r.status == "pending").cloned().collect();
+                let resp = serde_json::json!({ "ok": true, "pending": pend });
+                write_http_bytes(&mut stream, "200 OK", "application/json", &serde_json::to_vec(&resp).unwrap(), cors);
+            }
+            ("POST", "approve") => {
+                let secret = head.header("x-relay-secret").unwrap_or("").to_string();
+                let body = read_body(&mut stream, &head.initial_body, head.content_length, 8192);
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let req_id = v["reqId"].as_str().unwrap_or("");
+                let accept = v["accept"].as_bool().unwrap_or(false);
+                let mut st = store.lock().unwrap();
+                let Some(room) = st.rooms.get_mut(&phrase) else {
+                    write_http_bytes(&mut stream, "404 Not Found", "application/json", br#"{"ok":false,"error":"Room not found"}"#, cors);
+                    return;
+                };
+                if room.host_secret != secret {
+                    write_http_bytes(&mut stream, "403 Forbidden", "application/json", br#"{"ok":false,"error":"Forbidden"}"#, cors);
+                    return;
+                }
+                let Some(entry) = room.pending.iter_mut().find(|r| r.req_id == req_id) else {
+                    write_http_bytes(&mut stream, "404 Not Found", "application/json", br#"{"ok":false,"error":"Join request not found"}"#, cors);
+                    return;
+                };
+                entry.status = if accept { "approved".into() } else { "declined".into() };
+                let guest_pub = entry.guest_pub_hex.clone();
+                if accept {
+                    room.approved_sessions.insert(req_id.to_string(), guest_pub.clone());
+                }
+                room.last_active_unix = unix_now();
+                let resp = serde_json::json!({
+                    "ok": true,
+                    "status": entry.status,
+                    "sessionId": req_id,
+                    "guestPubKeyHex": if accept { Some(guest_pub) } else { None },
+                });
+                write_http_bytes(&mut stream, "200 OK", "application/json", &serde_json::to_vec(&resp).unwrap(), cors);
+            }
+            ("POST", "send") => {
+                let body = read_body(&mut stream, &head.initial_body, head.content_length, MAX_FRAME_BYTES);
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let session_id = v["sessionId"].as_str().unwrap_or("").to_string();
+                let from_role = v["fromRole"].as_str().unwrap_or("guest").to_string();
+                let payload_b64 = v["payloadB64"].as_str().unwrap_or("").to_string();
+                if payload_b64.is_empty() || payload_b64.len() > MAX_FRAME_BYTES {
+                    write_http_bytes(&mut stream, "400 Bad Request", "application/json", br#"{"ok":false,"error":"Invalid encrypted frame"}"#, cors);
+                    return;
+                }
+                let mut st = store.lock().unwrap();
+                let Some(room) = st.rooms.get_mut(&phrase) else {
+                    write_http_bytes(&mut stream, "404 Not Found", "application/json", br#"{"ok":false,"error":"Room not found"}"#, cors);
+                    return;
+                };
+                if !room.approved_sessions.contains_key(&session_id) {
+                    write_http_bytes(&mut stream, "403 Forbidden", "application/json", br#"{"ok":false,"error":"Session not approved"}"#, cors);
+                    return;
+                }
+                let seq = room.next_seq;
+                room.next_seq += 1;
+                if room.frames.len() >= MAX_FRAME_QUEUE {
+                    room.frames.pop_front();
+                }
+                room.frames.push_back(RelayEncryptedFrame {
+                    seq,
+                    from_role,
+                    session_id,
+                    payload_b64,
+                    sent_unix: unix_now(),
+                });
+                room.last_active_unix = unix_now();
+                let resp = serde_json::json!({ "ok": true, "seq": seq, "room": room.phrase });
+                write_http_bytes(&mut stream, "200 OK", "application/json", &serde_json::to_vec(&resp).unwrap(), cors);
+            }
+            ("GET", "poll") => {
+                let session_id = query_val(&head.full_path, "sessionId").unwrap_or_default();
+                let want_from = query_val(&head.full_path, "from").unwrap_or_else(|| "host".into());
+                let since: u64 = query_val(&head.full_path, "since")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let st = store.lock().unwrap();
+                let Some(room) = st.rooms.get(&phrase) else {
+                    write_http_bytes(&mut stream, "404 Not Found", "application/json", br#"{"ok":false,"error":"Room not found"}"#, cors);
+                    return;
+                };
+                let status = room
+                    .pending
+                    .iter()
+                    .find(|r| r.req_id == session_id)
+                    .map(|r| r.status.as_str())
+                    .unwrap_or("unknown");
+                let frames: Vec<_> = room
+                    .frames
+                    .iter()
+                    .filter(|f| f.session_id == session_id && f.from_role == want_from && f.seq > since)
+                    .cloned()
+                    .collect();
+                let resp = serde_json::json!({ "ok": true, "status": status, "frames": frames });
+                write_http_bytes(&mut stream, "200 OK", "application/json", &serde_json::to_vec(&resp).unwrap(), cors);
+            }
+            _ => {
+                write_http_bytes(&mut stream, "404 Not Found", "application/json", br#"{"ok":false,"error":"Unknown relay route"}"#, cors);
+            }
+        }
+        return;
+    }
+
+    write_http_bytes(&mut stream, "404 Not Found", "application/json", br#"{"ok":false,"error":"Not found"}"#, cors);
+}
+
+/// Holds daemon-side state for opt-in Anywhere Mode (E2E encrypted blind relay).
+pub struct AnywhereState {
+    pub enabled: bool,
+    pub phrase: String,
+    pub relay_url: String,
+    pub keypair: RelayKeypair,
+    pub host_secret: Option<String>,
+    pub active_sessions: HashMap<String, [u8; 32]>, // session_id -> derived ChaCha20 key
+}
+
+impl AnywhereState {
+    pub fn new(phrase: String, relay_url: String) -> Self {
+        Self {
+            enabled: false,
+            phrase,
+            relay_url,
+            keypair: RelayKeypair::generate(),
+            host_secret: None,
+            active_sessions: HashMap::new(),
+        }
+    }
+
+    pub fn public_status(&self) -> serde_json::Value {
+        serde_json::json!({
+            "enabled": self.enabled,
+            "phrase": self.phrase,
+            "relayUrl": self.relay_url,
+            "hostPubKeyHex": self.keypair.public_hex(),
+            "activeSessions": self.active_sessions.len(),
+            "encryption": "X25519 + ChaCha20-Poly1305 (zero-disk relay)",
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    use blueink_core::{open_frame, parse_public_key_hex, seal_frame};
+    use std::io::{Read, Write};
+
+    fn http_req(port: u16, method: &str, path: &str, body: Option<&str>, secret: Option<&str>) -> serde_json::Value {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let b = body.unwrap_or("");
+        let sec_hdr = secret
+            .map(|h| format!("X-Relay-Secret: {}\r\n", h))
+            .unwrap_or_default();
+        let req = format!(
+            "{} {} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+            method,
+            path,
+            sec_hdr,
+            b.len(),
+            b
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).unwrap();
+        let sp = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        serde_json::from_slice(&out[sp..]).unwrap()
+    }
+
+    #[test]
+    fn blind_relay_forwards_only_e2ee_ciphertext_after_host_approval() {
+        let port = spawn_relay_server_for_tests();
+        let host = RelayKeypair::generate();
+        let guest = RelayKeypair::generate();
+        let phrase = "imonline-mango";
+
+        let create = http_req(
+            port,
+            "POST",
+            "/relay/room",
+            Some(&serde_json::json!({
+                "phrase": phrase,
+                "hostPubKeyHex": host.public_hex(),
+                "deviceName": "Anas-Laptop",
+                "osLabel": "windows"
+            }).to_string()),
+            None,
+        );
+        assert_eq!(create["ok"], true);
+        let host_secret = create["hostSecret"].as_str().unwrap().to_string();
+
+        let join = http_req(
+            port,
+            "POST",
+            &format!("/relay/room/{}/join", phrase),
+            Some(&serde_json::json!({
+                "guestPubKeyHex": guest.public_hex(),
+                "deviceName": "iPhone",
+                "osLabel": "mobile"
+            }).to_string()),
+            None,
+        );
+        assert_eq!(join["ok"], true);
+        let req_id = join["reqId"].as_str().unwrap().to_string();
+
+        // Approve explicitly like AirDrop/LocalSend consent
+        let pending = http_req(port, "GET", &format!("/relay/room/{}/pending", phrase), None, Some(&host_secret));
+        assert_eq!(pending["pending"].as_array().unwrap().len(), 1);
+
+        let approved = http_req(
+            port,
+            "POST",
+            &format!("/relay/room/{}/approve", phrase),
+            Some(&serde_json::json!({ "reqId": req_id, "accept": true }).to_string()),
+            Some(&host_secret),
+        );
+        assert_eq!(approved["status"], "approved");
+
+        let host_key = host.derive_session_key(&guest.public_bytes(), phrase);
+        let guest_pub_from_host = parse_public_key_hex(approved["guestPubKeyHex"].as_str().unwrap()).unwrap();
+        let host_key2 = host.derive_session_key(&guest_pub_from_host, phrase);
+        let guest_key = guest.derive_session_key(&host.public_bytes(), phrase);
+        assert_eq!(host_key, host_key2);
+        assert_eq!(host_key, guest_key);
+
+        let secret_msg = b"TOP-SECRET-FILE-PAYLOAD.pdf";
+        let frame = seal_frame(&guest_key, secret_msg).unwrap();
+        let b64 = B64.encode(&frame);
+        let send = http_req(
+            port,
+            "POST",
+            &format!("/relay/room/{}/send", phrase),
+            Some(&serde_json::json!({
+                "sessionId": req_id,
+                "fromRole": "guest",
+                "payloadB64": b64
+            }).to_string()),
+            None,
+        );
+        assert_eq!(send["ok"], true);
+
+        let polled = http_req(
+            port,
+            "GET",
+            &format!("/relay/room/{}/poll?sessionId={}&from=guest&since=0", phrase, req_id),
+            None,
+            None,
+        );
+        let got_b64 = polled["frames"][0]["payload_b64"].as_str().unwrap();
+        assert!(!got_b64.contains("TOP-SECRET"));
+        let decoded = B64.decode(got_b64).unwrap();
+        let plain = open_frame(&host_key, &decoded).unwrap();
+        assert_eq!(plain, secret_msg);
+    }
+}

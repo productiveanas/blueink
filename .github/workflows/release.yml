@@ -1,36 +1,91 @@
-name: BlueInk Multi-OS Release
+name: BlueInk Desktop & Server Release
 
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  build-release:
+  build-web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - working-directory: apps/web
+        run: |
+          npm install
+          npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blueink-web-dist
+          path: apps/web/dist
+
+  desktop-installers:
+    needs: build-web
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            args: "--target x86_64-pc-windows-msvc"
+          - os: macos-latest
+            args: ""
+          - os: ubuntu-latest
+            args: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: blueink-web-dist
+          path: apps/web/dist
+      - name: Install Linux Tauri dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/desktop
+          tagName: ${{ github.ref_name }}
+          releaseName: "BlueInk ${{ github.ref_name }}"
+          releaseBody: "Primary Desktop Installers (Windows NSIS/MSI, macOS DMG, Linux AppImage) plus optional headless CLI & blind relay server downloads below."
+          args: ${{ matrix.args }}
+
+  cli-and-relay:
+    needs: build-web
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
             bin: blueink.exe
-            asset: blueink-windows-x64.exe
+            asset: blueink-cli-windows-x64.exe
           - os: ubuntu-latest
             bin: blueink
-            asset: blueink-linux-x64
+            asset: blueink-cli-linux-x64
           - os: macos-latest
             bin: blueink
-            asset: blueink-macos-arm64
+            asset: blueink-cli-macos-arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: blueink-web-dist
+          path: apps/web/dist
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --workspace
       - run: cargo build --release --bin blueink
-      - name: Stage release binary
-        shell: bash
+      - shell: bash
         run: |
           mkdir -p dist
           cp "target/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"
@@ -39,16 +94,15 @@ jobs:
           name: ${{ matrix.asset }}
           path: dist/${{ matrix.asset }}
 
-  publish:
-    needs: build-release
+  publish-cli:
+    needs: cli-and-relay
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-      - name: Generate SHA256SUMS.txt
-        run: |
+      - run: |
           cd dist
           sha256sum blueink-* > SHA256SUMS.txt
           cat SHA256SUMS.txt

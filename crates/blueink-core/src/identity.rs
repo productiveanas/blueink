@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Hardware-ready Ed25519 cryptographic identity generated once per device.
+#[derive(Clone)]
 pub struct DeviceIdentity {
     pub device_name: String,
     signing_key: SigningKey,
