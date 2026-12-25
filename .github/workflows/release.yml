@@ -33,11 +33,8 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            args: "--target x86_64-pc-windows-msvc"
-          - os: macos-latest
-            args: ""
+          - os: macos-14
           - os: ubuntu-latest
-            args: ""
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -58,8 +55,9 @@ jobs:
           projectPath: apps/desktop
           tagName: ${{ github.ref_name }}
           releaseName: "BlueInk ${{ github.ref_name }}"
-          releaseBody: "Primary Desktop Installers (Windows NSIS/MSI, macOS DMG, Linux AppImage) plus optional headless CLI & blind relay server downloads below."
-          args: ${{ matrix.args }}
+          releaseBody: "Primary Desktop Installers (Windows NSIS/MSI, macOS DMG, Linux AppImage/DEB) plus optional headless CLI & blind relay server downloads below."
+          releaseDraft: false
+          prerelease: false
 
   cli-and-relay:
     needs: build-web
@@ -73,7 +71,7 @@ jobs:
           - os: ubuntu-latest
             bin: blueink
             asset: blueink-cli-linux-x64
-          - os: macos-latest
+          - os: macos-14
             bin: blueink
             asset: blueink-cli-macos-arm64
     runs-on: ${{ matrix.os }}
@@ -95,7 +93,8 @@ jobs:
           path: dist/${{ matrix.asset }}
 
   publish-cli:
-    needs: cli-and-relay
+    needs: [cli-and-relay, desktop-installers]
+    if: always() && needs.cli-and-relay.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

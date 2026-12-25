@@ -53,7 +53,7 @@ const PIN_LOCKOUT_SECS: u64 = 60;
 const SOCKET_TIMEOUT_SECS: u64 = 45;
 const DEFAULT_MAX_UPLOAD_MB: u64 = 4096; // 4 GiB streaming limit
 const DEFAULT_DISCOVERY_PORT: u16 = 4311;
-const DEFAULT_RELAY_URL: &str = "https://blueink.redlineseal.com";
+const DEFAULT_RELAY_URL: &str = "https://api.redlineseal.com";
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
