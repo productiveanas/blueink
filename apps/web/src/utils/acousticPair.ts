@@ -196,30 +196,58 @@ export interface AcousticBroadcaster {
   stop: () => void;
 }
 
-export function startAcousticBroadcast(code6: string, band: AcousticBand = 'ultrasonic'): AcousticBroadcaster {
+export function createUnlockedAudioContext(): AudioContext | null {
   const AudioCtx =
     window.AudioContext ||
     (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-  if (!AudioCtx) throw new Error('Audio playback is not supported in this browser.');
-  const ctx = new AudioCtx();
-  const pcm = encodeCodeToPcm(code6, ctx.sampleRate, band, true);
-  const buf = ctx.createBuffer(1, pcm.length, ctx.sampleRate);
-  buf.getChannelData(0).set(pcm);
-  const src = ctx.createBufferSource();
-  src.buffer = buf;
-  src.loop = true;
-  src.connect(ctx.destination);
-  if (ctx.state === 'suspended') {
-    ctx.resume().catch(() => {});
+  if (!AudioCtx) return null;
+  try {
+    const ctx = new AudioCtx();
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
+    return ctx;
+  } catch {
+    return null;
   }
-  src.start();
-  return {
-    stop: () => {
-      try { src.stop(); } catch {}
-      try { src.disconnect(); } catch {}
-      try { ctx.close(); } catch {}
-    },
-  };
+}
+
+export async function startAcousticBroadcast(
+  code6: string,
+  band: AcousticBand = 'ultrasonic',
+  existingCtx: AudioContext | null = null
+): Promise<AcousticBroadcaster> {
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx && !existingCtx) throw new Error('Audio playback is not supported in this browser.');
+  const ctx = existingCtx && existingCtx.state !== 'closed' ? existingCtx : new AudioCtx();
+  try {
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
+    if (ctx.state !== 'running') {
+      throw new Error('Audio playback was blocked by the system. Try again with sound unmuted.');
+    }
+    const pcm = encodeCodeToPcm(code6, ctx.sampleRate, band, true);
+    const buf = ctx.createBuffer(1, pcm.length, ctx.sampleRate);
+    buf.getChannelData(0).set(pcm);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.loop = true;
+    src.connect(ctx.destination);
+    src.start();
+    return {
+      stop: () => {
+        try { src.stop(); } catch {}
+        try { src.disconnect(); } catch {}
+        try { ctx.close(); } catch {}
+      },
+    };
+  } catch (err) {
+    try { ctx.close(); } catch {}
+    throw err;
+  }
 }
 
 export interface AcousticListenerOptions {

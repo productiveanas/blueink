@@ -22,6 +22,7 @@ interface DevicesViewProps {
   spaces: SharedSpace[];
   pendingOfferCounts?: Record<string, number>;
   isHostPc: boolean;
+  rtcMode?: 'p2p' | 'relay';
   canListenAcoustic?: boolean;
   acousticListening?: boolean;
   onToggleAcousticListen?: () => void;
@@ -40,6 +41,7 @@ export function DevicesView({
   spaces,
   pendingOfferCounts = {},
   isHostPc,
+  rtcMode = 'relay',
   canListenAcoustic = false,
   acousticListening = false,
   onToggleAcousticListen,
@@ -209,6 +211,9 @@ export function DevicesView({
                       <div className="verify-code-mono">{dev.verificationCode}</div>
                       <div className="verify-popover-note">
                         Match this code on both screens to verify private end-to-end encryption.
+                      </div>
+                      <div className="verify-popover-note" style={{ color: rtcMode === 'p2p' ? 'var(--ok-text, #10b981)' : 'var(--text-secondary)', fontWeight: 600 }}>
+                        Transport: {dev.transport === 'lan' ? 'Local Wi-Fi' : rtcMode === 'p2p' ? 'Direct P2P' : 'Encrypted Relay'}
                       </div>
                     </>
                   ) : (

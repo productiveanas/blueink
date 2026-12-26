@@ -1,4 +1,5 @@
 import type {
+  ClipboardAutoSyncStatus,
   ClipboardEntry,
   DaemonStatus,
   FileEntry,
@@ -97,6 +98,36 @@ export async function setAutostart(enabled: boolean): Promise<boolean> {
     return Boolean(await window.__TAURI_INTERNALS__!.invoke('set_autostart', { enabled }));
   } catch {
     return false;
+  }
+}
+
+export async function getClipboardAutoSync(): Promise<ClipboardAutoSyncStatus> {
+  if (!isTauriDesktop()) return { enabled: false, paused: false };
+  try {
+    const res = (await window.__TAURI_INTERNALS__!.invoke('get_clipboard_autosync')) as ClipboardAutoSyncStatus;
+    return res || { enabled: false, paused: false };
+  } catch {
+    return { enabled: false, paused: false };
+  }
+}
+
+export async function setClipboardAutoSync(enabled: boolean): Promise<ClipboardAutoSyncStatus> {
+  if (!isTauriDesktop()) return { enabled: false, paused: false };
+  try {
+    const res = (await window.__TAURI_INTERNALS__!.invoke('set_clipboard_autosync', { enabled })) as ClipboardAutoSyncStatus;
+    return res || { enabled, paused: false };
+  } catch {
+    return { enabled: false, paused: false };
+  }
+}
+
+export async function setClipboardAutoSyncPaused(paused: boolean): Promise<ClipboardAutoSyncStatus> {
+  if (!isTauriDesktop()) return { enabled: false, paused: false };
+  try {
+    const res = (await window.__TAURI_INTERNALS__!.invoke('set_clipboard_autosync_paused', { paused })) as ClipboardAutoSyncStatus;
+    return res || { enabled: false, paused };
+  } catch {
+    return { enabled: false, paused: false };
   }
 }
 
@@ -241,6 +272,18 @@ export const api = {
     }),
   deleteShareLink: (code: string) =>
     reqJson<{ ok: boolean }>(`/api/share-links/${encodeURIComponent(code)}`, { method: 'DELETE' }),
+  setNearbyVisible: (enabled: boolean) =>
+    reqJson<{ ok: boolean; nearbyVisible: boolean }>('/api/nearby-visible', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    }),
+  getRtcInbox: () =>
+    reqJson<{ ok: boolean; signals: { sessionId: string; signal: Record<string, unknown> }[] }>('/api/rtc/inbox'),
+  sendRtcSignal: (sessionId: string, signal: Record<string, unknown>) =>
+    reqJson<{ ok: boolean; seq?: number }>('/api/rtc/signal', {
+      method: 'POST',
+      body: JSON.stringify({ sessionId, signal }),
+    }),
   sendClipboard: (text: string) =>
     reqJson<{ ok: boolean; clipboard: string; clipboardSeq?: number; clipboardHistory?: ClipboardEntry[] }>('/api/clipboard', {
       method: 'POST',

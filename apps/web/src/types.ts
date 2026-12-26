@@ -166,9 +166,15 @@ export interface DaemonStatus {
   clipboardHistory?: ClipboardEntry[];
   anywhere: AnywhereStatus | null;
   tapLink?: TapLinkInfo | null;
+  nearbyVisible?: boolean;
   firewall: FirewallStatus | null;
   webdavUrl: string;
   timeline: string[];
+}
+
+export interface ClipboardAutoSyncStatus {
+  enabled: boolean;
+  paused: boolean;
 }
 
 export interface TransferFileItem {

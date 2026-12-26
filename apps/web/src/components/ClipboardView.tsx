@@ -20,6 +20,11 @@ interface ClipboardViewProps {
   onDraftChange: (text: string) => void;
   history: ClipboardEntry[];
   devices: PairedDevice[];
+  isDesktop?: boolean;
+  autoSyncEnabled?: boolean;
+  autoSyncPaused?: boolean;
+  onToggleAutoSync?: (enabled: boolean) => Promise<void>;
+  onToggleAutoSyncPaused?: (paused: boolean) => Promise<void>;
   onSend: (text: string) => Promise<void>;
   onSendImage: (file: File | Blob, fileName?: string) => Promise<void>;
   onCopy: (text: string) => void;
@@ -38,6 +43,11 @@ export function ClipboardView({
   onDraftChange,
   history,
   devices,
+  isDesktop = false,
+  autoSyncEnabled = false,
+  autoSyncPaused = false,
+  onToggleAutoSync,
+  onToggleAutoSyncPaused,
   onSend,
   onSendImage,
   onCopy,
@@ -173,6 +183,36 @@ export function ClipboardView({
           </button>
         </div>
       </form>
+
+      {isDesktop && onToggleAutoSync && (
+        <div className="panel-card perm-row" style={{ gap: 12 }}>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontWeight: 700, fontSize: '0.88rem' }}>Auto-sync PC clipboard</div>
+            <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', marginTop: 2 }}>
+              Syncs copied text &amp; screenshots automatically; skips password managers.
+            </div>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+            {autoSyncEnabled && onToggleAutoSyncPaused && (
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => onToggleAutoSyncPaused(!autoSyncPaused)}
+              >
+                {autoSyncPaused ? 'Resume' : 'Pause'}
+              </button>
+            )}
+            <button
+              type="button"
+              role="switch"
+              className="toggle-switch"
+              aria-checked={autoSyncEnabled}
+              aria-label="Auto-sync PC clipboard"
+              onClick={() => onToggleAutoSync(!autoSyncEnabled)}
+            />
+          </div>
+        </div>
+      )}
 
       {devices.length > 0 && (
         <div className="panel-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>

@@ -134,7 +134,7 @@ fn handle_relay_conn(mut stream: TcpStream, store: Arc<Mutex<RelayStore>>) {
     let Some(head) = read_http_head(&mut stream) else {
         return;
     };
-    let cors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-Relay-Secret\r\n";
+    let cors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-Relay-Secret\r\n";
     if head.method == "OPTIONS" {
         write_http_bytes(&mut stream, "204 No Content", "text/plain", b"", cors);
         return;
@@ -639,6 +639,40 @@ pub fn relay_poll_frames(
         return Ok(out);
     }
     Err(if last_err.is_empty() { "Relay poll error".to_string() } else { last_err })
+}
+
+pub fn relay_ping_nearby(
+    relay_url: &str,
+    phrase: &str,
+    host_secret: &str,
+    device_name: &str,
+    os_label: &str,
+) -> Result<(), String> {
+    let url = format!("{}/relay/nearby/ping", relay_url.trim_end_matches('/'));
+    let body = serde_json::json!({
+        "phrase": phrase,
+        "deviceName": device_name,
+        "osLabel": os_label,
+    });
+    let (code, json) = http_json_request("POST", &url, Some(host_secret), Some(&body))?;
+    if code >= 400 || json["ok"].as_bool() != Some(true) {
+        return Err(json["error"].as_str().unwrap_or("Nearby ping failed").to_string());
+    }
+    Ok(())
+}
+
+pub fn relay_delete_nearby(
+    relay_url: &str,
+    phrase: &str,
+    host_secret: &str,
+) -> Result<(), String> {
+    let url = format!("{}/relay/nearby/ping", relay_url.trim_end_matches('/'));
+    let body = serde_json::json!({ "phrase": phrase });
+    let (code, json) = http_json_request("DELETE", &url, Some(host_secret), Some(&body))?;
+    if code >= 400 || json["ok"].as_bool() != Some(true) {
+        return Err(json["error"].as_str().unwrap_or("Nearby delete failed").to_string());
+    }
+    Ok(())
 }
 
 pub fn relay_send_frame(

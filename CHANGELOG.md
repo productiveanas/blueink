@@ -2,6 +2,21 @@
 
 All notable changes to BlueInk follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.5.0] - 2026-12-26
+### Added
+- **Direct WebRTC P2P DataChannels** (encrypted `X25519 + ChaCha20-Poly1305` SDP/ICE signaling, `64 KB` `'BINK'`-framed chunks, backpressure, and automatic 3-second silent fallback to the unthrottled Rust blind relay whenever blocked or hidden in the System Tray).
+- **Streaming & Resumable Multi-GB Transfers:** `.blueink.part` staging with `upload_status` byte-offset resume, streaming `BLAKE3` verification, atomic rename, startup orphan pruning (`> 24h`), and 3-tier browser receive sink (File System Access API, OPFS Web Worker `createSyncAccessHandle()` with post-handoff delete + 15-minute boot pruning, and legacy Blob fallback).
+- **Zero-Code Same-Wi-Fi Discovery (`/relay/nearby`):** Opt-out **Visible to nearby devices on this Wi-Fi** toggle (`nearbyVisible`), periodic `POST /relay/nearby/ping` every 15s, immediate `DELETE` on disable/disconnect.
+- **Opt-In Native Auto-Sync PC Clipboard** (kept strictly in `apps/desktop/src-tauri` via `arboard`, zero desktop dependencies in headless `blueink-cli`): polls every 600 ms only when enabled and unpaused, skips password-manager concealed clipboard entries (Windows/macOS/Linux), and enforces a `BLAKE3` echo-loop guard.
+- **1-Click Private Drop Links UI** in **Shared Folders** wired to `/api/share-links` (optional PIN, `1h`/`24h`/`7d`/never expiry, Copy, Revoke).
+- **Quiet Transport Status** (`Direct P2P` / `Encrypted Relay` / `Local Wi-Fi`) inside the monochrome **Encrypted** lock popover.
+
+### Fixed
+- **Acoustic Broadcast Reliability:** Made `startAcousticBroadcast` async awaiting `ctx.resume()` and asserting `ctx.state === 'running'` to fix silent playback on strict browsers.
+
+## [1.4.0] - 2026-12-26
+- Dedicated `https://blueink.redlineseal.com` canonical web companion, monochrome `XXXX · XXXX` session verification code, chunked screenshot clipboard sync (`<= 10 MB`), live 2.5s Wi-Fi/USB-tether watcher, plain-HTTP safe browser helpers, bidirectional PC acoustic listening, Windows Explorer right-click **Send with BlueInk**, and silent `--minimized` login autostart.
+
 ## [0.4.0] - 2026-12-20
 ### Added
 - **Pure-Rust TLS 1.3 (`BLUEINK_TLS=1` / `--tls`)** via `rustls` + `rustls-pure` (`X25519MLKEM768`, zero C/OpenSSL) and self-signed Ed25519 X.509 certificate (`rcgen`) with BLAKE3 fingerprint badge in UI and `/api/status`.

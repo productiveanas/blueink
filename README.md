@@ -17,7 +17,7 @@
   </a>
   &nbsp;
   <a href="https://github.com/productiveanas/blueink/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.4.0-0F172A?style=for-the-badge" alt="Release v1.4.0" />
+    <img src="https://img.shields.io/badge/Release-v1.5.0-0F172A?style=for-the-badge" alt="Release v1.5.0" />
   </a>
   &nbsp;
   <a href="https://blueink.redlineseal.com">
@@ -33,10 +33,10 @@ Grab the latest build directly from **[BlueInk Releases](https://github.com/prod
 
 | Platform | Download | Notes |
 | :--- | :--- | :--- |
-| **Windows 10 / 11 (x64)** | `BlueInk_1.4.0_x64-setup.exe` or `.msi` | Signed in-app auto-updates, silent login autostart, System Tray mode, Explorer right-click **Send with BlueInk**, and Wi-Fi firewall setup. |
-| **macOS 14+ (Apple Silicon)** | `BlueInk_1.4.0_aarch64.dmg` | Drag **BlueInk** into **Applications**. Includes signed automatic updates. |
-| **Linux (x64)** | `BlueInk_1.4.0_amd64.AppImage` or `.deb` | Run directly or install via `.deb`. |
-| **Phone / Tablet / Any Browser** | No install required | Open **[blueink.redlineseal.com](https://blueink.redlineseal.com)** (installable PWA with Android Share Sheet support). |
+| **Windows 10 / 11 (x64)** | `BlueInk_1.5.0_x64-setup.exe` or `.msi` | Signed in-app auto-updates, silent login autostart, System Tray mode, Explorer right-click **Send with BlueInk**, opt-in **Auto-sync PC clipboard**, and Wi-Fi firewall setup. |
+| **macOS 14+ (Apple Silicon)** | `BlueInk_1.5.0_aarch64.dmg` | Drag **BlueInk** into **Applications**. Includes signed automatic updates. |
+| **Linux (x64)** | `BlueInk_1.5.0_amd64.AppImage` or `.deb` | Run directly or install via `.deb`. Headless CLI (`blueink`) stays free of desktop dependencies. |
+| **Phone / Tablet / Any Browser** | No install required | Open **[blueink.redlineseal.com](https://blueink.redlineseal.com)** (installable PWA with WebRTC P2P, streaming multi-GB downloads, Snap Photo, and Android Share Sheet). |
 
 *Already running an older `v1.x` build? Open **Settings → Check → Update & Restart** to upgrade inside the app.*
 
@@ -54,12 +54,17 @@ Grab the latest build directly from **[BlueInk Releases](https://github.com/prod
 
 ## What It Does
 
+- **Direct Peer-to-Peer Fast Lane:** Connected devices automatically negotiate encrypted WebRTC DataChannels (`64 KB` framed chunks) for LAN-speed transfers — and silently fall back to the encrypted zero-disk blind relay within 3 seconds if blocked or minimized to the System Tray.
+- **Streaming & Resumable Multi-GB Transfers:** Large downloads stream straight to disk (File System Access API on desktop Chrome/Edge, dedicated OPFS Web Worker on mobile Chrome and iOS Safari 17+ with automatic temp-file cleanup), and interrupted uploads resume cleanly from exact `.blueink.part` byte offsets with `BLAKE3` verification.
+- **Zero-Code Same-Wi-Fi Browser Discovery:** Devices on the same Wi-Fi appear automatically under **Nearby on this Wi-Fi** (keyed strictly by HMAC-SHA256 IP hash with a 25-second TTL — raw IPs are never stored, and you can toggle visibility off anytime).
+- **Opt-In Auto-Sync PC Clipboard:** Desktop users can enable **Auto-sync PC clipboard** to sync copied text and screenshots automatically while skipping password-manager concealed entries and preventing echo loops.
+- **1-Click Private Drop Links & Snap Photo:** Create scoped folder share links with optional PIN and expiry directly from **Shared Folders**, or snap a photo on your phone straight into your computer's Clipboard and Transfers.
 - **Windows Explorer Right-Click Send:** Right-click any file(s) or folder in Windows Explorer and choose **Send with BlueInk** to pick a device and queue the transfer in one click.
 - **Silent Startup & System Tray:** Enable **Start on login** to launch quietly in the System Tray; closing the window keeps background transfers running.
 - **Live Hotspot & USB-Tether Recovery:** Background adapter watcher detects Wi-Fi, mobile hotspot, and USB tethering IP changes in under 4 seconds with zero restart. Offline plain-HTTP phone views gracefully handle clipboard and permission restrictions without errors.
-- **Bidirectional Nearby Sound Pairing:** Either device (PC or phone) can **Broadcast Nearby Sound** or **Listen Nearby** using a 1-second CRC-checked near-silent tone (or **Soft Chime** fallback).
+- **Bidirectional Nearby Sound Pairing:** Either device (PC or phone) can **Broadcast This Code by Sound** (including 1-click **Create Code & Broadcast Sound** in the browser) or **Listen for Nearby Code** using a 1-second CRC-checked near-silent tone or **Soft Chime**.
 - **Text & Screenshot Clipboard Sync:** Paste (`Ctrl+V`) screenshots up to 10 MB straight into the **Clipboard** tab; images transfer in encrypted 128 KB chunks with inline previews, Copy Image, and Save.
-- **Sleek Encryption Verification:** Every encrypted connection shows a quiet monochrome **Encrypted** lock pill. Tap it (or check the pairing prompt) to verify the matching monospace `XXXX · XXXX` session code on both screens.
+- **Sleek Encryption Verification:** Every encrypted connection shows a quiet monochrome **Encrypted** lock pill. Tap it to verify the matching monospace `XXXX · XXXX` session code and active transport (`Direct P2P` / `Encrypted Relay`).
 - **Nearby on this Wi-Fi (PC ↔ PC):** Other computers running BlueInk on the same Wi-Fi appear automatically — click **Connect**, then **Accept**.
 - **NFC Sticker Tap Link (Optional):** Turn on **NFC Sticker / Tap Link** in **Settings**, write the link to an NTAG213 sticker, and tap any phone to connect and ask for approval.
 - **Private by default:** Zero personal folders are exposed when you pair. Incoming files save neatly to `~/BlueInk Received`.

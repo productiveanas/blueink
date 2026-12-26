@@ -31,19 +31,25 @@ import {
   pickNativeFiles,
   pickNativeFolder,
   setAutostart,
+  getClipboardAutoSync,
+  setClipboardAutoSync,
+  setClipboardAutoSyncPaused,
   takePendingSendPaths,
 } from './api';
 import type {
   ActiveTab,
+  ClipboardAutoSyncStatus,
   DaemonStatus,
   DiscoveredPeer,
   NetworkAdapter,
   PairedDevice,
   PendingConsentRequest,
+  ShareLinkItem,
   SpacePermission,
   TransferBatch,
   UpdateInfo,
 } from './types';
+import { startDesktopRtcBridge } from './utils/blueinkRtc';
 import {
   startAcousticBroadcast,
   startAcousticListener,
@@ -110,6 +116,9 @@ export default function App() {
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [autostartOn, setAutostartOn] = useState(false);
+  const [clipAutoSync, setClipAutoSync] = useState<ClipboardAutoSyncStatus>({ enabled: false, paused: false });
+  const [rtcMode, setRtcMode] = useState<'p2p' | 'relay'>('relay');
+  const [shareLinks, setShareLinks] = useState<ShareLinkItem[]>([]);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updating, setUpdating] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -200,12 +209,18 @@ export default function App() {
     if (res.data.ok) setAdapters(res.data.adapters || []);
   }, []);
 
+  const refreshShareLinks = useCallback(async () => {
+    const res = await api.getShareLinks();
+    if (res.data.ok) setShareLinks(res.data.links || []);
+  }, []);
+
   useEffect(() => {
     const boot = async () => {
       await initApiBase();
       await refreshStatus();
       if (isTauriDesktop()) {
         getAutostart().then(setAutostartOn).catch(() => {});
+        getClipboardAutoSync().then(setClipAutoSync).catch(() => {});
         checkDesktopUpdate().then((info) => {
           if (info.available) setUpdateInfo(info);
         }).catch(() => {});
@@ -214,6 +229,13 @@ export default function App() {
     };
     boot();
   }, [refreshStatus]);
+
+  useEffect(() => {
+    if (!status?.isHostPc) return undefined;
+    refreshShareLinks();
+    const bridge = startDesktopRtcBridge(setRtcMode);
+    return () => bridge.stop();
+  }, [status?.isHostPc, refreshShareLinks]);
 
   useEffect(() => {
     if (!status) return;
@@ -436,7 +458,7 @@ export default function App() {
     });
   };
 
-  const handleToggleSoundBroadcast = (bandOverride?: AcousticBand) => {
+  const handleToggleSoundBroadcast = async (bandOverride?: AcousticBand) => {
     const targetBand = bandOverride || soundBand;
     if (bandOverride) setSoundBand(bandOverride);
     if (!pairSession?.code) return;
@@ -446,11 +468,12 @@ export default function App() {
     }
     try {
       stopSoundBroadcast();
-      broadcasterRef.current = startAcousticBroadcast(pairSession.code, targetBand);
+      broadcasterRef.current = await startAcousticBroadcast(pairSession.code, targetBand);
       setSoundBroadcasting(true);
       showToast(targetBand === 'ultrasonic' ? 'Broadcasting near-silent tone' : 'Broadcasting Soft Chime');
-    } catch {
-      showToast('Audio broadcast unavailable on this device');
+    } catch (err) {
+      setSoundBroadcasting(false);
+      showToast(err instanceof Error ? err.message : 'Audio broadcast unavailable on this device');
     }
   };
 
@@ -702,6 +725,7 @@ export default function App() {
               spaces={status.spaces}
               pendingOfferCounts={status.pendingOfferCounts}
               isHostPc={status.isHostPc}
+              rtcMode={rtcMode}
               canListenAcoustic={canUseMicrophone()}
               acousticListening={acousticListening}
               onToggleAcousticListen={handleToggleAcousticListen}
@@ -747,6 +771,19 @@ export default function App() {
               onDraftChange={setClipDraft}
               history={status.clipboardHistory || []}
               devices={status.devices}
+              isDesktop={isTauriDesktop()}
+              autoSyncEnabled={clipAutoSync.enabled}
+              autoSyncPaused={clipAutoSync.paused}
+              onToggleAutoSync={async (enabled) => {
+                const next = await setClipboardAutoSync(enabled);
+                setClipAutoSync(next);
+                showToast(next.enabled ? 'Auto-sync PC clipboard enabled' : 'Auto-sync PC clipboard off');
+              }}
+              onToggleAutoSyncPaused={async (paused) => {
+                const next = await setClipboardAutoSyncPaused(paused);
+                setClipAutoSync(next);
+                showToast(next.paused ? 'Auto-sync paused' : 'Auto-sync resumed');
+              }}
               onSend={async (text) => {
                 const r = await api.sendClipboard(text);
                 if (r.data.ok) {
@@ -804,6 +841,7 @@ export default function App() {
             <FoldersView
               spaces={status.spaces}
               devices={status.devices}
+              shareLinks={shareLinks}
               onAddFolder={handleAddFolderOpen}
               onUpdatePerm={async (id, permission) => {
                 await api.updateSpace(id, { permission });
@@ -813,9 +851,24 @@ export default function App() {
               onRemoveFolder={async (sp) => {
                 await api.deleteSpace(sp.id);
                 refreshStatus();
+                refreshShareLinks();
                 showToast(`Stopped sharing ${sp.name}`);
               }}
               onToggleDeviceFolder={handleToggleDeviceFolder}
+              onCreateShareLink={async (payload) => {
+                const r = await api.createShareLink(payload);
+                if (r.data.ok) {
+                  await refreshShareLinks();
+                  showToast('Private link created');
+                } else {
+                  showToast(r.data.error || 'Could not create link');
+                }
+              }}
+              onDeleteShareLink={async (code) => {
+                await api.deleteShareLink(code);
+                await refreshShareLinks();
+                showToast('Private link revoked');
+              }}
             />
           )}
         </div>
@@ -1164,6 +1217,30 @@ export default function App() {
                 onClick={async () => {
                   const next = await setAutostart(!autostartOn);
                   setAutostartOn(next);
+                }}
+              />
+            </div>
+          )}
+
+          {status.isHostPc && (
+            <div className="perm-row">
+              <div>
+                <div style={{ fontWeight: 700, fontSize: '0.88rem' }}>Visible to nearby devices on this Wi-Fi</div>
+                <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>Let devices on your Wi-Fi spot this computer automatically without typing a code</div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                className="toggle-switch"
+                aria-checked={status.nearbyVisible !== false}
+                aria-label="Visible to nearby devices on this Wi-Fi"
+                onClick={async () => {
+                  const next = status.nearbyVisible === false;
+                  const r = await api.setNearbyVisible(next);
+                  if (r.data.ok) {
+                    refreshStatus();
+                    showToast(next ? 'Visible on this Wi-Fi' : 'Hidden from nearby discovery');
+                  }
                 }}
               />
             </div>

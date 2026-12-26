@@ -26,13 +26,13 @@ use network::{
 use qrcode::{render::svg, QrCode};
 use rand_core::{OsRng, RngCore};
 use relay::{
-    relay_approve_request, relay_fetch_pending, relay_poll_frames, relay_register_room,
-    relay_send_frame, AnywhereSession, AnywhereState,
+    relay_approve_request, relay_delete_nearby, relay_fetch_pending, relay_ping_nearby,
+    relay_poll_frames, relay_register_room, relay_send_frame, AnywhereSession, AnywhereState,
 };
 use rust_embed::Embed;
 use rustls::{ServerConnection, StreamOwned};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
@@ -72,6 +72,60 @@ fn default_lan_source() -> String {
 
 fn default_clipboard_kind() -> String {
     "text".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+const PART_SUFFIX: &str = ".blueink.part";
+const PART_PRUNE_AGE_SECS: u64 = 24 * 60 * 60;
+const MAX_RTC_INBOX: usize = 128;
+
+fn part_path_for(dest: &Path) -> PathBuf {
+    let mut s = dest.as_os_str().to_os_string();
+    s.push(PART_SUFFIX);
+    PathBuf::from(s)
+}
+
+fn prune_stale_part_files(dir: &Path, now_unix: u64) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.ends_with(PART_SUFFIX) {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if now_unix.saturating_sub(modified) >= PART_PRUNE_AGE_SECS {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn blake3_hex_of_file(path: &Path) -> Result<String, String> {
+    let mut f = File::open(path).map_err(|e| e.to_string())?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -441,6 +495,8 @@ struct PersistedState {
     tap_token: String,
     #[serde(default)]
     tap_enabled: bool,
+    #[serde(default = "default_true")]
+    nearby_visible: bool,
 }
 
 pub struct DaemonState {
@@ -488,6 +544,9 @@ pub struct DaemonState {
     pub tap_host_secret: Option<String>,
     pub tap_connected: bool,
     pub tap_last_error: Option<String>,
+    pub nearby_visible: bool,
+    pub last_nearby_ping_unix: u64,
+    pub rtc_inbox: VecDeque<serde_json::Value>,
     pub timeline: Vec<String>,
 }
 
@@ -595,6 +654,51 @@ impl DaemonHandle {
 
     pub fn is_sharing_paused(&self) -> bool {
         self.state.lock().unwrap().sharing_paused
+    }
+
+    pub fn push_local_clipboard_text(&self, text: &str) -> [u8; 32] {
+        let hash: [u8; 32] = blake3::hash(text.as_bytes()).into();
+        let mut st = self.state.lock().unwrap();
+        let sender = st.identity.device_name.clone();
+        push_clipboard_entry(&mut st, text, &sender);
+        st.crdt.set("clipboard", text, unix_now() * 1000, &sender);
+        st.timeline
+            .insert(0, format!("Clipboard auto-synced ({} chars)", text.chars().count()));
+        st.timeline.truncate(20);
+        persist_state(&st);
+        hash
+    }
+
+    pub fn push_local_clipboard_image(&self, img_bytes: &[u8], file_name: &str) -> Result<[u8; 32], String> {
+        let hash: [u8; 32] = blake3::hash(img_bytes).into();
+        let mut st = self.state.lock().unwrap();
+        let sender = st.identity.device_name.clone();
+        save_clipboard_image(&mut st, img_bytes, &sender, Some(file_name))?;
+        st.timeline.insert(0, "Screenshot auto-synced to clipboard".into());
+        st.timeline.truncate(20);
+        persist_state(&st);
+        Ok(hash)
+    }
+
+    pub fn latest_clipboard_hash(&self) -> Option<[u8; 32]> {
+        let st = self.state.lock().unwrap();
+        if let Some(top) = st.clipboard_history.first() {
+            if top.kind == "image" {
+                if let Some(ref img_id) = top.image_id {
+                    if let Some((path, _)) = find_clipboard_image_path(&clipboard_images_dir(&st), img_id) {
+                        if let Ok(bytes) = fs::read(path) {
+                            return Some(blake3::hash(&bytes).into());
+                        }
+                    }
+                }
+            } else if !top.text.is_empty() {
+                return Some(blake3::hash(top.text.as_bytes()).into());
+            }
+        }
+        if !st.clipboard.is_empty() {
+            return Some(blake3::hash(st.clipboard.as_bytes()).into());
+        }
+        None
     }
 }
 
@@ -820,6 +924,7 @@ fn persist_state(st: &DaemonState) {
         clipboard_history: st.clipboard_history.iter().take(25).cloned().collect(),
         tap_token: st.tap_token.clone(),
         tap_enabled: st.tap_enabled,
+        nearby_visible: st.nearby_visible,
     };
     crypto_store::write_encrypted_state(path, &data, key);
 }
@@ -1070,6 +1175,7 @@ fn build_initial_state_with_store(
         clipboard_history,
         raw_tap_token,
         tap_enabled,
+        nearby_visible,
         restored,
     ) = match loaded {
         Some(p) => {
@@ -1111,6 +1217,7 @@ fn build_initial_state_with_store(
                     p.tap_token,
                     false,
                     true,
+                    true,
                 )
             } else {
                 (
@@ -1129,6 +1236,7 @@ fn build_initial_state_with_store(
                     p.clipboard_history,
                     p.tap_token,
                     p.tap_enabled,
+                    p.nearby_visible,
                     true,
                 )
             }
@@ -1154,6 +1262,7 @@ fn build_initial_state_with_store(
                 Vec::new(),
                 String::new(),
                 false,
+                true,
                 false,
             )
         }
@@ -1176,6 +1285,7 @@ fn build_initial_state_with_store(
     } else {
         default_received_dir()
     };
+    prune_stale_part_files(&received_dir, unix_now());
 
     let lan_ip = pick_best_lan_ip(selected_adapter_ip.as_deref());
     let final_clip = if initial_clip.is_empty() {
@@ -1285,6 +1395,9 @@ fn build_initial_state_with_store(
         tap_host_secret: None,
         tap_connected: false,
         tap_last_error: None,
+        nearby_visible,
+        last_nearby_ping_unix: 0,
+        rtc_inbox: VecDeque::new(),
         timeline: vec![start_msg],
     };
     persist_state(&st);
@@ -2952,6 +3065,159 @@ fn handle_client<S: Read + Write>(
             persist_state(&st);
             write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "spaces": st.spaces }), &cors);
         }
+        ("POST", "/api/nearby-visible") if is_local => {
+            let body = read_small_body(&mut stream, &head, 1024);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let enabled = v["enabled"].as_bool().unwrap_or(true);
+            let del_info = {
+                let mut st = state.lock().unwrap();
+                st.nearby_visible = enabled;
+                st.last_nearby_ping_unix = 0;
+                persist_state(&st);
+                if !enabled {
+                    st.anywhere
+                        .host_secret
+                        .clone()
+                        .map(|sec| (st.anywhere.relay_url.clone(), st.anywhere.phrase.clone(), sec))
+                } else {
+                    None
+                }
+            };
+            if let Some((relay_url, phrase, secret)) = del_info {
+                thread::spawn(move || {
+                    let _ = relay_delete_nearby(&relay_url, &phrase, &secret);
+                });
+            }
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "nearbyVisible": enabled }), &cors);
+        }
+        ("GET", "/api/rtc/inbox") if is_local => {
+            let mut st = state.lock().unwrap();
+            let signals: Vec<serde_json::Value> = st.rtc_inbox.drain(..).collect();
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "signals": signals }), &cors);
+        }
+        ("POST", "/api/rtc/signal") if is_local => {
+            let body = read_small_body(&mut stream, &head, 64 * 1024);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let session_id = v["sessionId"].as_str().unwrap_or("").to_string();
+            let signal = &v["signal"];
+            if session_id.is_empty() || !signal.is_object() {
+                write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "sessionId and signal object required" }), &cors);
+                return;
+            }
+            let sess_info = {
+                let st = state.lock().unwrap();
+                st.anywhere.active_sessions.get(&session_id).map(|s| {
+                    (
+                        st.anywhere.relay_url.clone(),
+                        if s.phrase.is_empty() { st.anywhere.phrase.clone() } else { s.phrase.clone() },
+                        s.key,
+                    )
+                })
+            };
+            let Some((relay_url, phrase, key)) = sess_info else {
+                write_json(&mut stream, "404 Not Found", &serde_json::json!({ "ok": false, "error": "Session not found" }), &cors);
+                return;
+            };
+            let Ok(plain) = serde_json::to_vec(signal) else {
+                write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false }), &cors);
+                return;
+            };
+            let Ok(sealed) = seal_frame(&key, &plain) else {
+                write_json(&mut stream, "500 Internal Server Error", &serde_json::json!({ "ok": false }), &cors);
+                return;
+            };
+            match relay_send_frame(&relay_url, &phrase, &session_id, &B64.encode(&sealed)) {
+                Ok(seq) => write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "seq": seq }), &cors),
+                Err(e) => write_json(&mut stream, "502 Bad Gateway", &serde_json::json!({ "ok": false, "error": e }), &cors),
+            }
+        }
+        ("POST", "/api/rtc/chunk") if is_local => {
+            let name_q = query_param(&head.full_path, "name").unwrap_or_else(|| "file".into());
+            let offset: u64 = query_param(&head.full_path, "offset").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let is_final = query_param(&head.full_path, "final").map(|s| s == "1" || s == "true").unwrap_or(false);
+            let sender_name = query_param(&head.full_path, "sender").unwrap_or_else(|| "Connected Device".into());
+            let data = read_small_body(&mut stream, &head, 2 * 1024 * 1024);
+            let root = { state.lock().unwrap().received_dir.clone() };
+            let _ = fs::create_dir_all(&root);
+            let Some(safe_rel) = safe_relative_path(&name_q) else {
+                write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Invalid file name" }), &cors);
+                return;
+            };
+            let display_rel = safe_rel.to_string_lossy().replace('\\', "/");
+            let Some(safe_dest) = resolve_jailed_write_target(&root, &display_rel) else {
+                write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Invalid destination" }), &cors);
+                return;
+            };
+            let part = part_path_for(&safe_dest);
+            let mut f = match fs::OpenOptions::new().create(true).write(true).truncate(offset == 0).open(&part) {
+                Ok(fh) => fh,
+                Err(_) => {
+                    write_json(&mut stream, "500 Internal Server Error", &serde_json::json!({ "ok": false, "error": "Open failed" }), &cors);
+                    return;
+                }
+            };
+            if f.seek(SeekFrom::Start(offset)).is_err() || f.write_all(&data).is_err() {
+                write_json(&mut stream, "500 Internal Server Error", &serde_json::json!({ "ok": false, "error": "Write failed" }), &cors);
+                return;
+            }
+            let _ = f.flush();
+            drop(f);
+            let written = offset + data.len() as u64;
+            if is_final {
+                let _ = fs::remove_file(&safe_dest);
+                if fs::rename(&part, &safe_dest).is_err() {
+                    write_json(&mut stream, "500 Internal Server Error", &serde_json::json!({ "ok": false, "error": "Finalize rename failed" }), &cors);
+                    return;
+                }
+                let fname = safe_dest.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+                let mut st = state.lock().unwrap();
+                record_file_access(&mut st, &display_rel, written);
+                st.transfer_history.insert(
+                    0,
+                    TransferRecord {
+                        id: format!("rx_{}", random_short_code(8)),
+                        direction: "received".into(),
+                        device_id: "rtc".into(),
+                        device_name: sender_name.clone(),
+                        file_name: fname.clone(),
+                        saved_path: display_rel.clone(),
+                        size_bytes: written,
+                        status: "completed".into(),
+                        created_unix: unix_now(),
+                    },
+                );
+                st.transfer_history.truncate(120);
+                st.notification_seq = st.notification_seq.wrapping_add(1);
+                st.last_notification = Some(("File received".into(), format!("{} from {}", fname, sender_name)));
+                persist_state(&st);
+            }
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "writtenBytes": written, "done": is_final }), &cors);
+        }
+        ("GET", "/api/rtc/read-chunk") if is_local => {
+            let offer_id = query_param(&head.full_path, "offerId").unwrap_or_default();
+            let offset: u64 = query_param(&head.full_path, "offset").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let len: usize = query_param(&head.full_path, "len").and_then(|s| s.parse().ok()).unwrap_or(64 * 1024).clamp(1, 256 * 1024);
+            let path = {
+                let st = state.lock().unwrap();
+                st.outbound_offers.iter().find(|o| o.offer_id == offer_id).map(|o| PathBuf::from(&o.file_path))
+            };
+            let Some(p) = path else {
+                write_http_bytes(&mut stream, "404 Not Found", "text/plain", b"Offer not found", &cors);
+                return;
+            };
+            let Ok(mut f) = File::open(&p) else {
+                write_http_bytes(&mut stream, "404 Not Found", "text/plain", b"File unavailable", &cors);
+                return;
+            };
+            if f.seek(SeekFrom::Start(offset)).is_err() {
+                write_http_bytes(&mut stream, "416 Range Not Satisfiable", "text/plain", b"Bad offset", &cors);
+                return;
+            }
+            let mut buf = vec![0u8; len];
+            let n = f.read(&mut buf).unwrap_or(0);
+            buf.truncate(n);
+            write_http_bytes(&mut stream, "200 OK", "application/octet-stream", &buf, &cors);
+        }
         ("GET", "/api/share-links") if is_local => {
             let st = state.lock().unwrap();
             let links: Vec<_> = st
@@ -3104,6 +3370,7 @@ fn handle_client<S: Read + Write>(
                 "clipboardHistory": if is_local { serde_json::to_value(&st.clipboard_history).unwrap_or_default() } else { serde_json::json!([]) },
                 "anywhere": if is_local { Some(st.anywhere.public_status()) } else { None },
                 "tapLink": if is_local { Some(tap_link_json(&st)) } else { None },
+                "nearbyVisible": if is_local { st.nearby_visible } else { false },
                 "firewall": if is_local { Some(st.cached_firewall.clone()) } else { None },
                 "webdavUrl": st.mount.webdav_endpoint,
                 "timeline": st.timeline,
@@ -3970,6 +4237,52 @@ fn handle_anywhere_rpc(
                 "dataB64": B64.encode(&buf),
             })
         }
+        "rtc_offer" | "rtc_answer" | "rtc_ice" => {
+            let mut st = state.lock().unwrap();
+            if st.rtc_inbox.len() >= MAX_RTC_INBOX {
+                st.rtc_inbox.pop_front();
+            }
+            st.rtc_inbox.push_back(serde_json::json!({
+                "sessionId": session_id,
+                "signal": req,
+            }));
+            serde_json::json!({ "op": "rtc_queued", "ok": true, "id": id })
+        }
+        "upload_status" => {
+            let to_inbox = req["inbox"].as_bool().unwrap_or(false)
+                || req["spaceId"].as_str().map(|s| s.trim().is_empty()).unwrap_or(true);
+            let space_q = req["spaceId"].as_str().unwrap_or("");
+            let raw_rel = req["relPath"].as_str().unwrap_or("").trim();
+            let root = {
+                let st = state.lock().unwrap();
+                if to_inbox {
+                    st.received_dir.clone()
+                } else if let Some(sp) = st.spaces.iter().find(|s| allowed_ids.contains(&s.id) && s.id == space_q) {
+                    PathBuf::from(&sp.root_path)
+                } else {
+                    return serde_json::json!({ "op": "upload_status_ok", "ok": true, "id": id, "exists": false, "bytesWritten": 0 });
+                }
+            };
+            let Some(safe_rel) = safe_relative_path(raw_rel) else {
+                return serde_json::json!({ "op": "upload_status_ok", "ok": true, "id": id, "exists": false, "bytesWritten": 0 });
+            };
+            let display_rel = safe_rel.to_string_lossy().replace('\\', "/");
+            let Some(safe_dest) = resolve_jailed_write_target(&root, &display_rel) else {
+                return serde_json::json!({ "op": "upload_status_ok", "ok": true, "id": id, "exists": false, "bytesWritten": 0 });
+            };
+            let part = part_path_for(&safe_dest);
+            let (exists, bytes_written) = match fs::metadata(&part) {
+                Ok(m) if m.is_file() => (true, m.len()),
+                _ => (false, 0),
+            };
+            serde_json::json!({
+                "op": "upload_status_ok",
+                "ok": true,
+                "id": id,
+                "exists": exists,
+                "bytesWritten": bytes_written,
+            })
+        }
         "upload_chunk" => {
             let to_inbox = req["inbox"].as_bool().unwrap_or(false)
                 || req["spaceId"].as_str().map(|s| s.trim().is_empty()).unwrap_or(true);
@@ -4040,18 +4353,19 @@ fn handle_anywhere_rpc(
                     "error": "Invalid destination path.",
                 });
             };
+            let part_dest = part_path_for(&safe_dest);
             let open_res = if offset == 0 {
                 fs::OpenOptions::new()
                     .create(true)
                     .write(true)
                     .truncate(true)
-                    .open(&safe_dest)
+                    .open(&part_dest)
             } else {
                 fs::OpenOptions::new()
                     .create(true)
                     .write(true)
                     .truncate(false)
-                    .open(&safe_dest)
+                    .open(&part_dest)
             };
             let Ok(mut f) = open_res else {
                 return serde_json::json!({
@@ -4069,8 +4383,33 @@ fn handle_anywhere_rpc(
                     "error": "Failed to save uploaded chunk.",
                 });
             }
+            let _ = f.flush();
+            drop(f);
             let written = offset + bytes.len() as u64;
             if is_final {
+                if let Some(expected) = req["expectedBlake3"].as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| s.len() == 64) {
+                    match blake3_hex_of_file(&part_dest) {
+                        Ok(actual) if actual == expected => {}
+                        _ => {
+                            let _ = fs::remove_file(&part_dest);
+                            return serde_json::json!({
+                                "op": "error",
+                                "ok": false,
+                                "id": id,
+                                "error": "Integrity check failed (BLAKE3 mismatch).",
+                            });
+                        }
+                    }
+                }
+                let _ = fs::remove_file(&safe_dest);
+                if fs::rename(&part_dest, &safe_dest).is_err() {
+                    return serde_json::json!({
+                        "op": "error",
+                        "ok": false,
+                        "id": id,
+                        "error": "Could not finalize uploaded file.",
+                    });
+                }
                 let fname = safe_dest
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -4369,6 +4708,18 @@ fn anywhere_worker_tick(state: &Arc<Mutex<DaemonState>>, poll_pending_now: bool)
     };
 
     if poll_pending_now && anywhere_enabled {
+        let (want_ping, host_secret_copy) = {
+            let st = state.lock().unwrap();
+            let due = st.nearby_visible && unix_now().saturating_sub(st.last_nearby_ping_unix) >= 15;
+            (due, st.anywhere.host_secret.clone())
+        };
+        if want_ping {
+            if let Some(ref hs) = host_secret_copy {
+                if relay_ping_nearby(&relay_url, &phrase, hs, &host_dev_name, current_os_label()).is_ok() {
+                    state.lock().unwrap().last_nearby_ping_unix = unix_now();
+                }
+            }
+        }
         if let Some(ref host_secret) = host_secret_opt {
             match relay_fetch_pending(&relay_url, &phrase, host_secret) {
                 Ok(pend) => {
@@ -4497,10 +4848,26 @@ fn anywhere_worker_tick(state: &Arc<Mutex<DaemonState>>, poll_pending_now: bool)
             let Ok(rpc_req) = serde_json::from_slice::<serde_json::Value>(&plain) else {
                 continue;
             };
+            let (should_ping_nearby, host_sec_for_ping) = {
+                let st = state.lock().unwrap();
+                let due = st.nearby_visible
+                    && st.anywhere.enabled
+                    && unix_now().saturating_sub(st.last_nearby_ping_unix) >= 15;
+                (due, st.anywhere.host_secret.clone())
+            };
+            if should_ping_nearby {
+                if let Some(ref hs) = host_sec_for_ping {
+                    if relay_ping_nearby(&relay_url, &phrase, hs, &host_dev_name, current_os_label()).is_ok() {
+                        state.lock().unwrap().last_nearby_ping_unix = unix_now();
+                    }
+                }
+            }
             let rpc_resp = handle_anywhere_rpc(state, &session_id, &rpc_req);
-            if let Ok(resp_bytes) = serde_json::to_vec(&rpc_resp) {
-                if let Ok(sealed) = seal_frame(&key, &resp_bytes) {
-                    let _ = relay_send_frame(&relay_url, &sess_phrase, &session_id, &B64.encode(&sealed));
+            if rpc_resp["op"].as_str() != Some("rtc_queued") {
+                if let Ok(resp_bytes) = serde_json::to_vec(&rpc_resp) {
+                    if let Ok(sealed) = seal_frame(&key, &resp_bytes) {
+                        let _ = relay_send_frame(&relay_url, &sess_phrase, &session_id, &B64.encode(&sealed));
+                    }
                 }
             }
         }
@@ -5469,6 +5836,90 @@ mod tests {
         let changed = refresh_network_if_changed(&state);
         assert!(changed.is_some());
         assert_ne!(state.lock().unwrap().lan_ip, "198.51.100.9");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resumable_part_upload_and_blake3_atomic_rename() {
+        let base = env::temp_dir().join(format!("blueink_resume_test_{}", unix_now()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let st_init = build_initial_state_with_store(0, false, base.clone(), None, false, None);
+        let recv_dir = base.join("received");
+        fs::create_dir_all(&recv_dir).unwrap();
+        let state = Arc::new(Mutex::new(st_init));
+        {
+            let mut st = state.lock().unwrap();
+            st.received_dir = recv_dir.clone();
+            st.anywhere.active_sessions.insert(
+                "sess_r1".into(),
+                AnywhereSession {
+                    key: [0x11; 32],
+                    last_guest_seq: 0,
+                    device_name: "Phone".into(),
+                    os_label: "mobile".into(),
+                    phrase: "pair-123456".into(),
+                },
+            );
+        }
+
+        // 200 KB payload split at 128 KB to simulate mid-transfer drop + resume
+        let payload: Vec<u8> = (0..(200 * 1024)).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        let expected_hex = blake3::hash(&payload).to_hex().to_string();
+        let split = 128 * 1024;
+
+        let r1 = handle_anywhere_rpc(
+            &state,
+            "sess_r1",
+            &serde_json::json!({
+                "op": "upload_chunk",
+                "id": 1,
+                "inbox": true,
+                "relPath": "big_video.bin",
+                "offset": 0,
+                "final": false,
+                "dataB64": B64.encode(&payload[..split]),
+            }),
+        );
+        assert_eq!(r1["ok"], true);
+        assert!(part_path_for(&recv_dir.join("big_video.bin")).is_file());
+        assert!(!recv_dir.join("big_video.bin").exists());
+
+        // Query resume offset via upload_status
+        let st_res = handle_anywhere_rpc(
+            &state,
+            "sess_r1",
+            &serde_json::json!({
+                "op": "upload_status",
+                "id": 2,
+                "inbox": true,
+                "relPath": "big_video.bin",
+            }),
+        );
+        assert_eq!(st_res["exists"], true);
+        assert_eq!(st_res["bytesWritten"].as_u64().unwrap(), split as u64);
+
+        // Resume remaining bytes with BLAKE3 check
+        let r2 = handle_anywhere_rpc(
+            &state,
+            "sess_r1",
+            &serde_json::json!({
+                "op": "upload_chunk",
+                "id": 3,
+                "inbox": true,
+                "relPath": "big_video.bin",
+                "offset": split,
+                "final": true,
+                "expectedBlake3": expected_hex,
+                "dataB64": B64.encode(&payload[split..]),
+            }),
+        );
+        assert_eq!(r2["ok"], true);
+        assert_eq!(r2["done"], true);
+        assert!(!part_path_for(&recv_dir.join("big_video.bin")).exists());
+        let saved = fs::read(recv_dir.join("big_video.bin")).unwrap();
+        assert_eq!(saved, payload);
 
         let _ = fs::remove_dir_all(&base);
     }

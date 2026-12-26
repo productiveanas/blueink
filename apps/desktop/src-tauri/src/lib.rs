@@ -1,5 +1,9 @@
+mod clipboard_watcher;
+
 use blueink_daemon::{start_daemon, DaemonHandle};
+use clipboard_watcher::{spawn_clipboard_watcher, ClipboardAutoSyncState};
 use serde::Serialize;
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
@@ -199,13 +203,55 @@ fn take_pending_send_paths(pending: State<'_, PendingSendPaths>) -> Vec<String> 
     out
 }
 
+#[tauri::command]
+fn get_clipboard_autosync(sync: State<'_, ClipboardAutoSyncState>) -> serde_json::Value {
+    serde_json::json!({
+        "enabled": sync.enabled.load(Ordering::Relaxed),
+        "paused": sync.paused.load(Ordering::Relaxed),
+    })
+}
+
+#[tauri::command]
+fn set_clipboard_autosync(
+    enabled: bool,
+    sync: State<'_, ClipboardAutoSyncState>,
+    daemon: State<'_, AppDaemon>,
+) -> serde_json::Value {
+    if enabled {
+        // Seed last_hash with current daemon hash so enabling does not echo existing item
+        let seed = daemon.0.lock().unwrap().latest_clipboard_hash();
+        *sync.last_hash.lock().unwrap() = seed;
+        sync.paused.store(false, Ordering::Relaxed);
+    }
+    sync.enabled.store(enabled, Ordering::Relaxed);
+    serde_json::json!({
+        "enabled": sync.enabled.load(Ordering::Relaxed),
+        "paused": sync.paused.load(Ordering::Relaxed),
+    })
+}
+
+#[tauri::command]
+fn set_clipboard_autosync_paused(
+    paused: bool,
+    sync: State<'_, ClipboardAutoSyncState>,
+) -> serde_json::Value {
+    sync.paused.store(paused, Ordering::Relaxed);
+    serde_json::json!({
+        "enabled": sync.enabled.load(Ordering::Relaxed),
+        "paused": sync.paused.load(Ordering::Relaxed),
+    })
+}
+
 pub fn run() {
     let launch_args: Vec<String> = std::env::args().collect();
     let start_minimized = launch_args.iter().any(|a| a == "--minimized");
     let initial_send_paths = extract_send_paths(&launch_args);
 
     let handle = start_daemon(None, false, false).expect("Failed to start BlueInk engine");
+    let daemon_for_watcher = handle.clone();
     let notify_state = handle.state.clone();
+    let clip_sync_state = ClipboardAutoSyncState::default();
+    let clip_sync_for_watcher = clip_sync_state.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -226,6 +272,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppDaemon(Mutex::new(handle)))
         .manage(PendingSendPaths(Mutex::new(initial_send_paths.clone())))
+        .manage(clip_sync_state)
         .invoke_handler(tauri::generate_handler![
             get_daemon_info,
             pick_folder,
@@ -233,10 +280,14 @@ pub fn run() {
             take_pending_send_paths,
             get_autostart,
             set_autostart,
+            get_clipboard_autosync,
+            set_clipboard_autosync,
+            set_clipboard_autosync_paused,
             check_update,
             install_update
         ])
         .setup(move |app| {
+            spawn_clipboard_watcher(daemon_for_watcher, clip_sync_for_watcher);
             if start_minimized && initial_send_paths.is_empty() {
                 if let Some(win) = app.get_webview_window("main") {
                     let _ = win.hide();
