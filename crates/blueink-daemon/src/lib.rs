@@ -60,11 +60,19 @@ const DEFAULT_DISCOVERY_PORT: u16 = 4311;
 const DEFAULT_RELAY_URL: &str = "https://api.redlineseal.com";
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024 * 1024;
 const ANYWHERE_CHUNK_BYTES: usize = 128 * 1024; // 128 KiB keeps base64 safely under 256 KB relay item cap
-const STATE_SCHEMA_VERSION: u32 = 2;
+const STATE_SCHEMA_VERSION: u32 = 3;
 const DEVICE_ONLINE_TTL_SECS: u64 = 35;
 
 fn default_lan_source() -> String {
     "lan".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardEntry {
+    pub id: String,
+    pub text: String,
+    pub sender_name: String,
+    pub created_unix: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +81,8 @@ pub struct PairedDevice {
     pub name: String,
     pub os_label: String,
     pub transport: String, // "lan" | "relay"
+    #[serde(default)]
+    pub guest_pub_hex: Option<String>,
     #[serde(default)]
     pub session_token_hash: Option<String>,
     #[serde(default)]
@@ -83,6 +93,102 @@ pub struct PairedDevice {
     pub allowed_folder_ids: Vec<String>,
     pub paired_unix: u64,
     pub last_seen_unix: u64,
+}
+
+fn device_dedupe_key(d: &PairedDevice) -> String {
+    if let Some(ref pk) = d.guest_pub_hex {
+        let trimmed = pk.trim().to_ascii_lowercase();
+        if trimmed.len() >= 16 {
+            return format!("pub:{}", trimmed);
+        }
+    }
+    format!(
+        "name:{}:{}:{}",
+        d.name.trim().to_ascii_lowercase(),
+        d.os_label.trim().to_ascii_lowercase(),
+        d.transport.trim().to_ascii_lowercase()
+    )
+}
+
+pub fn dedupe_paired_devices(devices: &mut Vec<PairedDevice>) {
+    let mut merged: Vec<PairedDevice> = Vec::with_capacity(devices.len());
+    for incoming in devices.drain(..) {
+        let in_pub = incoming
+            .guest_pub_hex
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() >= 16);
+        let in_name = incoming.name.trim().to_ascii_lowercase();
+        let in_os = incoming.os_label.trim().to_ascii_lowercase();
+        let in_tr = incoming.transport.trim().to_ascii_lowercase();
+
+        let existing_idx = merged.iter().position(|e| {
+            let e_pub = e
+                .guest_pub_hex
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| s.len() >= 16);
+            if let (Some(a), Some(b)) = (&e_pub, &in_pub) {
+                if a == b {
+                    return true;
+                }
+            }
+            e.name.trim().to_ascii_lowercase() == in_name
+                && e.os_label.trim().to_ascii_lowercase() == in_os
+                && e.transport.trim().to_ascii_lowercase() == in_tr
+        });
+
+        if let Some(idx) = existing_idx {
+            let target = &mut merged[idx];
+            if incoming.last_seen_unix >= target.last_seen_unix {
+                target.last_seen_unix = incoming.last_seen_unix;
+                if incoming.relay_session_id.is_some() {
+                    target.relay_session_id = incoming.relay_session_id;
+                }
+                if incoming.session_token_hash.is_some() {
+                    target.session_token_hash = incoming.session_token_hash;
+                }
+            }
+            if target.guest_pub_hex.is_none() && incoming.guest_pub_hex.is_some() {
+                target.guest_pub_hex = incoming.guest_pub_hex;
+            }
+            target.allow_clipboard = target.allow_clipboard || incoming.allow_clipboard;
+            for fid in incoming.allowed_folder_ids {
+                if !target.allowed_folder_ids.contains(&fid) {
+                    target.allowed_folder_ids.push(fid);
+                }
+            }
+            if incoming.paired_unix < target.paired_unix {
+                target.paired_unix = incoming.paired_unix;
+            }
+        } else {
+            merged.push(incoming);
+        }
+    }
+fn push_clipboard_entry(st: &mut DaemonState, text: &str, sender_name: &str) {
+    let trimmed = text.trim();
+    st.clipboard = text.to_string();
+    st.clipboard_seq = st.clipboard_seq.wrapping_add(1);
+    let now = unix_now();
+    if !trimmed.is_empty() {
+        let same_as_top = st
+            .clipboard_history
+            .first()
+            .map(|e| e.text == text)
+            .unwrap_or(false);
+        if !same_as_top {
+            st.clipboard_history.insert(
+                0,
+                ClipboardEntry {
+                    id: format!("clip_{}", random_short_code(8)),
+                    text: text.to_string(),
+                    sender_name: sender_name.to_string(),
+                    created_unix: now,
+                },
+            );
+            st.clipboard_history.truncate(25);
+        }
+    }
 }
 
 impl PairedDevice {
@@ -189,6 +295,8 @@ struct PersistedState {
     paired_devices: Vec<PairedDevice>,
     #[serde(default)]
     transfer_history: Vec<TransferRecord>,
+    #[serde(default)]
+    clipboard_history: Vec<ClipboardEntry>,
 }
 
 pub struct DaemonState {
@@ -228,6 +336,8 @@ pub struct DaemonState {
     pub notification_seq: u64,
     pub last_notification: Option<(String, String)>,
     pub clipboard: String,
+    pub clipboard_seq: u64,
+    pub clipboard_history: Vec<ClipboardEntry>,
     pub timeline: Vec<String>,
 }
 
@@ -488,6 +598,7 @@ fn persist_state(st: &DaemonState) {
         state_schema_version: STATE_SCHEMA_VERSION,
         paired_devices: st.paired_devices.clone(),
         transfer_history: st.transfer_history.iter().take(120).cloned().collect(),
+        clipboard_history: st.clipboard_history.iter().take(25).cloned().collect(),
     };
     crypto_store::write_encrypted_state(path, &data, key);
 }
@@ -733,8 +844,9 @@ fn build_initial_state_with_store(
         selected_adapter_ip,
         mut spaces,
         share_links,
-        paired_devices,
+        mut paired_devices,
         transfer_history,
+        clipboard_history,
         restored,
     ) = match loaded {
         Some(p) => {
@@ -756,9 +868,9 @@ fn build_initial_state_with_store(
             } else {
                 p.relay_url
             };
-            // Schema v2 migration: clear any legacy auto-exposed Downloads / Documents / default folders
-            // and anonymous session hashes so NOTHING is ever shared until explicitly chosen.
-            if p.state_schema_version < STATE_SCHEMA_VERSION {
+            // Schema v2 migration: clear only legacy (< 2) auto-exposed Downloads / Documents folders
+            // and anonymous session hashes. Upgrading v2 -> v3 preserves user folders & dedupes devices.
+            if p.state_schema_version < 2 {
                 (
                     id,
                     HashSet::new(),
@@ -768,6 +880,7 @@ fn build_initial_state_with_store(
                     ap,
                     ru,
                     p.selected_adapter_ip,
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -788,6 +901,7 @@ fn build_initial_state_with_store(
                     p.share_links,
                     p.paired_devices,
                     p.transfer_history,
+                    p.clipboard_history,
                     true,
                 )
             }
@@ -810,10 +924,14 @@ fn build_initial_state_with_store(
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
+                Vec::new(),
                 false,
             )
         }
     };
+
+    // Deduplicate any legacy duplicate devices on startup/load
+    dedupe_paired_devices(&mut paired_devices);
 
     // Keep only folders that still exist on disk — ZERO folders are auto-exposed by default!
     spaces.retain(|s| Path::new(&s.root_path).is_dir());
@@ -924,6 +1042,8 @@ fn build_initial_state_with_store(
         notification_seq: 0,
         last_notification: None,
         clipboard: final_clip,
+        clipboard_seq: 1,
+        clipboard_history,
         timeline: vec![start_msg],
     };
     persist_state(&st);
@@ -1535,8 +1655,12 @@ fn handle_client<S: Read + Write>(
                 }
                 if accept {
                     let now = unix_now();
-                    if let Some(guest_hex) = guest_pub_opt {
-                        if let Some(guest_pub) = parse_public_key_hex(&guest_hex) {
+                    let guest_hex_norm = guest_pub_opt
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| s.len() >= 16);
+                    if let Some(ref guest_hex) = guest_hex_norm {
+                        if let Some(guest_pub) = parse_public_key_hex(guest_hex) {
                             let key = st.anywhere.keypair.derive_session_key(&guest_pub, &phrase);
                             st.anywhere.active_sessions.insert(
                                 req_id.clone(),
@@ -1545,25 +1669,57 @@ fn handle_client<S: Read + Write>(
                                     last_guest_seq: 0,
                                     device_name: dev_name.clone(),
                                     os_label: os_label.clone(),
+                                    phrase: phrase.clone(),
                                 },
                             );
                         }
                     }
-                    let dev = PairedDevice {
-                        id: format!("dev_{}", random_short_code(8)),
-                        name: dev_name.clone(),
-                        os_label,
-                        transport: "relay".into(),
-                        session_token_hash: None,
-                        relay_session_id: Some(req_id.clone()),
-                        allow_clipboard: false,
-                        allowed_folder_ids: Vec::new(),
-                        paired_unix: now,
-                        last_seen_unix: now,
+                    // Deduplicate: update matching device in-place, preserving user rename, clipboard, and folder ACLs
+                    let match_idx = st.paired_devices.iter().position(|d| {
+                        if let (Some(ref a), Some(ref b)) = (
+                            d.guest_pub_hex.as_deref().map(|s| s.trim().to_ascii_lowercase()).filter(|s| s.len() >= 16),
+                            guest_hex_norm.as_ref(),
+                        ) {
+                            if a == b {
+                                return true;
+                            }
+                        }
+                        d.name.trim().eq_ignore_ascii_case(dev_name.trim())
+                            && d.os_label.trim().eq_ignore_ascii_case(os_label.trim())
+                            && d.transport.eq_ignore_ascii_case("relay")
+                    });
+                    let dev_json = if let Some(idx) = match_idx {
+                        let old_rsid = st.paired_devices[idx].relay_session_id.take();
+                        if let Some(old_id) = old_rsid {
+                            if old_id != req_id {
+                                st.anywhere.active_sessions.remove(&old_id);
+                            }
+                        }
+                        let existing = &mut st.paired_devices[idx];
+                        existing.relay_session_id = Some(req_id.clone());
+                        if guest_hex_norm.is_some() {
+                            existing.guest_pub_hex = guest_hex_norm.clone();
+                        }
+                        existing.last_seen_unix = now;
+                        existing.public_json(now)
+                    } else {
+                        let dev = PairedDevice {
+                            id: format!("dev_{}", random_short_code(8)),
+                            name: dev_name.clone(),
+                            os_label,
+                            transport: "relay".into(),
+                            guest_pub_hex: guest_hex_norm,
+                            session_token_hash: None,
+                            relay_session_id: Some(req_id.clone()),
+                            allow_clipboard: true,
+                            allowed_folder_ids: Vec::new(),
+                            paired_unix: now,
+                            last_seen_unix: now,
+                        };
+                        let j = dev.public_json(now);
+                        st.paired_devices.push(dev);
+                        j
                     };
-                    let dev_json = dev.public_json(now);
-                    st.paired_devices.retain(|d| d.relay_session_id.as_deref() != Some(req_id.as_str()));
-                    st.paired_devices.push(dev);
                     st.timeline.insert(0, format!("Connected to {}", dev_name));
                     st.timeline.truncate(20);
                     persist_state(&st);
@@ -1591,20 +1747,34 @@ fn handle_client<S: Read + Write>(
                 entry.status = "accepted".into();
                 entry.issued_session_token = Some(tok);
                 st.session_hashes.insert(tok_hash.clone());
-                let dev = PairedDevice {
-                    id: format!("dev_{}", random_short_code(8)),
-                    name: dev_name.clone(),
-                    os_label,
-                    transport: "lan".into(),
-                    session_token_hash: Some(tok_hash),
-                    relay_session_id: None,
-                    allow_clipboard: false,
-                    allowed_folder_ids: Vec::new(),
-                    paired_unix: now,
-                    last_seen_unix: now,
+                let dev_json = if let Some(existing) = st.paired_devices.iter_mut().find(|d| {
+                    d.name.trim().eq_ignore_ascii_case(dev_name.trim())
+                        && d.os_label.trim().eq_ignore_ascii_case(os_label.trim())
+                        && d.transport.eq_ignore_ascii_case("lan")
+                }) {
+                    if let Some(old_h) = existing.session_token_hash.replace(tok_hash.clone()) {
+                        st.session_hashes.remove(&old_h);
+                    }
+                    existing.last_seen_unix = now;
+                    existing.public_json(now)
+                } else {
+                    let dev = PairedDevice {
+                        id: format!("dev_{}", random_short_code(8)),
+                        name: dev_name.clone(),
+                        os_label,
+                        transport: "lan".into(),
+                        guest_pub_hex: None,
+                        session_token_hash: Some(tok_hash),
+                        relay_session_id: None,
+                        allow_clipboard: true,
+                        allowed_folder_ids: Vec::new(),
+                        paired_unix: now,
+                        last_seen_unix: now,
+                    };
+                    let j = dev.public_json(now);
+                    st.paired_devices.push(dev);
+                    j
                 };
-                let dev_json = dev.public_json(now);
-                st.paired_devices.push(dev);
                 st.timeline.insert(0, format!("Connected to {}", dev_name));
                 st.timeline.truncate(20);
                 persist_state(&st);
@@ -2500,6 +2670,10 @@ fn handle_client<S: Read + Write>(
             } else {
                 Vec::new()
             };
+            let mut pending_offer_counts: HashMap<String, usize> = HashMap::new();
+            for o in st.outbound_offers.iter().filter(|o| o.status == "pending") {
+                *pending_offer_counts.entry(o.device_id.clone()).or_insert(0) += 1;
+            }
             let payload = serde_json::json!({
                 "ok": true,
                 "paired": true,
@@ -2521,6 +2695,7 @@ fn handle_client<S: Read + Write>(
                 "pairedCount": st.paired_devices.len(),
                 "pendingCount": pending_count,
                 "devices": devices_json,
+                "pendingOfferCounts": if is_local { serde_json::to_value(&pending_offer_counts).unwrap_or_default() } else { serde_json::json!({}) },
                 "transfers": if is_local { serde_json::to_value(&st.transfer_history).unwrap_or_default() } else { serde_json::json!([]) },
                 "receivedDir": if is_local { Some(st.received_dir.to_string_lossy().to_string()) } else { None },
                 "peers": peers_list,
@@ -2530,6 +2705,8 @@ fn handle_client<S: Read + Write>(
                 "currentSub": sub,
                 "files": files,
                 "clipboard": if is_local { st.clipboard.clone() } else { String::new() },
+                "clipboardSeq": if is_local { st.clipboard_seq } else { 0 },
+                "clipboardHistory": if is_local { serde_json::to_value(&st.clipboard_history).unwrap_or_default() } else { serde_json::json!([]) },
                 "anywhere": if is_local { Some(st.anywhere.public_status()) } else { None },
                 "firewall": if is_local { Some(st.cached_firewall.clone()) } else { None },
                 "webdavUrl": st.mount.webdav_endpoint,
@@ -2815,27 +2992,60 @@ fn handle_client<S: Read + Write>(
             let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
             let text = v["text"].as_str().unwrap_or("").to_string();
             let mut st = state.lock().unwrap();
+            let mut sender_name = st.identity.device_name.clone();
             if !is_local {
                 let tok = extract_cookie(&cookie_hdr, "blueink_session").unwrap_or_default();
                 let h = hash_session_token(&tok);
-                let allowed = st
+                let found = st
                     .paired_devices
                     .iter()
                     .find(|d| d.session_token_hash.as_deref() == Some(h.as_str()))
-                    .map(|d| d.allow_clipboard)
-                    .unwrap_or(false);
+                    .map(|d| (d.allow_clipboard, d.name.clone()));
+                let Some((allowed, name)) = found else {
+                    write_json(&mut stream, "403 Forbidden", &serde_json::json!({ "ok": false, "error": "Device not recognized." }), &cors);
+                    return;
+                };
                 if !allowed {
                     write_json(&mut stream, "403 Forbidden", &serde_json::json!({ "ok": false, "error": "Clipboard sync is disabled for this device." }), &cors);
                     return;
                 }
+                sender_name = name;
             }
-            let dev = st.identity.device_name.clone();
-            st.clipboard = text.clone();
-            st.crdt.set("clipboard", &text, unix_now() * 1000, &dev);
+            push_clipboard_entry(&mut st, &text, &sender_name);
+            st.crdt.set("clipboard", &text, unix_now() * 1000, &sender_name);
+            if !is_local {
+                st.notification_seq = st.notification_seq.wrapping_add(1);
+                let preview: String = text.chars().take(60).collect();
+                st.last_notification = Some((format!("Clipboard from {}", sender_name), preview));
+            }
             st.timeline.insert(0, format!("Clipboard synced ({} chars)", text.chars().count()));
             st.timeline.truncate(20);
             persist_state(&st);
-            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "clipboard": st.clipboard }), &cors);
+            write_json(
+                &mut stream,
+                "200 OK",
+                &serde_json::json!({
+                    "ok": true,
+                    "clipboard": st.clipboard,
+                    "clipboardSeq": st.clipboard_seq,
+                    "clipboardHistory": st.clipboard_history,
+                }),
+                &cors,
+            );
+        }
+        ("DELETE", "/api/clipboard") if is_local => {
+            let mut st = state.lock().unwrap();
+            st.clipboard.clear();
+            st.clipboard_history.clear();
+            st.clipboard_seq = st.clipboard_seq.wrapping_add(1);
+            persist_state(&st);
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true }), &cors);
+        }
+        ("DELETE", "/api/transfers") if is_local => {
+            let mut st = state.lock().unwrap();
+            st.transfer_history.clear();
+            persist_state(&st);
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true }), &cors);
         }
         ("GET", "/api/manifest") if !scoped_only => {
             let space_q = query_param(&head.full_path, "space");
@@ -3069,9 +3279,24 @@ fn handle_anywhere_rpc(
                 "id": id,
                 "deviceName": st.identity.device_name,
                 "allowClipboard": allow_clip,
+                "clipboardSeq": if allow_clip { st.clipboard_seq } else { 0 },
+                "clipboardText": if allow_clip { st.clipboard.clone() } else { String::new() },
                 "sharedFoldersCount": shared_count,
                 "pendingOffers": pending_offers,
             })
+        }
+        "disconnect" => {
+            let mut st = state.lock().unwrap();
+            if let Some(d) = st
+                .paired_devices
+                .iter_mut()
+                .find(|x| x.relay_session_id.as_deref() == Some(session_id))
+            {
+                d.last_seen_unix = 0;
+            }
+            st.anywhere.active_sessions.remove(session_id);
+            persist_state(&st);
+            serde_json::json!({ "op": "disconnect_ok", "ok": true, "id": id })
         }
         "inbox" => {
             let st = state.lock().unwrap();
@@ -3398,11 +3623,19 @@ fn handle_anywhere_rpc(
             let text = req["text"].as_str().unwrap_or("").chars().take(64 * 1024).collect::<String>();
             let mut st = state.lock().unwrap();
             let now_ms = unix_now() * 1000;
-            let host = st.identity.device_name.clone();
-            st.crdt.set("clipboard", &text, now_ms, &host);
-            st.clipboard = text.clone();
+            push_clipboard_entry(&mut st, &text, &dev_name);
+            st.crdt.set("clipboard", &text, now_ms, &dev_name);
+            st.notification_seq = st.notification_seq.wrapping_add(1);
+            let preview: String = text.chars().take(60).collect();
+            st.last_notification = Some((format!("Clipboard from {}", dev_name), preview));
             persist_state(&st);
-            serde_json::json!({ "op": "clipboard_ok", "ok": true, "id": id, "text": text })
+            serde_json::json!({
+                "op": "clipboard_ok",
+                "ok": true,
+                "id": id,
+                "text": text,
+                "clipboardSeq": st.clipboard_seq,
+            })
         }
         _ => serde_json::json!({
             "op": "error",
@@ -3422,11 +3655,11 @@ fn anywhere_worker_tick(state: &Arc<Mutex<DaemonState>>, poll_pending_now: bool)
         let Some(secret) = st.anywhere.host_secret.clone() else {
             return false;
         };
-        let sessions: Vec<(String, [u8; 32], u64)> = st
+        let sessions: Vec<(String, [u8; 32], u64, String)> = st
             .anywhere
             .active_sessions
             .iter()
-            .map(|(sid, s)| (sid.clone(), s.key, s.last_guest_seq))
+            .map(|(sid, s)| (sid.clone(), s.key, s.last_guest_seq, if s.phrase.is_empty() { st.anywhere.phrase.clone() } else { s.phrase.clone() }))
             .collect();
         (st.anywhere.relay_url.clone(), st.anywhere.phrase.clone(), secret, sessions)
     };
@@ -3473,8 +3706,8 @@ fn anywhere_worker_tick(state: &Arc<Mutex<DaemonState>>, poll_pending_now: bool)
         }
     }
 
-    for (session_id, key, since) in sessions {
-        let Ok(frames) = relay_poll_frames(&relay_url, &phrase, &session_id, since) else {
+    for (session_id, key, since, sess_phrase) in sessions {
+        let Ok(frames) = relay_poll_frames(&relay_url, &sess_phrase, &session_id, since) else {
             continue;
         };
         if frames.is_empty() {
@@ -3498,7 +3731,7 @@ fn anywhere_worker_tick(state: &Arc<Mutex<DaemonState>>, poll_pending_now: bool)
             let rpc_resp = handle_anywhere_rpc(state, &session_id, &rpc_req);
             if let Ok(resp_bytes) = serde_json::to_vec(&rpc_resp) {
                 if let Ok(sealed) = seal_frame(&key, &resp_bytes) {
-                    let _ = relay_send_frame(&relay_url, &phrase, &session_id, &B64.encode(&sealed));
+                    let _ = relay_send_frame(&relay_url, &sess_phrase, &session_id, &B64.encode(&sealed));
                 }
             }
         }
@@ -3839,6 +4072,7 @@ mod tests {
                     last_guest_seq: 0,
                     device_name: "Galaxy S23".into(),
                     os_label: "mobile".into(),
+                    phrase: phrase.to_string(),
                 },
             );
             st.paired_devices.push(PairedDevice {
@@ -3846,6 +4080,7 @@ mod tests {
                 name: "Galaxy S23".into(),
                 os_label: "mobile".into(),
                 transport: "relay".into(),
+                guest_pub_hex: None,
                 session_token_hash: None,
                 relay_session_id: Some(req_id.clone()),
                 allow_clipboard: false,
@@ -3985,6 +4220,7 @@ mod tests {
             state_schema_version: 0,
             paired_devices: vec![],
             transfer_history: vec![],
+            clipboard_history: vec![],
         };
         crypto_store::write_encrypted_state(&state_dir.join("state.enc"), &legacy, &key);
         let migrated = build_initial_state_with_store(0, false, rec_dir.clone(), Some(state_dir.clone()), false, None);
@@ -3992,5 +4228,271 @@ mod tests {
         assert!(migrated.session_hashes.is_empty());
         let _ = fs::remove_dir_all(&state_dir);
         let _ = fs::remove_dir_all(&rec_dir);
+    }
+
+    #[test]
+    fn reconnecting_same_device_deduplicates_and_preserves_permissions() {
+        let base = env::temp_dir().join(format!("blueink_dedup_{}", random_hex(4)));
+        fs::create_dir_all(&base).unwrap();
+        let state = Arc::new(Mutex::new(build_initial_state_with_store(
+            0, false, base.clone(), None, false, None,
+        )));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_state = Arc::clone(&state);
+        let srv = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((s, p)) = listener.accept() {
+                    serve_tcp_connection(s, Some(p), Arc::clone(&srv_state), None);
+                }
+            }
+        });
+
+        let gpk = bytes_to_hex(&[0x11; 32]);
+        {
+            let mut st = state.lock().unwrap();
+            st.anywhere.phrase = "pair-111111".into();
+            st.anywhere.host_secret = None;
+            st.paired_devices.push(PairedDevice {
+                id: "dev_keep".into(),
+                name: "My Phone".into(),
+                os_label: "mobile".into(),
+                transport: "relay".into(),
+                guest_pub_hex: Some(gpk.clone()),
+                session_token_hash: None,
+                relay_session_id: Some("old_sess".into()),
+                allow_clipboard: false,
+                allowed_folder_ids: vec!["sp_1".into()],
+                paired_unix: 100,
+                last_seen_unix: 100,
+            });
+            st.pending_requests.push(PendingConsentRequest {
+                req_id: "new_sess".into(),
+                peer_ip: "Anywhere Relay".into(),
+                device_name: "Different Raw Name".into(),
+                os_label: "mobile".into(),
+                mode: "anywhere".into(),
+                summary: "Reconnect".into(),
+                total_bytes: 0,
+                file_count: 0,
+                status: "pending".into(),
+                issued_session_token: None,
+                source: "relay".into(),
+                guest_pub_hex: Some(gpk),
+                created_unix: unix_now(),
+            });
+        }
+
+        let body = r#"{"reqId":"new_sess","accept":true}"#;
+        let mut s1 = TcpStream::connect(addr).unwrap();
+        s1.write_all(format!("POST /api/pair/respond HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes()).unwrap();
+        let mut r1 = Vec::new();
+        s1.read_to_end(&mut r1).unwrap();
+        assert!(String::from_utf8_lossy(&r1).starts_with("HTTP/1.1 200 OK"));
+
+        let st = state.lock().unwrap();
+        assert_eq!(st.paired_devices.len(), 1);
+        assert_eq!(st.paired_devices[0].id, "dev_keep");
+        assert_eq!(st.paired_devices[0].name, "My Phone");
+        assert_eq!(st.paired_devices[0].relay_session_id.as_deref(), Some("new_sess"));
+        assert_eq!(st.paired_devices[0].allowed_folder_ids, vec!["sp_1".to_string()]);
+        assert_eq!(st.paired_devices[0].allow_clipboard, false);
+        drop(st);
+
+        // Close second unused listener connection by making a quick GET
+        let mut s2 = TcpStream::connect(addr).unwrap();
+        s2.write_all(b"GET /api/devices HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+        let mut r2 = Vec::new();
+        s2.read_to_end(&mut r2).unwrap();
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn startup_dedupes_legacy_duplicate_devices() {
+        let state_dir = env::temp_dir().join(format!("blueink_sdup_{}", random_hex(4)));
+        let rec_dir = env::temp_dir().join(format!("blueink_srec_{}", random_hex(4)));
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&rec_dir).unwrap();
+        let key = crypto_store::load_or_create_master_key(&state_dir);
+        let ps = PersistedState {
+            identity_secret_hex: bytes_to_hex(&[0x55; 32]),
+            session_hashes: HashSet::new(),
+            shared_dir: rec_dir.to_string_lossy().to_string(),
+            clipboard: "hello".into(),
+            local_phrase: "testphrase".into(),
+            anywhere_phrase: "pair-222222".into(),
+            relay_url: DEFAULT_RELAY_URL.into(),
+            selected_adapter_ip: None,
+            spaces: vec![],
+            share_links: vec![],
+            state_schema_version: 2,
+            paired_devices: vec![
+                PairedDevice {
+                    id: "d1".into(),
+                    name: "Xiaomi Phone".into(),
+                    os_label: "mobile".into(),
+                    transport: "relay".into(),
+                    guest_pub_hex: None,
+                    session_token_hash: None,
+                    relay_session_id: Some("r1".into()),
+                    allow_clipboard: false,
+                    allowed_folder_ids: vec!["sp_a".into()],
+                    paired_unix: 10,
+                    last_seen_unix: 20,
+                },
+                PairedDevice {
+                    id: "d2".into(),
+                    name: "xiaomi phone".into(),
+                    os_label: "mobile".into(),
+                    transport: "relay".into(),
+                    guest_pub_hex: None,
+                    session_token_hash: None,
+                    relay_session_id: Some("r2".into()),
+                    allow_clipboard: true,
+                    allowed_folder_ids: vec!["sp_b".into()],
+                    paired_unix: 30,
+                    last_seen_unix: 99,
+                },
+            ],
+            transfer_history: vec![],
+            clipboard_history: vec![],
+        };
+        crypto_store::write_encrypted_state(&state_dir.join("state.enc"), &ps, &key);
+        let loaded = build_initial_state_with_store(0, false, rec_dir.clone(), Some(state_dir.clone()), false, None);
+        assert_eq!(loaded.paired_devices.len(), 1);
+        assert_eq!(loaded.paired_devices[0].relay_session_id.as_deref(), Some("r2"));
+        assert!(loaded.paired_devices[0].allow_clipboard);
+        assert_eq!(loaded.paired_devices[0].allowed_folder_ids.len(), 2);
+        let _ = fs::remove_dir_all(&state_dir);
+        let _ = fs::remove_dir_all(&rec_dir);
+    }
+
+    #[test]
+    fn disconnect_rpc_marks_device_offline_and_clipboard_syncs_in_pong() {
+        let base = env::temp_dir().join(format!("blueink_disc_{}", random_hex(4)));
+        fs::create_dir_all(&base).unwrap();
+        let state = Arc::new(Mutex::new(build_initial_state_with_store(
+            0, false, base.clone(), None, false, None,
+        )));
+        {
+            let mut st = state.lock().unwrap();
+            st.paired_devices.push(PairedDevice {
+                id: "dev_d".into(),
+                name: "Pixel".into(),
+                os_label: "mobile".into(),
+                transport: "relay".into(),
+                guest_pub_hex: Some(bytes_to_hex(&[0x22; 32])),
+                session_token_hash: None,
+                relay_session_id: Some("sess_d".into()),
+                allow_clipboard: true,
+                allowed_folder_ids: vec![],
+                paired_unix: unix_now(),
+                last_seen_unix: unix_now(),
+            });
+            st.anywhere.active_sessions.insert(
+                "sess_d".into(),
+                AnywhereSession {
+                    key: [7u8; 32],
+                    last_guest_seq: 0,
+                    device_name: "Pixel".into(),
+                    os_label: "mobile".into(),
+                    phrase: "pair-999999".into(),
+                },
+            );
+            push_clipboard_entry(&mut st, "https://example.com", "My-PC");
+        }
+        let pong = handle_anywhere_rpc(&state, "sess_d", &serde_json::json!({ "op": "ping", "id": 1 }));
+        assert_eq!(pong["clipboardText"], "https://example.com");
+        assert!(pong["clipboardSeq"].as_u64().unwrap() >= 2);
+
+        let set_res = handle_anywhere_rpc(&state, "sess_d", &serde_json::json!({ "op": "clipboard_set", "id": 2, "text": "from phone" }));
+        assert_eq!(set_res["ok"], true);
+        assert_eq!(state.lock().unwrap().clipboard_history[0].sender_name, "Pixel");
+
+        let disc = handle_anywhere_rpc(&state, "sess_d", &serde_json::json!({ "op": "disconnect", "id": 3 }));
+        assert_eq!(disc["ok"], true);
+        assert_eq!(state.lock().unwrap().paired_devices[0].last_seen_unix, 0);
+        assert!(state.lock().unwrap().anywhere.active_sessions.is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn starting_new_pair_session_keeps_existing_relay_sessions_alive() {
+        let base = env::temp_dir().join(format!("blueink_keep_{}", random_hex(4)));
+        fs::create_dir_all(&base).unwrap();
+        let state = Arc::new(Mutex::new(build_initial_state_with_store(
+            0, false, base.clone(), None, false, None,
+        )));
+        let port = relay::spawn_relay_server_for_tests();
+        let relay_url = format!("http://127.0.0.1:{}", port);
+        let phrase1 = "pair-303030";
+        let host_pub_hex = {
+            let mut st = state.lock().unwrap();
+            st.anywhere.enabled = true;
+            st.anywhere.phrase = phrase1.into();
+            st.anywhere.relay_url = relay_url.clone();
+            st.anywhere.keypair.public_hex()
+        };
+        let host_secret = relay_register_room(&relay_url, phrase1, &host_pub_hex, "PC", "windows").unwrap();
+        state.lock().unwrap().anywhere.host_secret = Some(host_secret.clone());
+
+        let guest = blueink_core::RelayKeypair::generate();
+        let (_, join_resp) = relay::http_json_request(
+            "POST",
+            &format!("{}/relay/room/{}/join", relay_url, phrase1),
+            None,
+            Some(&serde_json::json!({
+                "guestPubKeyHex": guest.public_hex(),
+                "deviceName": "Phone-1",
+                "osLabel": "mobile",
+            })),
+        )
+        .unwrap();
+        let req_id = join_resp["reqId"].as_str().unwrap().to_string();
+        let host_pub_bytes = parse_public_key_hex(join_resp["hostPubKeyHex"].as_str().unwrap()).unwrap();
+        let guest_key = guest.derive_session_key(&host_pub_bytes, phrase1);
+        let guest_hex_ack = relay_approve_request(&relay_url, phrase1, &host_secret, &req_id, true).unwrap().unwrap();
+        let host_key = state.lock().unwrap().anywhere.keypair.derive_session_key(&parse_public_key_hex(&guest_hex_ack).unwrap(), phrase1);
+
+        {
+            let mut st = state.lock().unwrap();
+            st.anywhere.active_sessions.insert(
+                req_id.clone(),
+                AnywhereSession {
+                    key: host_key,
+                    last_guest_seq: 0,
+                    device_name: "Phone-1".into(),
+                    os_label: "mobile".into(),
+                    phrase: phrase1.into(),
+                },
+            );
+            // Simulate starting a brand new pairing code for Device #2
+            st.anywhere.phrase = "pair-404040".into();
+        }
+
+        // Device #1 sends a ping on phrase1 — daemon MUST still answer on phrase1!
+        let ct = seal_frame(&guest_key, &serde_json::to_vec(&serde_json::json!({ "op": "ping", "id": 77 })).unwrap()).unwrap();
+        relay::http_json_request(
+            "POST",
+            &format!("{}/relay/room/{}/send", relay_url, phrase1),
+            None,
+            Some(&serde_json::json!({ "sessionId": req_id, "fromRole": "guest", "payloadB64": B64.encode(&ct) })),
+        )
+        .unwrap();
+        assert!(anywhere_worker_tick(&state, false));
+        let (_, poll) = relay::http_json_request(
+            "GET",
+            &format!("{}/relay/room/{}/poll?sessionId={}&from=host&since=0", relay_url, phrase1, req_id),
+            None,
+            None,
+        )
+        .unwrap();
+        let fr = poll["frames"].as_array().unwrap().last().unwrap();
+        let plain = open_frame(&guest_key, &B64.decode(fr["payload_b64"].as_str().unwrap()).unwrap()).unwrap();
+        let msg: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(msg["id"], 77);
+        assert_eq!(msg["ok"], true);
+        let _ = fs::remove_dir_all(&base);
     }
 }

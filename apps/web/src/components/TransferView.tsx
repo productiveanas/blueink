@@ -1,4 +1,4 @@
-import { ArrowDownLeft, ArrowUpRight, FolderOpen, Inbox } from 'lucide-react';
+import { ArrowDownLeft, ArrowUpRight, FolderOpen, Inbox, Trash2 } from 'lucide-react';
 import type { TransferBatch, TransferRecord } from '../types';
 import { formatBytes, formatRelativeTime } from '../utils/format';
 
@@ -8,6 +8,7 @@ interface TransferViewProps {
   receivedDir: string | null;
   onOpenReceived: (relPath?: string) => void;
   onClearDone: () => void;
+  onClearHistory: () => void;
 }
 
 export function TransferView({
@@ -16,6 +17,7 @@ export function TransferView({
   receivedDir,
   onOpenReceived,
   onClearDone,
+  onClearHistory,
 }: TransferViewProps) {
   const hasAny = batches.length > 0 || history.length > 0;
 
@@ -32,6 +34,11 @@ export function TransferView({
           {batches.length > 0 && (
             <button type="button" className="btn sm" onClick={onClearDone}>
               Clear progress
+            </button>
+          )}
+          {history.length > 0 && (
+            <button type="button" className="btn sm danger-ghost" onClick={onClearHistory}>
+              <Trash2 size={14} /> Clear History
             </button>
           )}
           <button type="button" className="btn" onClick={() => onOpenReceived()}>

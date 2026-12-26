@@ -95,6 +95,13 @@ export interface PendingConsentRequest {
   createdUnix: number;
 }
 
+export interface ClipboardEntry {
+  id: string;
+  text: string;
+  sender_name: string;
+  created_unix: number;
+}
+
 export interface DaemonStatus {
   ok: boolean;
   paired: boolean;
@@ -116,6 +123,7 @@ export interface DaemonStatus {
   pairedCount: number;
   pendingCount: number;
   devices: PairedDevice[];
+  pendingOfferCounts?: Record<string, number>;
   transfers: TransferRecord[];
   receivedDir: string | null;
   spaces: SharedSpace[];
@@ -124,6 +132,8 @@ export interface DaemonStatus {
   currentSub: string;
   files: FileEntry[];
   clipboard: string;
+  clipboardSeq?: number;
+  clipboardHistory?: ClipboardEntry[];
   anywhere: AnywhereStatus | null;
   firewall: FirewallStatus | null;
   webdavUrl: string;
@@ -159,5 +169,5 @@ export interface UpdateInfo {
   error?: string;
 }
 
-export type ActiveTab = 'devices' | 'transfers' | 'folders';
+export type ActiveTab = 'devices' | 'transfers' | 'clipboard' | 'folders';
 export type ViewMode = 'grid' | 'list';

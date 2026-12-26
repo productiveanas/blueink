@@ -15,6 +15,7 @@ import { formatRelativeTime } from '../utils/format';
 interface DevicesViewProps {
   devices: PairedDevice[];
   spaces: SharedSpace[];
+  pendingOfferCounts?: Record<string, number>;
   isHostPc: boolean;
   onPairDevice: () => void;
   onSendFiles: (device: PairedDevice, files?: FileList | null) => void;
@@ -26,6 +27,7 @@ interface DevicesViewProps {
 export function DevicesView({
   devices,
   spaces,
+  pendingOfferCounts = {},
   isHostPc,
   onPairDevice,
   onSendFiles,
@@ -72,6 +74,7 @@ export function DevicesView({
         {devices.map((dev) => {
           const isMobile = /mobile|ios|android/i.test(dev.osLabel);
           const sharedCount = dev.allowedFolderIds.filter((fid) => spaces.some((s) => s.id === fid)).length;
+          const waitingCount = pendingOfferCounts[dev.id] || 0;
           return (
             <div key={dev.id} className="device-hero-card">
               <div className="device-card-head">
@@ -82,10 +85,12 @@ export function DevicesView({
                   <div className="device-name">{dev.name}</div>
                   <div className="device-status-line">
                     <span className={`status-dot ${dev.online ? 'ok' : 'off'}`} />
-                    <span>{dev.online ? 'Connected' : `Last seen ${formatRelativeTime(dev.lastSeenUnix) || 'recently'}`}</span>
+                    <span className="status-text">
+                      {dev.online ? 'Connected' : `Seen ${formatRelativeTime(dev.lastSeenUnix) || 'recently'}`}
+                    </span>
                     <span className="dot-sep">·</span>
-                    <Wifi size={12} />
-                    <span>{dev.transport === 'lan' ? 'Same Wi-Fi' : 'Direct Link'}</span>
+                    <Wifi size={12} className="status-wifi-icon" />
+                    <span className="status-text">{dev.transport === 'lan' ? 'Same Wi-Fi' : 'Direct Link'}</span>
                   </div>
                 </div>
               </div>
@@ -94,7 +99,14 @@ export function DevicesView({
                 <span className={`status-pill ${sharedCount > 0 ? 'accent' : ''}`}>
                   {sharedCount === 0 ? 'No folders shared' : `${sharedCount} folder${sharedCount === 1 ? '' : 's'} shared`}
                 </span>
-                {dev.allowClipboard && <span className="status-pill ok">Clipboard on</span>}
+                <span className={`status-pill ${dev.allowClipboard ? 'ok' : ''}`}>
+                  {dev.allowClipboard ? 'Clipboard on' : 'Clipboard off'}
+                </span>
+                {waitingCount > 0 && (
+                  <span className="status-pill accent">
+                    {waitingCount} file{waitingCount === 1 ? '' : 's'} waiting
+                  </span>
+                )}
               </div>
 
               <div className="device-actions">
@@ -116,20 +128,20 @@ export function DevicesView({
                 >
                   <Send size={14} /> Send Files
                 </button>
-                {dev.allowClipboard && (
-                  <button
-                    type="button"
-                    className="btn"
-                    title="Shared clipboard"
-                    onClick={() => onOpenClipboard(dev)}
-                  >
-                    <Clipboard size={14} />
-                  </button>
-                )}
                 <button
                   type="button"
                   className="btn"
-                  title="Permissions"
+                  title={dev.allowClipboard ? 'Open Clipboard' : 'Enable Clipboard'}
+                  aria-label={`Clipboard for ${dev.name}`}
+                  onClick={() => onOpenClipboard(dev)}
+                >
+                  <Clipboard size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  title="Rename & permissions"
+                  aria-label={`Permissions for ${dev.name}`}
                   onClick={() => onOpenPermissions(dev)}
                 >
                   <Settings2 size={14} />

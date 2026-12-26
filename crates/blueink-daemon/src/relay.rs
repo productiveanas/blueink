@@ -356,6 +356,7 @@ pub struct AnywhereSession {
     pub last_guest_seq: u64,
     pub device_name: String,
     pub os_label: String,
+    pub phrase: String,
 }
 
 /// Holds daemon-side state for opt-in Anywhere Mode (E2E encrypted blind relay).

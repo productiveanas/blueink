@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
+  Clipboard,
   Copy,
   Download,
   FolderOpen,
@@ -44,6 +45,7 @@ import { ModernSelect } from './components/ModernSelect';
 import { DevicesView } from './components/DevicesView';
 import { TransferView } from './components/TransferView';
 import { FoldersView } from './components/FoldersView';
+import { ClipboardView } from './components/ClipboardView';
 
 const FOLDER_PERM_OPTIONS: { value: SpacePermission; label: string; description: string }[] = [
   { value: 'view_only', label: 'View only', description: 'Preview files without downloading' },
@@ -78,6 +80,7 @@ export default function App() {
 
   // Dialogs
   const [pairOpen, setPairOpen] = useState(false);
+  const [pairMode, setPairMode] = useState<'anywhere' | 'lan'>('anywhere');
   const [pairSession, setPairSession] = useState<{ code: string; connectUrl: string; lanUrl: string; connected: boolean; lastError?: string | null } | null>(null);
   const [pairBusy, setPairBusy] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
@@ -94,8 +97,12 @@ export default function App() {
   const [newFolderPerm, setNewFolderPerm] = useState<SpacePermission>('read_download');
 
   const [permDevice, setPermDevice] = useState<PairedDevice | null>(null);
-  const [clipDevice, setClipDevice] = useState<PairedDevice | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
   const [clipDraft, setClipDraft] = useState('');
+
+  const lastClipSeqRef = useRef<number>(0);
+  const lastTransferTopIdRef = useRef<string | null>(null);
+  const initialLoadedRef = useRef(false);
 
   // Guest pairing inputs
   const [pinInput, setPinInput] = useState('');
@@ -139,9 +146,31 @@ export default function App() {
     if (data?.ok) {
       setAuthNeeded(null);
       setStatus(data);
-      setClipDraft((cur) => (cur === '' ? data.clipboard : cur));
+      const nextSeq = Number(data.clipboardSeq || 0);
+      if (!initialLoadedRef.current) {
+        lastClipSeqRef.current = nextSeq;
+        lastTransferTopIdRef.current = data.transfers?.[0]?.id || null;
+        setClipDraft(data.clipboard || '');
+        initialLoadedRef.current = true;
+      } else {
+        if (nextSeq > lastClipSeqRef.current) {
+          lastClipSeqRef.current = nextSeq;
+          setClipDraft(data.clipboard || '');
+          const topClip = data.clipboardHistory?.[0];
+          if (topClip && topClip.sender_name && topClip.sender_name !== data.deviceName) {
+            showToast(`Clipboard updated from ${topClip.sender_name}`);
+          }
+        }
+        const topTx = data.transfers?.[0];
+        if (topTx && topTx.id !== lastTransferTopIdRef.current) {
+          lastTransferTopIdRef.current = topTx.id;
+          if (topTx.direction === 'received') {
+            showToast(`Received ${topTx.file_name} from ${topTx.device_name}`);
+          }
+        }
+      }
     }
-  }, []);
+  }, [showToast]);
 
   const refreshNetwork = useCallback(async () => {
     const res = await api.getNetwork();
@@ -179,7 +208,8 @@ export default function App() {
     if (status?.isHostPc) refreshNetwork();
   }, [status?.isHostPc, refreshNetwork]);
 
-  const handleOpenPair = async () => {
+  const handleOpenPair = async (mode: 'anywhere' | 'lan' = 'anywhere') => {
+    setPairMode(mode);
     setPairOpen(true);
     setPairBusy(true);
     setPairSession(null);
@@ -432,6 +462,10 @@ export default function App() {
             <div className="nav-btn-left"><Send size={16} /><span>Transfers</span></div>
             {status.transfers.length > 0 && <span className="count-badge">{status.transfers.length}</span>}
           </button>
+          <button type="button" className={`nav-btn ${tab === 'clipboard' ? 'active' : ''}`} onClick={() => { setTab('clipboard'); setRailOpen(false); }}>
+            <div className="nav-btn-left"><Clipboard size={16} /><span>Clipboard</span></div>
+            {(status.clipboardHistory?.length || 0) > 0 && <span className="count-badge">{status.clipboardHistory?.length}</span>}
+          </button>
           <button type="button" className={`nav-btn ${tab === 'folders' ? 'active' : ''}`} onClick={() => { setTab('folders'); setRailOpen(false); }}>
             <div className="nav-btn-left"><FolderOpen size={16} /><span>Shared Folders</span></div>
             {status.spaces.length > 0 && <span className="count-badge">{status.spaces.length}</span>}
@@ -452,7 +486,7 @@ export default function App() {
               <ShieldAlert size={13} /> Allow on Wi-Fi
             </button>
           )}
-          <button type="button" className="btn primary" style={{ width: '100%', height: 40 }} onClick={handleOpenPair}>
+          <button type="button" className="btn primary" style={{ width: '100%', height: 40 }} onClick={() => handleOpenPair(pairMode)}>
             <Plus size={16} /> Pair Device
           </button>
         </div>
@@ -477,9 +511,9 @@ export default function App() {
             <Menu size={17} />
           </button>
           <span style={{ fontWeight: 800, fontSize: '0.96rem' }}>
-            {tab === 'devices' ? 'Devices' : tab === 'transfers' ? 'Transfers' : 'Shared Folders'}
+            {tab === 'devices' ? 'Devices' : tab === 'transfers' ? 'Transfers' : tab === 'clipboard' ? 'Clipboard' : 'Shared Folders'}
           </span>
-          <button type="button" className="btn sm primary" onClick={handleOpenPair}>
+          <button type="button" className="btn sm primary" onClick={() => handleOpenPair(pairMode)}>
             <Plus size={14} /> Pair
           </button>
         </header>
@@ -489,11 +523,19 @@ export default function App() {
             <DevicesView
               devices={status.devices}
               spaces={status.spaces}
+              pendingOfferCounts={status.pendingOfferCounts}
               isHostPc={status.isHostPc}
-              onPairDevice={handleOpenPair}
+              onPairDevice={() => handleOpenPair(pairMode)}
               onSendFiles={handleSendFiles}
-              onOpenPermissions={(d) => setPermDevice(d)}
-              onOpenClipboard={(d) => { setClipDraft(status.clipboard || ''); setClipDevice(d); }}
+              onOpenPermissions={(d) => { setRenameDraft(d.name); setPermDevice(d); }}
+              onOpenClipboard={async (d) => {
+                if (!d.allowClipboard) {
+                  await api.updateDevice(d.id, { allowClipboard: true });
+                  await refreshStatus();
+                  showToast(`Clipboard enabled for ${d.name}`);
+                }
+                setTab('clipboard');
+              }}
               onRemoveDevice={async (d) => {
                 await api.removeDevice(d.id);
                 refreshStatus();
@@ -509,6 +551,44 @@ export default function App() {
               receivedDir={status.receivedDir}
               onOpenReceived={(p) => api.openReceivedFolder(p)}
               onClearDone={() => setTransfers([])}
+              onClearHistory={async () => {
+                await api.clearTransfers();
+                lastTransferTopIdRef.current = null;
+                refreshStatus();
+                showToast('Transfer history cleared');
+              }}
+            />
+          )}
+
+          {tab === 'clipboard' && (
+            <ClipboardView
+              draft={clipDraft}
+              onDraftChange={setClipDraft}
+              history={status.clipboardHistory || []}
+              devices={status.devices}
+              onSend={async (text) => {
+                const r = await api.sendClipboard(text);
+                if (r.data.ok) {
+                  if (typeof r.data.clipboardSeq === 'number') lastClipSeqRef.current = r.data.clipboardSeq;
+                  await refreshStatus();
+                  showToast('Sent to synced devices');
+                }
+              }}
+              onCopy={(text) => {
+                navigator.clipboard?.writeText(text).catch(() => {});
+                showToast('Copied to PC clipboard');
+              }}
+              onClear={async () => {
+                await api.clearClipboard();
+                setClipDraft('');
+                await refreshStatus();
+                showToast('Clipboard history cleared');
+              }}
+              onToggleDeviceClipboard={async (dev) => {
+                await api.updateDevice(dev.id, { allowClipboard: !dev.allowClipboard });
+                await refreshStatus();
+                showToast(`Clipboard ${!dev.allowClipboard ? 'enabled' : 'disabled'} for ${dev.name}`);
+              }}
             />
           )}
 
@@ -536,54 +616,112 @@ export default function App() {
       {/* Unified 1-Step Pair Device Dialog */}
       <NativeDialog open={pairOpen} title="Pair a Device" onClose={() => setPairOpen(false)}>
         <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 14, textAlign: 'center' }}>
+          <div className="segmented-pair" role="tablist" aria-label="Connection mode">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={pairMode === 'anywhere'}
+              className={pairMode === 'anywhere' ? 'active' : ''}
+              onClick={() => setPairMode('anywhere')}
+            >
+              Any Network
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={pairMode === 'lan'}
+              className={pairMode === 'lan' ? 'active' : ''}
+              onClick={() => setPairMode('lan')}
+            >
+              Same Wi-Fi (Offline)
+            </button>
+          </div>
+
           {pairBusy ? (
             <div style={{ padding: '44px 0', color: 'var(--text-secondary)', fontSize: '0.86rem' }}>
               Preparing pairing code…
             </div>
           ) : pairSession ? (
-            <>
-              <img
-                src={apiUrl(`/api/qr.svg?mode=pair&c=${encodeURIComponent(pairSession.code)}`)}
-                alt="Scan QR code to pair device"
-                width={188}
-                height={188}
-                style={{ borderRadius: 14, border: '1px solid var(--border)', background: '#fff', padding: 8 }}
-              />
-              <div>
-                <div className="pair-code-digits">{formatSixDigitCode(pairSession.code)}</div>
-                <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginTop: 4 }}>
-                  Scan with your camera, or open <strong style={{ color: 'var(--text-primary)' }}>redlineseal.com/blueink</strong>
+            pairMode === 'anywhere' ? (
+              <>
+                <img
+                  src={apiUrl(`/api/qr.svg?mode=pair&c=${encodeURIComponent(pairSession.code)}`)}
+                  alt="Scan QR code to pair device"
+                  width={188}
+                  height={188}
+                  style={{ borderRadius: 14, border: '1px solid var(--border)', background: '#fff', padding: 8 }}
+                />
+                <div>
+                  <div className="pair-code-digits">{formatSixDigitCode(pairSession.code)}</div>
+                  <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginTop: 4 }}>
+                    Scan with your camera, or open <strong style={{ color: 'var(--text-primary)' }}>redlineseal.com/blueink</strong>
+                  </div>
                 </div>
-              </div>
 
-              <div style={{ display: 'flex', gap: 8, width: '100%' }}>
-                <button
-                  type="button"
-                  className="btn"
-                  style={{ flex: 1 }}
-                  onClick={() => {
-                    navigator.clipboard?.writeText(pairSession.connectUrl).catch(() => {});
-                    setCopiedLink(true);
-                    setTimeout(() => setCopiedLink(false), 1500);
-                    showToast('Link copied');
-                  }}
-                >
-                  {copiedLink ? <Check size={14} /> : <Copy size={14} />} {copiedLink ? 'Copied' : 'Copy Link'}
-                </button>
-                <button type="button" className="btn" onClick={handleOpenPair}>
-                  <RefreshCw size={14} /> New Code
-                </button>
-              </div>
+                <div style={{ display: 'flex', gap: 8, width: '100%' }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ flex: 1 }}
+                    onClick={() => {
+                      navigator.clipboard?.writeText(pairSession.connectUrl).catch(() => {});
+                      setCopiedLink(true);
+                      setTimeout(() => setCopiedLink(false), 1500);
+                      showToast('Link copied');
+                    }}
+                  >
+                    {copiedLink ? <Check size={14} /> : <Copy size={14} />} {copiedLink ? 'Copied' : 'Copy Link'}
+                  </button>
+                  <button type="button" className="btn" onClick={() => handleOpenPair('anywhere')}>
+                    <RefreshCw size={14} /> New Code
+                  </button>
+                </div>
 
-              <div className="pair-status-row">
-                <span className={`status-dot ${pairSession.connected ? 'ok' : 'warn'}`} />
-                <span>
-                  {pairSession.connected
-                    ? 'Waiting for device to connect…'
-                    : 'Direct link unavailable right now — check your internet connection'}
-                </span>
-              </div>
-            </>
+                <div className="pair-status-row">
+                  <span className={`status-dot ${pairSession.connected ? 'ok' : 'warn'}`} />
+                  <span>
+                    {pairSession.connected
+                      ? 'Waiting for device to connect…'
+                      : 'Direct link unavailable — switch to Same Wi-Fi or check internet'}
+                  </span>
+                </div>
+              </>
+            ) : (
+              <>
+                <img
+                  src={apiUrl(`/api/qr.svg?mode=lan&c=${encodeURIComponent(pairSession.code)}`)}
+                  alt="Scan QR code over local Wi-Fi"
+                  width={188}
+                  height={188}
+                  style={{ borderRadius: 14, border: '1px solid var(--border)', background: '#fff', padding: 8 }}
+                />
+                <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                    Connect on the same Wi-Fi network without internet:
+                  </div>
+                  <div className="pair-lan-box">{pairSession.lanUrl}</div>
+                  <div className="pair-code-digits" style={{ fontSize: '1.5rem' }}>{formatSixDigitCode(pairSession.code)}</div>
+                </div>
+                <div style={{ display: 'flex', gap: 8, width: '100%' }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ flex: 1 }}
+                    onClick={() => {
+                      navigator.clipboard?.writeText(pairSession.lanUrl).catch(() => {});
+                      setCopiedLink(true);
+                      setTimeout(() => setCopiedLink(false), 1500);
+                      showToast('Wi-Fi address copied');
+                    }}
+                  >
+                    {copiedLink ? <Check size={14} /> : <Copy size={14} />} {copiedLink ? 'Copied' : 'Copy Address'}
+                  </button>
+                  <button type="button" className="btn" onClick={() => handleOpenPair('lan')}>
+                    <RefreshCw size={14} /> New Code
+                  </button>
+                </div>
+              </>
+            )
           ) : null}
         </div>
       </NativeDialog>
@@ -621,11 +759,41 @@ export default function App() {
       {/* Per-Device Permissions Dialog */}
       <NativeDialog
         open={Boolean(permDevice)}
-        title={permDevice ? `${permDevice.name} Permissions` : 'Permissions'}
+        title={permDevice ? `${permDevice.name} Settings` : 'Device Settings'}
         onClose={() => setPermDevice(null)}
       >
         {permDevice && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <form
+              className="form-field"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const clean = renameDraft.trim();
+                if (!clean) return;
+                const r = await api.updateDevice(permDevice.id, { name: clean });
+                if (r.data.ok && r.data.device) {
+                  setPermDevice(r.data.device);
+                  refreshStatus();
+                  showToast('Device renamed');
+                }
+              }}
+            >
+              <label htmlFor="dev-rename">Device name</label>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <input
+                  id="dev-rename"
+                  className="text-input"
+                  value={renameDraft}
+                  onChange={(e) => setRenameDraft(e.target.value)}
+                  maxLength={64}
+                  placeholder="e.g. My Phone"
+                />
+                <button type="submit" className="btn" disabled={!renameDraft.trim() || renameDraft.trim() === permDevice.name}>
+                  Save
+                </button>
+              </div>
+            </form>
+
             <div className="perm-row">
               <div>
                 <div style={{ fontWeight: 700, fontSize: '0.88rem' }}>Clipboard sync</div>
@@ -679,43 +847,6 @@ export default function App() {
             </div>
           </div>
         )}
-      </NativeDialog>
-
-      {/* Clipboard Dialog */}
-      <NativeDialog
-        open={Boolean(clipDevice)}
-        title={clipDevice ? `Clipboard · ${clipDevice.name}` : 'Clipboard'}
-        onClose={() => setClipDevice(null)}
-      >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <textarea
-            className="textarea-input"
-            rows={4}
-            placeholder="Paste text or a link to send…"
-            value={clipDraft}
-            onChange={(e) => setClipDraft(e.target.value)}
-          />
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-            <button
-              type="button"
-              className="btn"
-              onClick={() => { navigator.clipboard?.writeText(clipDraft).catch(() => {}); showToast('Copied'); }}
-            >
-              <Copy size={14} /> Copy
-            </button>
-            <button
-              type="button"
-              className="btn primary"
-              onClick={async () => {
-                await api.sendClipboard(clipDraft);
-                setClipDevice(null);
-                showToast('Sent to clipboard');
-              }}
-            >
-              <Send size={14} /> Send
-            </button>
-          </div>
-        </div>
       </NativeDialog>
 
       {/* Share a Folder Dialog */}

@@ -1,4 +1,5 @@
 import type {
+  ClipboardEntry,
   DaemonStatus,
   FileEntry,
   NetworkAdapter,
@@ -225,10 +226,14 @@ export const api = {
   deleteShareLink: (code: string) =>
     reqJson<{ ok: boolean }>(`/api/share-links/${encodeURIComponent(code)}`, { method: 'DELETE' }),
   sendClipboard: (text: string) =>
-    reqJson<{ ok: boolean; clipboard: string }>('/api/clipboard', {
+    reqJson<{ ok: boolean; clipboard: string; clipboardSeq?: number; clipboardHistory?: ClipboardEntry[] }>('/api/clipboard', {
       method: 'POST',
       body: JSON.stringify({ text }),
     }),
+  clearClipboard: () =>
+    reqJson<{ ok: boolean }>('/api/clipboard', { method: 'DELETE' }),
+  clearTransfers: () =>
+    reqJson<{ ok: boolean }>('/api/transfers', { method: 'DELETE' }),
   getManifest: (space: string, relPath: string) =>
     reqJson<{ root_blake3_hex?: string; total_bytes?: number; blake3?: string; file_blake3?: string }>(
       `/api/manifest?space=${encodeURIComponent(space)}&path=${encodeURIComponent(relPath)}`
