@@ -101,12 +101,12 @@ if (!manifest.includes('BlueInkTransferService')) {
 
 fs.writeFileSync(manifestPath, manifest, 'utf8');
 
-// Patch build.gradle.kts: compileSdk/targetSdk 35, minSdk 24, DocumentFile dep, env-driven release signing
+// Patch build.gradle.kts: compileSdk >= 36 (required by tauri-android/plugins), targetSdk 35, minSdk 24, DocumentFile dep, env-driven release signing
 const gradlePath = path.join(tauriDir, 'gen/android/app/build.gradle.kts');
 let gradle = fs.readFileSync(gradlePath, 'utf8');
 
 gradle = gradle
-  .replace(/compileSdk\s*=\s*\d+/, 'compileSdk = 35')
+  .replace(/compileSdk\s*=\s*(\d+)/, (_, n) => `compileSdk = ${Math.max(36, Number(n))}`)
   .replace(/targetSdk\s*=\s*\d+/, 'targetSdk = 35')
   .replace(/minSdk\s*=\s*\d+/, 'minSdk = 24');
 
