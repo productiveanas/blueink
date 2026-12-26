@@ -25,13 +25,21 @@ declare global {
     };
     BlueInkAndroid?: {
       isAndroidApp: () => boolean;
+      getDeviceName?: () => string;
+      getAppVersion?: () => string;
       pickFolderAndSend: (deviceId: string) => void;
+      pickFolderAndPush?: (targetJson: string) => void;
       takePendingSharedItems: () => string;
       startTransferForeground: (title: string, body: string) => void;
       updateTransferForeground: (title: string, body: string, progress: number) => void;
       stopTransferForeground: () => void;
+      saveToPublicDownloads?: (sourcePath: string, fileName: string, mime: string) => string;
+      saveBase64ToDownloads?: (fileName: string, mime: string, dataB64: string) => string;
+      openSavedFile?: (uriOrPath: string, mime: string) => boolean;
+      downloadAndInstallUpdate?: (apkUrl: string, expectedSha256: string, version: string) => void;
       openExternalUrl: (url: string) => boolean;
     };
+    __blueinkHandleBack?: () => boolean;
   }
 }
 
@@ -387,6 +395,16 @@ export const api = {
     reqJson<{ ok: boolean; status: string; lanUrl?: string }>(
       `/api/peers/poll?lanUrl=${encodeURIComponent(lanUrl)}&reqId=${encodeURIComponent(reqId)}`
     ),
+  mobileRenameSelf: (name: string) =>
+    reqJson<{ ok: boolean; deviceName: string }>('/api/mobile/rename-self', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    }),
+  mobileConnectLan: (payload: { lanUrl: string; pin?: string; deviceName?: string }) =>
+    reqJson<{ ok: boolean; reqId?: string; status?: string; error?: string }>('/api/mobile/connect-lan', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   getManifest: (space: string, relPath: string) =>
     reqJson<{ root_blake3_hex?: string; total_bytes?: number; blake3?: string; file_blake3?: string }>(
       `/api/manifest?space=${encodeURIComponent(space)}&path=${encodeURIComponent(relPath)}`

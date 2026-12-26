@@ -1,8 +1,9 @@
 import { ArrowDownLeft, ArrowUpRight, FolderOpen, Inbox, Pause, Play, Trash2, X } from 'lucide-react';
-import type { TransferBatch, TransferRecord } from '../types';
+import type { ActiveTransfer, TransferBatch, TransferRecord } from '../types';
 import { formatBytes, formatRelativeTime } from '../utils/format';
 
 interface TransferViewProps {
+  activeTransfers?: ActiveTransfer[];
   batches: TransferBatch[];
   history: TransferRecord[];
   receivedDir: string | null;
@@ -23,6 +24,7 @@ function formatEta(remainingBytes: number, speedBps: number): string {
 }
 
 export function TransferView({
+  activeTransfers = [],
   batches,
   history,
   receivedDir,
@@ -32,7 +34,7 @@ export function TransferView({
   onClearDone,
   onClearHistory,
 }: TransferViewProps) {
-  const hasAny = batches.length > 0 || history.length > 0;
+  const hasAny = activeTransfers.length > 0 || batches.length > 0 || history.length > 0;
 
   return (
     <div className="devices-stack">
@@ -59,6 +61,61 @@ export function TransferView({
           </button>
         </div>
       </div>
+
+      {activeTransfers.map((tx) => {
+        const isRx = tx.direction === 'incoming';
+        const pct = tx.totalBytes > 0 ? Math.min(100, Math.round((tx.bytesDone / tx.totalBytes) * 100)) : 0;
+        const eta = tx.totalBytes > tx.bytesDone ? formatEta(tx.totalBytes - tx.bytesDone, tx.speedBps) : '';
+        const transportLabel =
+          tx.transport === 'lan_turbo'
+            ? 'LAN Turbo'
+            : tx.transport === 'p2p'
+            ? 'Direct P2P'
+            : tx.transport === 'drop_box'
+            ? 'Drop Box'
+            : tx.transport === 'relay'
+            ? 'Encrypted Relay'
+            : 'Direct';
+        return (
+          <div key={tx.id} className="panel-card transfer-live-card">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                <div className={`transfer-dir-icon ${isRx ? 'rx' : 'tx'}`}>
+                  {isRx ? <ArrowDownLeft size={16} /> : <ArrowUpRight size={16} />}
+                </div>
+                <div style={{ minWidth: 0 }}>
+                  <strong style={{ fontSize: '0.9rem', display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {isRx ? 'Receiving' : 'Sending'} {tx.fileName}
+                  </strong>
+                  <div className="transfer-meta tabular">
+                    <span>{isRx ? 'From' : 'To'} {tx.deviceName}</span>
+                    <span className="dot-sep">·</span>
+                    <span>{transportLabel}</span>
+                    <span className="dot-sep">·</span>
+                    <span>{formatBytes(tx.bytesDone)}{tx.totalBytes > 0 ? ` / ${formatBytes(tx.totalBytes)}` : ''}</span>
+                    {tx.speedBps > 0 && (
+                      <>
+                        <span className="dot-sep">·</span>
+                        <span>{formatBytes(tx.speedBps)}/s</span>
+                      </>
+                    )}
+                    {eta && (
+                      <>
+                        <span className="dot-sep">·</span>
+                        <span>{eta}</span>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+              <span className="status-pill accent tabular">{pct}%</span>
+            </div>
+            <div className="progress-track">
+              <div className="progress-fill" style={{ width: `${pct}%` }} />
+            </div>
+          </div>
+        );
+      })}
 
       {batches.map((batch) => {
         const total = batch.items.reduce((s, i) => s + i.sizeBytes, 0);

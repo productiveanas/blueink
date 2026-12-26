@@ -4,7 +4,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+pub const STREAM_CHUNK_BYTES: usize = 1024 * 1024; // 1 MiB for LAN/USB-tether Turbo throughput
 
 pub struct HttpHead {
     pub method: String,
@@ -17,6 +17,12 @@ pub struct HttpHead {
 impl HttpHead {
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.get(&name.to_ascii_lowercase()).map(|s| s.as_str())
+    }
+
+    pub fn is_chunked(&self) -> bool {
+        self.header("transfer-encoding")
+            .map(|v| v.to_ascii_lowercase().contains("chunked"))
+            .unwrap_or(false)
     }
 }
 
@@ -68,16 +74,60 @@ pub fn read_http_head<R: Read>(stream: &mut R) -> Option<HttpHead> {
     })
 }
 
-/// Streams a request body directly from the socket to disk in 64 KiB chunks while computing
-/// BLAKE3 on the fly. Uses constant memory regardless of upload size, then atomically renames.
-pub fn stream_body_to_file<R: Read>(
+/// Helper that reads either from a pre-buffered slice first, then the underlying socket.
+struct PrefixedReader<'a, R: Read> {
+    prefix: &'a [u8],
+    pos: usize,
+    inner: &'a mut R,
+}
+
+impl<'a, R: Read> Read for PrefixedReader<'a, R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.pos < self.prefix.len() {
+            let take = (self.prefix.len() - self.pos).min(out.len());
+            out[..take].copy_from_slice(&self.prefix[self.pos..self.pos + take]);
+            self.pos += take;
+            return Ok(take);
+        }
+        self.inner.read(out)
+    }
+}
+
+fn read_crlf_line<R: Read>(reader: &mut R) -> Result<String, String> {
+    let mut line = Vec::with_capacity(64);
+    let mut b = [0u8; 1];
+    loop {
+        if line.len() > 8192 {
+            return Err("Chunk header line too long".into());
+        }
+        match reader.read(&mut b) {
+            Ok(0) => return Err("Unexpected EOF reading chunked body".into()),
+            Ok(_) => {
+                if b[0] == b'\n' {
+                    break;
+                }
+                if b[0] != b'\r' {
+                    line.push(b[0]);
+                }
+            }
+            Err(e) => return Err(format!("read failed: {}", e)),
+        }
+    }
+    Ok(String::from_utf8_lossy(&line).to_string())
+}
+
+/// Streams a request body directly from the socket to disk in 1 MiB chunks while computing
+/// BLAKE3 on the fly. Properly supports both `Content-Length` AND `Transfer-Encoding: chunked`
+/// (fixes 0-byte chunked uploads from Android `HttpURLConnection`).
+pub fn stream_body_to_file_with_progress<R: Read, F: FnMut(u64)>(
     stream: &mut R,
-    initial_body: &[u8],
-    content_length: u64,
+    head: &HttpHead,
     dest_path: &Path,
     max_bytes: u64,
+    mut on_progress: F,
 ) -> Result<(u64, String), String> {
-    if content_length > max_bytes {
+    let is_chunked = head.is_chunked();
+    if !is_chunked && head.content_length > max_bytes {
         return Err(format!(
             "Upload exceeds limit of {} MiB",
             max_bytes / (1024 * 1024)
@@ -92,38 +142,103 @@ pub fn stream_body_to_file<R: Read>(
     let mut file = File::create(&tmp_path).map_err(|e| format!("create temp file failed: {}", e))?;
     let mut hasher = blake3::Hasher::new();
     let mut written: u64 = 0;
-
-    let first_take = (initial_body.len() as u64).min(content_length) as usize;
-    if first_take > 0 {
-        let slice = &initial_body[..first_take];
-        if let Err(e) = file.write_all(slice) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("write failed: {}", e));
-        }
-        hasher.update(slice);
-        written += first_take as u64;
-    }
-
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-    while written < content_length {
-        let want = (content_length - written).min(buf.len() as u64) as usize;
-        let n = match stream.read(&mut buf[..want]) {
-            Ok(0) => {
-                let _ = fs::remove_file(&tmp_path);
-                return Err("Client closed connection before upload completed".into());
-            }
-            Ok(n) => n,
-            Err(e) => {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!("read failed: {}", e));
-            }
+
+    if is_chunked {
+        let mut reader = PrefixedReader {
+            prefix: &head.initial_body,
+            pos: 0,
+            inner: stream,
         };
-        if let Err(e) = file.write_all(&buf[..n]) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("write failed: {}", e));
+        loop {
+            let size_line = match read_crlf_line(&mut reader) {
+                Ok(l) => l,
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+            };
+            let hex_part = size_line.split(';').next().unwrap_or("").trim();
+            let chunk_len = match usize::from_str_radix(hex_part, 16) {
+                Ok(n) => n,
+                Err(_) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err("Malformed chunk size in upload".into());
+                }
+            };
+            if chunk_len == 0 {
+                // Consume trailing CRLF after terminating 0-chunk
+                let _ = read_crlf_line(&mut reader);
+                break;
+            }
+            if written.saturating_add(chunk_len as u64) > max_bytes {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "Upload exceeds limit of {} MiB",
+                    max_bytes / (1024 * 1024)
+                ));
+            }
+            let mut rem = chunk_len;
+            while rem > 0 {
+                let want = rem.min(buf.len());
+                let n = match reader.read(&mut buf[..want]) {
+                    Ok(0) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err("Client closed connection mid-chunk".into());
+                    }
+                    Ok(n) => n,
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(format!("read failed: {}", e));
+                    }
+                };
+                if let Err(e) = file.write_all(&buf[..n]) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(format!("write failed: {}", e));
+                }
+                hasher.update(&buf[..n]);
+                written += n as u64;
+                rem -= n;
+                on_progress(written);
+            }
+            // Consume CRLF ending this chunk
+            let _ = read_crlf_line(&mut reader);
         }
-        hasher.update(&buf[..n]);
-        written += n as u64;
+    } else {
+        let content_length = head.content_length;
+        let first_take = (head.initial_body.len() as u64).min(content_length) as usize;
+        if first_take > 0 {
+            let slice = &head.initial_body[..first_take];
+            if let Err(e) = file.write_all(slice) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("write failed: {}", e));
+            }
+            hasher.update(slice);
+            written += first_take as u64;
+            on_progress(written);
+        }
+
+        while written < content_length {
+            let want = (content_length - written).min(buf.len() as u64) as usize;
+            let n = match stream.read(&mut buf[..want]) {
+                Ok(0) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err("Client closed connection before upload completed".into());
+                }
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(format!("read failed: {}", e));
+                }
+            };
+            if let Err(e) = file.write_all(&buf[..n]) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("write failed: {}", e));
+            }
+            hasher.update(&buf[..n]);
+            written += n as u64;
+            on_progress(written);
+        }
     }
 
     if let Err(e) = file.sync_data() {
@@ -132,12 +247,32 @@ pub fn stream_body_to_file<R: Read>(
     }
     drop(file);
 
+    let _ = fs::remove_file(dest_path);
     if let Err(e) = fs::rename(&tmp_path, dest_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("atomic rename failed: {}", e));
     }
 
     Ok((written, hasher.finalize().to_hex().to_string()))
+}
+
+/// Streams a request body directly from the socket to disk in 1 MiB chunks while computing
+/// BLAKE3 on the fly. Uses constant memory regardless of upload size, then atomically renames.
+pub fn stream_body_to_file<R: Read>(
+    stream: &mut R,
+    initial_body: &[u8],
+    content_length: u64,
+    dest_path: &Path,
+    max_bytes: u64,
+) -> Result<(u64, String), String> {
+    let head = HttpHead {
+        method: String::new(),
+        full_path: String::new(),
+        headers: HashMap::new(),
+        initial_body: initial_body.to_vec(),
+        content_length,
+    };
+    stream_body_to_file_with_progress(stream, &head, dest_path, max_bytes, |_| {})
 }
 
 /// Parses HTTP `Range: bytes=start-end` into inclusive `(start, end)` bounds.
@@ -200,13 +335,15 @@ pub fn write_http_bytes<W: Write>(
     let _ = stream.flush();
 }
 
-/// Streams a file from disk in 64 KiB chunks with HTTP `Range` (`206 Partial Content`) support.
-pub fn stream_file_response<W: Write>(
+/// Streams a file from disk in 1 MiB chunks with HTTP `Range` (`206 Partial Content`) support
+/// and invokes `on_progress(bytes_sent)` as chunks flush.
+pub fn stream_file_response_with_progress<W: Write, F: FnMut(u64, u64)>(
     stream: &mut W,
     file_path: &Path,
     content_type: &str,
     range_hdr: Option<&str>,
     extra_headers: &str,
+    mut on_progress: F,
 ) -> io::Result<()> {
     let mut file = File::open(file_path)?;
     let total_len = file.metadata()?.len();
@@ -240,6 +377,7 @@ pub fn stream_file_response<W: Write>(
     if content_len > 0 {
         file.seek(SeekFrom::Start(start))?;
         let mut remaining = content_len;
+        let mut sent: u64 = 0;
         let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
         while remaining > 0 {
             let want = remaining.min(buf.len() as u64) as usize;
@@ -249,8 +387,21 @@ pub fn stream_file_response<W: Write>(
             }
             stream.write_all(&buf[..n])?;
             remaining -= n as u64;
+            sent += n as u64;
+            on_progress(start + sent, total_len);
         }
     }
     stream.flush()?;
     Ok(())
+}
+
+/// Streams a file from disk in 1 MiB chunks with HTTP `Range` (`206 Partial Content`) support.
+pub fn stream_file_response<W: Write>(
+    stream: &mut W,
+    file_path: &Path,
+    content_type: &str,
+    range_hdr: Option<&str>,
+    extra_headers: &str,
+) -> io::Result<()> {
+    stream_file_response_with_progress(stream, file_path, content_type, range_hdr, extra_headers, |_, _| {})
 }

@@ -2,6 +2,22 @@
 
 All notable changes to BlueInk follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.0.1] - 2026-12-26
+### Added
+- **Dedicated Mobile-First Android App UI (`MobileApp.tsx`):** Replaced the desktop sidebar layout on Android with a clean edge-to-edge 4-tab mobile experience (**Connect**, **Send**, **Folders**, **Clipboard**) with safe-area insets, `overscroll-behavior-y: contain`, real prettified phone model name, nearby Wi-Fi PC auto-discovery (connecting cleanly via local Rust proxy so Android 15 never blocks cleartext LAN traffic), **Scan QR Code** camera sheet (`BarcodeDetector` + `jsQR` pure-JS fallback), 6-digit code entry, Near-Field Sound listen, secondary **Receive on This Phone (Host Mode)** sheet, and public **`Downloads/BlueInk`** saving (`MediaStore`) with 1-tap **Open**.
+- **True BlueInk Adaptive Droplet Icon:** Replaced all generated Tauri placeholder mipmap icons with BlueInk's `#2563EB → #4F46E5` gradient droplet adaptive icon (plus monochrome Android 13+ themed icon and all `mdpi`–`xxxhdpi` PNGs).
+- **In-App Android Self-Updater (SHA-256 Verified):** Checks GitHub Releases `latest` + `SHA256SUMS.txt` on launch and in Settings, downloads `.apk` to `cacheDir/updates/`, strictly verifies SHA-256 before launching Android's native 1-tap `FileProvider` in-place installer (preserving paired devices via our persistent release keystore).
+- **WebView Camera/Mic Permissions & Native Back Gesture:** Delegating `WebChromeClient` grants `CAMERA` / `RECORD_AUDIO` without breaking `<input type="file">`, and `OnBackPressedCallback` closes sheets/dialogs or returns to **Connect** tab before minimizing.
+- **Hyper-Speed Transport Upgrades:**
+  - `1 MiB` streaming buffers + `TCP_NODELAY` + 4-stream parallel **Direct LAN / USB-Tether Turbo** (`POST /api/turbo/chunk`), prioritizing USB-tether interfaces (`rndis`/`usb0`/`ncm`).
+  - **Bidirectional Multi-Channel WebRTC P2P:** Up to 4 parallel DataChannels, negotiated `256 KB` SCTP chunks (fallback `64 KB`), double-buffered read-ahead, and PC → Phone/Web pulls (`rtc_pull_offer` / `rtc_pull_file` / `rtc_pull_clip_image`).
+  - **Zero-CPU Smart Folder ZIP:** Automatically uses `CompressionMethod::Stored` for pre-compressed media/archives (`.mp4`, `.mov`, `.jpg`, `.png`, `.webp`, `.heic`, `.mp3`, `.zip`, `.pdf`, `.apk`, `.dmg`) and fast deflate (level 1) only for compressible files.
+  - **Persistent HTTP/1.1 Keep-Alive TLS Relay Pool:** Reuses cached `rustls` config + pooled Keep-Alive connections, eliminates the `150 ms` sleep during active transfers, and pipelines 4 chunks in flight on the relay fallback path.
+- **Live Incoming & Outgoing Progress Everywhere + Refresh-Safe OPFS Transfers:** Live `active_transfers` map in `/api/status` (`600 ms` active polling), live transfer cards (`%`, `MB/s`, ETA, transport pill) in `TransferView` and sidebar/mobile live strip, Browser-Host OPFS streaming (zero RAM array OOMs) with live progress, `beforeunload` + `overscroll-behavior-y: contain` guards, and `sessionStorage` + OPFS `.part` refresh-resume banner.
+
+### Fixed
+- **0-Byte Android Folder Sends:** Fixed `stream_io.rs` to decode `Transfer-Encoding: chunked` cleanly and updated `MainActivity.kt` to use `setFixedLengthStreamingMode(fileLen)` with exact `Content-Length` and nested `relPath`.
+
 ## [2.0.0] - 2026-12-26
 ### Added
 - **Native Signed Android App (`BlueInk_2.0.0_android-arm64.apk`):** Tauri v2 Mobile build with clean desktop/mobile Rust gating, pure-Rust `rustls` (`ring` + `webpki-roots`), `network_security_config.xml` enforcing HTTPS for internet traffic while permitting cleartext HTTP for `127.0.0.1` / `localhost` / `*.local`, `ACTION_OPEN_DOCUMENT_TREE` native folder picker preserving nested subfolders via `ContentResolver.openInputStream`, `BlueInkTransferService` (`FOREGROUND_SERVICE_DATA_SYNC` + `PARTIAL_WAKE_LOCK` + progress notifications), `ACTION_SEND` / `ACTION_SEND_MULTIPLE` Share Sheet intake, and `WifiManager.MulticastLock` LAN auto-discovery.

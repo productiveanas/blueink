@@ -17,7 +17,7 @@
   </a>
   &nbsp;
   <a href="https://github.com/productiveanas/blueink/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v2.0.0-0F172A?style=for-the-badge" alt="Release v2.0.0" />
+    <img src="https://img.shields.io/badge/Release-v2.0.1-0F172A?style=for-the-badge" alt="Release v2.0.1" />
   </a>
   &nbsp;
   <a href="https://blueink.redlineseal.com">

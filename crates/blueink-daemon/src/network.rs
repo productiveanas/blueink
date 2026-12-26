@@ -64,6 +64,8 @@ fn is_usb_tether_name(name: &str) -> bool {
     [
         "rndis",
         "usb0",
+        "ncm",
+        "tether",
         "usbnet",
         "android",
         "apple mobile device ethernet",
@@ -126,10 +128,11 @@ pub fn score_adapter(name: &str, ip: Ipv4Addr) -> (bool, bool, i32) {
         priority += 10;
     }
 
-    if wifi {
+    // Prioritize USB-tether (rndis/usb0/ncm/tether) over Wi-Fi when plugged in for maximum throughput
+    if usb_tether {
+        priority += 45;
+    } else if wifi {
         priority += 30;
-    } else if usb_tether {
-        priority += 25;
     } else if name.to_ascii_lowercase().contains("ethernet") || name.to_ascii_lowercase().starts_with("eth") {
         priority += 20;
     }

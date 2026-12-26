@@ -22,6 +22,19 @@ export interface PairedDevice {
   online: boolean;
 }
 
+export interface ActiveTransfer {
+  id: string;
+  fileName: string;
+  direction: 'incoming' | 'outgoing' | string;
+  deviceName: string;
+  bytesDone: number;
+  totalBytes: number;
+  speedBps: number;
+  transport: string;
+  startedMs: number;
+  updatedMs: number;
+}
+
 export interface TransferRecord {
   id: string;
   direction: 'sent' | 'received';
@@ -172,6 +185,7 @@ export interface DaemonStatus {
   devices: PairedDevice[];
   pendingOfferCounts?: Record<string, number>;
   transfers: TransferRecord[];
+  activeTransfers?: ActiveTransfer[];
   receivedDir: string | null;
   peers?: DiscoveredPeer[];
   spaces: SharedSpace[];

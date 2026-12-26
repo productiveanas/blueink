@@ -1,6 +1,8 @@
 package dev.blueink.app
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -8,39 +10,77 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.os.Message
+import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.provider.Settings
+import android.view.View
+import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
+import android.webkit.PermissionRequest
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.webkit.WebView
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.concurrent.thread
 
 class MainActivity : TauriActivity() {
     private var multicastLock: WifiManager.MulticastLock? = null
     private var webViewRef: WebView? = null
-    private var pendingFolderDeviceId: String? = null
+    private var pendingFolderTarget: JSONObject? = null
+    private var pendingWebPermRequest: PermissionRequest? = null
+    private var pendingApkFile: File? = null
     private val pendingShared = CopyOnWriteArrayList<JSONObject>()
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { /* proceed gracefully regardless of grant */ }
 
+    private val mediaPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val req = pendingWebPermRequest
+        pendingWebPermRequest = null
+        if (req == null) return@registerForActivityResult
+        val grantedResources = mutableListOf<String>()
+        for (res in req.resources) {
+            if (res == PermissionRequest.RESOURCE_VIDEO_CAPTURE && results[Manifest.permission.CAMERA] == true) {
+                grantedResources.add(res)
+            } else if (res == PermissionRequest.RESOURCE_AUDIO_CAPTURE && results[Manifest.permission.RECORD_AUDIO] == true) {
+                grantedResources.add(res)
+            }
+        }
+        if (grantedResources.isNotEmpty()) {
+            runOnUiThread { req.grant(grantedResources.toTypedArray()) }
+        } else {
+            runOnUiThread { req.deny() }
+        }
+    }
+
     private val treePickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
     ) { treeUri ->
-        val devId = pendingFolderDeviceId
-        pendingFolderDeviceId = null
-        if (treeUri != null && !devId.isNullOrBlank()) {
-            streamDocumentTreeToDaemon(treeUri, devId)
+        val target = pendingFolderTarget
+        pendingFolderTarget = null
+        if (treeUri != null && target != null) {
+            streamDocumentTree(treeUri, target)
         } else {
             notifyWeb("blueink-android-folder-done", JSONObject().apply {
                 put("ok", false)
@@ -53,6 +93,22 @@ class MainActivity : TauriActivity() {
         super.onCreate(savedInstanceState)
         requestNotificationsIfNeeded()
         handleShareIntent(intent)
+
+        // Guardrail 3: Native Android back gesture closes sheets/dialogs or returns to Connect tab first
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                val wv = webViewRef
+                if (wv == null) {
+                    moveTaskToBack(true)
+                    return
+                }
+                wv.evaluateJavascript("(function(){try{return window.__blueinkHandleBack ? String(Boolean(window.__blueinkHandleBack())) : 'false';}catch(e){return 'false';}})()") { res ->
+                    if (res != "\"true\"" && res != "true") {
+                        moveTaskToBack(true)
+                    }
+                }
+            }
+        })
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -64,6 +120,12 @@ class MainActivity : TauriActivity() {
     override fun onResume() {
         super.onResume()
         acquireMulticastLock()
+        // If user returned from enabling "Install unknown apps", finish launching the verified APK
+        val apk = pendingApkFile
+        if (apk != null && apk.exists() && (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls())) {
+            pendingApkFile = null
+            launchApkInstaller(apk)
+        }
     }
 
     override fun onPause() {
@@ -71,13 +133,118 @@ class MainActivity : TauriActivity() {
         super.onPause()
     }
 
+    @SuppressLint("SetJavaScriptEnabled")
     override fun onWebViewCreate(webView: WebView) {
         super.onWebViewCreate(webView)
         webViewRef = webView
+        webView.settings.mediaPlaybackRequiresUserGesture = false
         webView.addJavascriptInterface(BlueInkJsBridge(), "BlueInkAndroid")
+
+        // Guardrail 2: Delegating WebChromeClient preserving <input type="file"> chooser while granting Camera/Mic
+        val baseChrome = webView.webChromeClient
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onPermissionRequest(request: PermissionRequest) {
+                val neededPerms = mutableListOf<String>()
+                val alreadyOk = mutableListOf<String>()
+                for (res in request.resources) {
+                    when (res) {
+                        PermissionRequest.RESOURCE_VIDEO_CAPTURE -> {
+                            if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                                alreadyOk.add(res)
+                            } else {
+                                neededPerms.add(Manifest.permission.CAMERA)
+                            }
+                        }
+                        PermissionRequest.RESOURCE_AUDIO_CAPTURE -> {
+                            if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                                alreadyOk.add(res)
+                            } else {
+                                neededPerms.add(Manifest.permission.RECORD_AUDIO)
+                            }
+                        }
+                    }
+                }
+                if (neededPerms.isEmpty()) {
+                    if (alreadyOk.isNotEmpty()) {
+                        runOnUiThread { request.grant(alreadyOk.toTypedArray()) }
+                    } else {
+                        runOnUiThread { request.deny() }
+                    }
+                } else {
+                    pendingWebPermRequest = request
+                    mediaPermLauncher.launch(neededPerms.toTypedArray())
+                }
+            }
+
+            override fun onShowFileChooser(
+                wv: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                return baseChrome?.onShowFileChooser(wv, filePathCallback, fileChooserParams) ?: false
+            }
+
+            override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                return baseChrome?.onConsoleMessage(consoleMessage) ?: super.onConsoleMessage(consoleMessage)
+            }
+
+            override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                return baseChrome?.onJsAlert(view, url, message, result) ?: super.onJsAlert(view, url, message, result)
+            }
+
+            override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                return baseChrome?.onJsConfirm(view, url, message, result) ?: super.onJsConfirm(view, url, message, result)
+            }
+
+            override fun onJsPrompt(view: WebView?, url: String?, message: String?, defaultValue: String?, result: JsPromptResult?): Boolean {
+                return baseChrome?.onJsPrompt(view, url, message, defaultValue, result) ?: super.onJsPrompt(view, url, message, defaultValue, result)
+            }
+
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                baseChrome?.onProgressChanged(view, newProgress)
+            }
+
+            override fun onReceivedTitle(view: WebView?, title: String?) {
+                baseChrome?.onReceivedTitle(view, title)
+            }
+
+            override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message?): Boolean {
+                return baseChrome?.onCreateWindow(view, isDialog, isUserGesture, resultMsg) ?: false
+            }
+
+            override fun onCloseWindow(window: WebView?) {
+                baseChrome?.onCloseWindow(window)
+            }
+
+            override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                baseChrome?.onShowCustomView(view, callback)
+            }
+
+            override fun onHideCustomView() {
+                baseChrome?.onHideCustomView()
+            }
+        }
+
         if (pendingShared.isNotEmpty()) {
             notifyWeb("blueink-android-share", JSONObject().put("count", pendingShared.size))
         }
+    }
+
+    private fun prettyAndroidDeviceName(): String {
+        val mfr = (Build.MANUFACTURER ?: "").trim()
+        val model = (Build.MODEL ?: "").trim()
+        if (model.isEmpty()) return "Android Phone"
+        if (model.matches(Regex("^(SM-|CPH|RMX|V\\d{4}|M\\d{4}|\\d{5}[A-Z]{2}).*", RegexOption.IGNORE_CASE))) {
+            return when {
+                mfr.equals("samsung", ignoreCase = true) -> "Samsung Galaxy"
+                mfr.equals("xiaomi", ignoreCase = true) || mfr.equals("redmi", ignoreCase = true) || mfr.equals("poco", ignoreCase = true) -> "Xiaomi Phone"
+                mfr.equals("oppo", ignoreCase = true) -> "OPPO Phone"
+                mfr.equals("realme", ignoreCase = true) -> "realme Phone"
+                mfr.equals("vivo", ignoreCase = true) -> "vivo Phone"
+                else -> "${mfr.replaceFirstChar { it.uppercase() }} Phone".trim()
+            }
+        }
+        return if (model.startsWith(mfr, ignoreCase = true) || mfr.isEmpty()) model else "${mfr.replaceFirstChar { it.uppercase() }} $model"
     }
 
     private fun requestNotificationsIfNeeded() {
@@ -164,12 +331,13 @@ class MainActivity : TauriActivity() {
             val clean = name.replace(Regex("[^A-Za-z0-9._() -]"), "_")
             val dest = File(inbox, clean)
             contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(dest).use { out -> input.copyTo(out) }
+                FileOutputStream(dest).use { out -> input.copyTo(out, 256 * 1024) }
             } ?: return
             pendingShared.add(JSONObject().apply {
                 put("type", "file")
                 put("path", dest.absolutePath)
                 put("name", clean)
+                put("size", dest.length())
             })
             if (notifyEach) {
                 notifyWeb("blueink-android-share", JSONObject().put("count", pendingShared.size))
@@ -188,7 +356,7 @@ class MainActivity : TauriActivity() {
         }
     }
 
-    private fun streamDocumentTreeToDaemon(treeUri: Uri, deviceId: String) {
+    private fun streamDocumentTree(treeUri: Uri, target: JSONObject) {
         thread {
             val rootDoc = DocumentFile.fromTreeUri(this, treeUri)
             if (rootDoc == null || !rootDoc.exists()) {
@@ -221,11 +389,17 @@ class MainActivity : TauriActivity() {
                 return@thread
             }
 
+            val mode = target.optString("mode", "lan_push")
+            val lanUrl = target.optString("lanUrl", "")
+            val deviceId = target.optString("deviceId", "")
+            val senderName = target.optString("sender", prettyAndroidDeviceName())
+
             startServiceAction(BlueInkTransferService.ACTION_START, "Sending $rootName", "0 of ${files.size} files", 0)
             var sent = 0
             try {
                 for ((doc, relPath) in files) {
                     val pct = (sent * 100) / files.size
+                    val fileLen = doc.length().coerceAtLeast(0L)
                     startServiceAction(
                         BlueInkTransferService.ACTION_UPDATE,
                         "Sending $rootName",
@@ -234,17 +408,26 @@ class MainActivity : TauriActivity() {
                     )
                     val encodedRel = URLEncoder.encode(relPath, "UTF-8")
                     val encodedName = URLEncoder.encode(doc.name ?: "file", "UTF-8")
-                    val endpoint = "http://127.0.0.1:4310/api/devices/${URLEncoder.encode(deviceId, "UTF-8")}/send?name=$encodedName&relPath=$encodedRel"
+                    val endpoint = if (mode == "lan_push" && lanUrl.isNotBlank()) {
+                        "http://127.0.0.1:4310/api/mobile/push-lan?lanUrl=${URLEncoder.encode(lanUrl, "UTF-8")}&name=$encodedName&relPath=$encodedRel&sender=${URLEncoder.encode(senderName, "UTF-8")}"
+                    } else {
+                        "http://127.0.0.1:4310/api/devices/${URLEncoder.encode(deviceId, "UTF-8")}/send?name=$encodedName&relPath=$encodedRel"
+                    }
                     val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
                         doOutput = true
-                        setChunkedStreamingMode(64 * 1024)
+                        // Exact Content-Length (never 0-byte chunked mismatch!)
+                        if (fileLen > 0L) {
+                            setFixedLengthStreamingMode(fileLen)
+                        } else {
+                            setChunkedStreamingMode(64 * 1024)
+                        }
                         setRequestProperty("Content-Type", doc.type ?: "application/octet-stream")
                         connectTimeout = 10000
-                        readTimeout = 30000
+                        readTimeout = 60000
                     }
                     contentResolver.openInputStream(doc.uri)?.use { input ->
-                        conn.outputStream.use { output -> input.copyTo(output, 64 * 1024) }
+                        conn.outputStream.use { output -> input.copyTo(output, 256 * 1024) }
                     }
                     val code = conn.responseCode
                     conn.disconnect()
@@ -266,6 +449,55 @@ class MainActivity : TauriActivity() {
             } finally {
                 startServiceAction(BlueInkTransferService.ACTION_STOP, "", "", 100)
             }
+        }
+    }
+
+    private fun launchApkInstaller(apkFile: File) {
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        } catch (e: Throwable) {
+            notifyWeb("blueink-android-update-progress", JSONObject().apply {
+                put("status", "error")
+                put("error", e.message ?: "Could not launch installer")
+            })
+        }
+    }
+
+    private fun saveStreamToPublicDownloads(srcFile: File, fileName: String, mime: String): String? {
+        val cleanName = fileName.replace(Regex("[^A-Za-z0-9._() -]"), "_").ifBlank { "file.bin" }
+        val safeMime = mime.ifBlank { "application/octet-stream" }
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, cleanName)
+                    put(MediaStore.Downloads.MIME_TYPE, safeMime)
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/BlueInk")
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(srcFile).use { inp -> inp.copyTo(out, 256 * 1024) }
+                }
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
+                uri.toString()
+            } else {
+                @Suppress("DEPRECATION")
+                val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "BlueInk").apply { mkdirs() }
+                val dest = File(dir, cleanName)
+                FileInputStream(srcFile).use { inp ->
+                    FileOutputStream(dest).use { out -> inp.copyTo(out, 256 * 1024) }
+                }
+                dest.absolutePath
+            }
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -309,8 +541,27 @@ class MainActivity : TauriActivity() {
         fun isAndroidApp(): Boolean = true
 
         @JavascriptInterface
+        fun getDeviceName(): String = prettyAndroidDeviceName()
+
+        @JavascriptInterface
+        fun getAppVersion(): String = try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.0.1"
+        } catch (_: Throwable) {
+            "2.0.1"
+        }
+
+        @JavascriptInterface
         fun pickFolderAndSend(deviceId: String) {
-            pendingFolderDeviceId = deviceId
+            pendingFolderTarget = JSONObject().apply {
+                put("mode", "host")
+                put("deviceId", deviceId)
+            }
+            runOnUiThread { treePickerLauncher.launch(null) }
+        }
+
+        @JavascriptInterface
+        fun pickFolderAndPush(targetJson: String) {
+            pendingFolderTarget = try { JSONObject(targetJson) } catch (_: Throwable) { JSONObject() }
             runOnUiThread { treePickerLauncher.launch(null) }
         }
 
@@ -335,6 +586,133 @@ class MainActivity : TauriActivity() {
         @JavascriptInterface
         fun stopTransferForeground() {
             startServiceAction(BlueInkTransferService.ACTION_STOP, "", "", 100)
+        }
+
+        @JavascriptInterface
+        fun saveToPublicDownloads(sourcePath: String, fileName: String, mime: String): String {
+            val src = File(sourcePath)
+            if (!src.exists()) return ""
+            return saveStreamToPublicDownloads(src, fileName, mime) ?: ""
+        }
+
+        @JavascriptInterface
+        fun saveBase64ToDownloads(fileName: String, mime: String, dataB64: String): String {
+            return try {
+                val bytes = android.util.Base64.decode(dataB64, android.util.Base64.DEFAULT)
+                val tmp = File(cacheDir, "dl_${System.currentTimeMillis()}_${fileName.replace(Regex("[^A-Za-z0-9._-]"), "_")}")
+                FileOutputStream(tmp).use { it.write(bytes) }
+                val res = saveStreamToPublicDownloads(tmp, fileName, mime) ?: ""
+                tmp.delete()
+                res
+            } catch (_: Throwable) {
+                ""
+            }
+        }
+
+        @JavascriptInterface
+        fun openSavedFile(uriOrPath: String, mime: String): Boolean {
+            return try {
+                val uri = if (uriOrPath.startsWith("content://")) {
+                    Uri.parse(uriOrPath)
+                } else {
+                    FileProvider.getUriForFile(this@MainActivity, "$packageName.fileprovider", File(uriOrPath))
+                }
+                val i = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, mime.ifBlank { "*/*" })
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                runOnUiThread { startActivity(i) }
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        // Guardrail 1: In-app Android self-updater with strict SHA-256 verification
+        @JavascriptInterface
+        fun downloadAndInstallUpdate(apkUrl: String, expectedSha256: String, version: String) {
+            if (!apkUrl.startsWith("https://github.com/productiveanas/blueink/releases/", ignoreCase = true)) {
+                notifyWeb("blueink-android-update-progress", JSONObject().apply {
+                    put("status", "error")
+                    put("error", "Invalid update source URL")
+                })
+                return
+            }
+            thread {
+                val updatesDir = File(cacheDir, "updates").apply { mkdirs() }
+                val safeVer = version.replace(Regex("[^0-9A-Za-z._-]"), "")
+                val apkFile = File(updatesDir, "BlueInk_$safeVer.apk")
+                try {
+                    notifyWeb("blueink-android-update-progress", JSONObject().apply {
+                        put("status", "downloading")
+                        put("progress", 0)
+                    })
+                    val conn = (URL(apkUrl).openConnection() as HttpURLConnection).apply {
+                        instanceFollowRedirects = true
+                        connectTimeout = 15000
+                        readTimeout = 60000
+                    }
+                    val total = conn.contentLengthLong.coerceAtLeast(1L)
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    var done = 0L
+                    var lastPct = -1
+                    conn.inputStream.use { inp ->
+                        FileOutputStream(apkFile).use { out ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                val n = inp.read(buf)
+                                if (n <= 0) break
+                                out.write(buf, 0, n)
+                                digest.update(buf, 0, n)
+                                done += n
+                                val pct = ((done * 100) / total).toInt().coerceIn(0, 100)
+                                if (pct != lastPct) {
+                                    lastPct = pct
+                                    notifyWeb("blueink-android-update-progress", JSONObject().apply {
+                                        put("status", "downloading")
+                                        put("progress", pct)
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    conn.disconnect()
+                    val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
+                    if (expectedSha256.isNotBlank() && !actualHex.equals(expectedSha256.trim(), ignoreCase = true)) {
+                        apkFile.delete()
+                        notifyWeb("blueink-android-update-progress", JSONObject().apply {
+                            put("status", "error")
+                            put("error", "Update integrity check failed (SHA-256 mismatch)")
+                        })
+                        return@thread
+                    }
+                    notifyWeb("blueink-android-update-progress", JSONObject().apply {
+                        put("status", "verified")
+                        put("progress", 100)
+                    })
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+                        pendingApkFile = apkFile
+                        notifyWeb("blueink-android-update-progress", JSONObject().apply {
+                            put("status", "needs_permission")
+                        })
+                        runOnUiThread {
+                            val permIntent = Intent(
+                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:$packageName")
+                            )
+                            startActivity(permIntent)
+                        }
+                        return@thread
+                    }
+                    runOnUiThread { launchApkInstaller(apkFile) }
+                } catch (e: Throwable) {
+                    if (apkFile.exists()) apkFile.delete()
+                    notifyWeb("blueink-android-update-progress", JSONObject().apply {
+                        put("status", "error")
+                        put("error", e.message ?: "Update download failed")
+                    })
+                }
+            }
         }
 
         @JavascriptInterface

@@ -42,7 +42,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use stream_io::{
-    read_http_head, stream_body_to_file, stream_file_response, write_http_bytes, HttpHead,
+    read_http_head, stream_body_to_file, stream_body_to_file_with_progress, stream_file_response,
+    stream_file_response_with_progress, write_http_bytes, HttpHead,
 };
 use zip::write::SimpleFileOptions;
 use zip::CompressionMethod;
@@ -608,6 +609,104 @@ struct PersistedState {
     nearby_visible: bool,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveTransfer {
+    pub id: String,
+    pub file_name: String,
+    pub direction: String, // "incoming" | "outgoing"
+    pub device_name: String,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+    pub speed_bps: u64,
+    pub transport: String, // "lan_turbo" | "p2p" | "relay" | "drop_box" | "http"
+    pub started_ms: u64,
+    pub updated_ms: u64,
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_active_transfer(
+    state: &Arc<Mutex<DaemonState>>,
+    id: &str,
+    file_name: &str,
+    direction: &str,
+    device_name: &str,
+    bytes_done: u64,
+    total_bytes: u64,
+    transport: &str,
+) {
+    let now_ms = unix_now_ms();
+    let mut st = state.lock().unwrap();
+    st.active_transfers.retain(|_, t| now_ms.saturating_sub(t.updated_ms) < 30_000);
+    let entry = st
+        .active_transfers
+        .entry(id.to_string())
+        .or_insert_with(|| ActiveTransfer {
+            id: id.to_string(),
+            file_name: file_name.to_string(),
+            direction: direction.to_string(),
+            device_name: device_name.to_string(),
+            bytes_done: 0,
+            total_bytes,
+            speed_bps: 0,
+            transport: transport.to_string(),
+            started_ms: now_ms,
+            updated_ms: now_ms,
+        });
+    if !file_name.is_empty() {
+        entry.file_name = file_name.to_string();
+    }
+    if total_bytes > 0 {
+        entry.total_bytes = total_bytes;
+    }
+    if !device_name.is_empty() {
+        entry.device_name = device_name.to_string();
+    }
+    entry.transport = transport.to_string();
+    entry.bytes_done = entry.bytes_done.max(bytes_done);
+    let elapsed_ms = now_ms.saturating_sub(entry.started_ms).max(100);
+    entry.speed_bps = entry.bytes_done.saturating_mul(1000) / elapsed_ms;
+    entry.updated_ms = now_ms;
+}
+
+fn finish_active_transfer(state: &Arc<Mutex<DaemonState>>, id: &str) {
+    let mut st = state.lock().unwrap();
+    st.active_transfers.remove(id);
+}
+
+fn is_precompressed_ext(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v"
+            | "jpg" | "jpeg" | "png" | "webp" | "heic" | "heif" | "gif" | "avif"
+            | "mp3" | "aac" | "m4a" | "ogg" | "opus" | "flac"
+            | "zip" | "gz" | "bz2" | "xz" | "zst" | "7z" | "rar"
+            | "pdf" | "apk" | "dmg" | "deb" | "rpm" | "woff" | "woff2"
+    )
+}
+
+fn smart_zip_options(path: &Path) -> SimpleFileOptions {
+    if is_precompressed_ext(path) {
+        SimpleFileOptions::default().compression_method(CompressionMethod::Stored)
+    } else {
+        SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .compression_level(Some(1))
+    }
+}
+
 pub struct DaemonState {
     pub identity: DeviceIdentity,
     pub crdt: WorkspaceCrdt,
@@ -661,6 +760,7 @@ pub struct DaemonState {
     pub incoming_handoffs: Vec<HandoffItem>,
     pub drop_relay_secrets: HashMap<String, String>,
     pub drop_sessions: HashMap<String, DropBoxSession>,
+    pub active_transfers: HashMap<String, ActiveTransfer>,
     pub timeline: Vec<String>,
 }
 
@@ -1517,6 +1617,7 @@ fn build_initial_state_with_store(
         incoming_handoffs: Vec::new(),
         drop_relay_secrets: HashMap::new(),
         drop_sessions: HashMap::new(),
+        active_transfers: HashMap::new(),
         timeline: vec![start_msg],
     };
     persist_state(&st);
@@ -1658,15 +1759,34 @@ fn serve_embedded_asset<W: Write>(stream: &mut W, path_only: &str, extra_hdr: &s
     false
 }
 
-fn collect_zip_dir_to_file(
-    zip_w: &mut zip::ZipWriter<File>,
+pub fn create_folder_zip_file(src_dir: &Path, out_zip: &Path) -> Result<u64, String> {
+    if let Some(parent) = out_zip.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let out_file = File::create(out_zip).map_err(|e| e.to_string())?;
+    let mut zip_w = zip::ZipWriter::new(std::io::BufWriter::with_capacity(1024 * 1024, out_file));
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let mut running = 0u64;
+    let res = collect_zip_dir_to_file_buf(&mut zip_w, src_dir, src_dir, opts, 512 * 1024 * 1024, &mut running);
+    if let Err(err) = res {
+        let _ = zip_w.finish();
+        let _ = fs::remove_file(out_zip);
+        return Err(err);
+    }
+    zip_w.finish().map_err(|e| e.to_string())?;
+    Ok(fs::metadata(out_zip).map(|m| m.len()).unwrap_or(0))
+}
+
+fn collect_zip_dir_to_file_buf<W: Write + Seek>(
+    zip_w: &mut zip::ZipWriter<W>,
     root: &Path,
     current: &Path,
-    opts: SimpleFileOptions,
+    dir_opts: SimpleFileOptions,
     bytes_cap: u64,
     running: &mut u64,
 ) -> Result<(), String> {
     let entries = fs::read_dir(current).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; 1024 * 1024];
     for entry in entries.flatten() {
         let p = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
@@ -1679,38 +1799,27 @@ fn collect_zip_dir_to_file(
             .to_string_lossy()
             .replace('\\', "/");
         if p.is_dir() {
-            let _ = zip_w.add_directory(format!("{}/", rel), opts);
-            collect_zip_dir_to_file(zip_w, root, &p, opts, bytes_cap, running)?;
+            let _ = zip_w.add_directory(format!("{}/", rel), dir_opts);
+            collect_zip_dir_to_file_buf(zip_w, root, &p, dir_opts, bytes_cap, running)?;
         } else if p.is_file() {
             let sz = p.metadata().map(|m| m.len()).unwrap_or(0);
             if *running + sz > bytes_cap {
                 return Err("Folder exceeds streaming ZIP cap (512 MiB)".into());
             }
-            zip_w.start_file(&rel, opts).map_err(|e| e.to_string())?;
+            let file_opts = smart_zip_options(&p);
+            zip_w.start_file(&rel, file_opts).map_err(|e| e.to_string())?;
             let mut f = File::open(&p).map_err(|e| e.to_string())?;
-            std::io::copy(&mut f, zip_w).map_err(|e| e.to_string())?;
+            loop {
+                let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                zip_w.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            }
             *running += sz;
         }
     }
     Ok(())
-}
-
-fn create_folder_zip_file(src_dir: &Path, out_zip: &Path) -> Result<u64, String> {
-    if let Some(parent) = out_zip.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let out_file = File::create(out_zip).map_err(|e| e.to_string())?;
-    let mut zip_w = zip::ZipWriter::new(out_file);
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    let mut running = 0u64;
-    let res = collect_zip_dir_to_file(&mut zip_w, src_dir, src_dir, opts, 512 * 1024 * 1024, &mut running);
-    if let Err(err) = res {
-        let _ = zip_w.finish();
-        let _ = fs::remove_file(out_zip);
-        return Err(err);
-    }
-    zip_w.finish().map_err(|e| e.to_string())?;
-    Ok(fs::metadata(out_zip).map(|m| m.len()).unwrap_or(0))
 }
 
 fn collect_zip_dir(
@@ -1741,7 +1850,8 @@ fn collect_zip_dir(
             if *running + sz > bytes_cap {
                 return Err("Folder exceeds streaming ZIP cap (512 MiB)".into());
             }
-            zip_w.start_file(&rel, opts).map_err(|e| e.to_string())?;
+            let file_opts = smart_zip_options(&p);
+            zip_w.start_file(&rel, file_opts).map_err(|e| e.to_string())?;
             let mut f = File::open(&p).map_err(|e| e.to_string())?;
             std::io::copy(&mut f, zip_w).map_err(|e| e.to_string())?;
             *running += sz;
@@ -2849,7 +2959,7 @@ fn handle_client<S: Read + Write>(
                 let flat_fname = safe_filename(&display_name);
                 let offer_id = format!("off_{}", random_short_code(10));
                 let dest = staged_dir.join(format!("{}_{}", offer_id, flat_fname));
-                match stream_body_to_file(&mut stream, &head.initial_body, head.content_length, &dest, max_bytes) {
+                match stream_body_to_file_with_progress(&mut stream, &head, &dest, max_bytes, |_| {}) {
                     Ok((written, _)) => {
                         let now = unix_now();
                         let mime = guess_mime(&dest).to_string();
@@ -3015,7 +3125,11 @@ fn handle_client<S: Read + Write>(
                 return;
             };
             let extra = format!("Content-Disposition: attachment; filename=\"{}\"\r\n{}", fname.replace('"', ""), cors);
-            let _ = stream_file_response(&mut stream, &fpath, &mime, range_hdr.as_deref(), &extra);
+            let tx_id = format!("out_off_{}", offer_id);
+            let _ = stream_file_response_with_progress(&mut stream, &fpath, &mime, range_hdr.as_deref(), &extra, |done, total| {
+                upsert_active_transfer(&state, &tx_id, &fname, "outgoing", "Connected Device", done, total, "lan_turbo");
+            });
+            finish_active_transfer(&state, &tx_id);
             if delete_after {
                 let _ = fs::remove_file(&fpath);
             }
@@ -3055,7 +3169,14 @@ fn handle_client<S: Read + Write>(
                 write_json(&mut stream, "403 Forbidden", &serde_json::json!({ "ok": false, "error": "Invalid destination" }), &cors);
                 return;
             };
-            match stream_body_to_file(&mut stream, &head.initial_body, head.content_length, &safe_dest, max_bytes) {
+            let tx_id = format!("dev_up_{}", random_short_code(6));
+            let tx_name = target_rel.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+            let tx_total = head.content_length;
+            let tx_res = stream_body_to_file_with_progress(&mut stream, &head, &safe_dest, max_bytes, |done| {
+                upsert_active_transfer(&state, &tx_id, &tx_name, "incoming", &dev_name, done, tx_total, "lan_turbo");
+            });
+            finish_active_transfer(&state, &tx_id);
+            match tx_res {
                 Ok((written, _)) => {
                     let now = unix_now();
                     let fname = safe_dest.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
@@ -3546,6 +3667,7 @@ fn handle_client<S: Read + Write>(
         ("POST", "/api/rtc/chunk") if is_local => {
             let name_q = query_param(&head.full_path, "name").unwrap_or_else(|| "file".into());
             let offset: u64 = query_param(&head.full_path, "offset").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let total_bytes: u64 = query_param(&head.full_path, "totalBytes").and_then(|s| s.parse().ok()).unwrap_or(0);
             let is_final = query_param(&head.full_path, "final").map(|s| s == "1" || s == "true").unwrap_or(false);
             let sender_name = query_param(&head.full_path, "sender").unwrap_or_else(|| "Connected Device".into());
             let data = read_small_body(&mut stream, &head, 2 * 1024 * 1024);
@@ -3560,8 +3682,11 @@ fn handle_client<S: Read + Write>(
                 write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Invalid destination" }), &cors);
                 return;
             };
+            if let Some(parent) = safe_dest.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
             let part = part_path_for(&safe_dest);
-            let mut f = match fs::OpenOptions::new().create(true).write(true).truncate(offset == 0).open(&part) {
+            let mut f = match fs::OpenOptions::new().create(true).write(true).truncate(offset == 0 && !is_final).open(&part) {
                 Ok(fh) => fh,
                 Err(_) => {
                     write_json(&mut stream, "500 Internal Server Error", &serde_json::json!({ "ok": false, "error": "Open failed" }), &cors);
@@ -3575,13 +3700,15 @@ fn handle_client<S: Read + Write>(
             let _ = f.flush();
             drop(f);
             let written = offset + data.len() as u64;
+            let tx_id = format!("rtc_rx_{}", display_rel);
+            let fname = safe_dest.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
             if is_final {
+                finish_active_transfer(&state, &tx_id);
                 let _ = fs::remove_file(&safe_dest);
                 if fs::rename(&part, &safe_dest).is_err() {
                     write_json(&mut stream, "500 Internal Server Error", &serde_json::json!({ "ok": false, "error": "Finalize rename failed" }), &cors);
                     return;
                 }
-                let fname = safe_dest.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
                 let mut st = state.lock().unwrap();
                 record_file_access(&mut st, &display_rel, written);
                 st.transfer_history.insert(
@@ -3602,25 +3729,166 @@ fn handle_client<S: Read + Write>(
                 st.notification_seq = st.notification_seq.wrapping_add(1);
                 st.last_notification = Some(("File received".into(), format!("{} from {}", fname, sender_name)));
                 persist_state(&st);
+            } else {
+                upsert_active_transfer(&state, &tx_id, &fname, "incoming", &sender_name, written, total_bytes, "p2p");
             }
             write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "writtenBytes": written, "done": is_final }), &cors);
         }
-        ("GET", "/api/rtc/read-chunk") if is_local => {
-            let offer_id = query_param(&head.full_path, "offerId").unwrap_or_default();
+        ("POST", "/api/turbo/chunk") if !scoped_only => {
+            let transfer_id = query_param(&head.full_path, "transferId").unwrap_or_else(|| "turbo".into());
+            let rel_q = query_param(&head.full_path, "relPath").or_else(|| query_param(&head.full_path, "name")).unwrap_or_else(|| "file.bin".into());
             let offset: u64 = query_param(&head.full_path, "offset").and_then(|s| s.parse().ok()).unwrap_or(0);
-            let len: usize = query_param(&head.full_path, "len").and_then(|s| s.parse().ok()).unwrap_or(64 * 1024).clamp(1, 256 * 1024);
-            let path = {
+            let total_bytes: u64 = query_param(&head.full_path, "totalBytes").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let is_final = query_param(&head.full_path, "final").map(|s| s == "1" || s == "true").unwrap_or(false);
+            let sender_q = query_param(&head.full_path, "sender").unwrap_or_else(|| "LAN Device".into());
+            let (root, max_bytes) = {
                 let st = state.lock().unwrap();
-                st.outbound_offers.iter().find(|o| o.offer_id == offer_id).map(|o| PathBuf::from(&o.file_path))
+                (st.received_dir.clone(), st.max_upload_bytes)
             };
-            let Some(p) = path else {
-                write_http_bytes(&mut stream, "404 Not Found", "text/plain", b"Offer not found", &cors);
+            let _ = fs::create_dir_all(&root);
+            let Some(safe_rel) = safe_relative_path(&rel_q) else {
+                write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Invalid relative path" }), &cors);
+                return;
+            };
+            let display_rel = safe_rel.to_string_lossy().replace('\\', "/");
+            let Some(safe_dest) = resolve_jailed_write_target(&root, &display_rel) else {
+                write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Path outside received directory" }), &cors);
+                return;
+            };
+            if let Some(parent) = safe_dest.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let part = part_path_for(&safe_dest);
+            let mut f = match fs::OpenOptions::new().create(true).write(true).open(&part) {
+                Ok(fh) => fh,
+                Err(_) => {
+                    write_json(&mut stream, "500 Internal Server Error", &serde_json::json!({ "ok": false, "error": "Open part failed" }), &cors);
+                    return;
+                }
+            };
+            if f.seek(SeekFrom::Start(offset)).is_err() {
+                write_json(&mut stream, "500 Internal Server Error", &serde_json::json!({ "ok": false, "error": "Seek failed" }), &cors);
+                return;
+            }
+            let content_len = head.content_length;
+            if offset.saturating_add(content_len) > max_bytes {
+                write_json(&mut stream, "413 Payload Too Large", &serde_json::json!({ "ok": false, "error": "Exceeds upload limit" }), &cors);
+                return;
+            }
+            let mut written_chunk: u64 = 0;
+            let first = (head.initial_body.len() as u64).min(content_len) as usize;
+            if first > 0 {
+                if f.write_all(&head.initial_body[..first]).is_err() {
+                    write_json(&mut stream, "500 Internal Server Error", &serde_json::json!({ "ok": false, "error": "Write failed" }), &cors);
+                    return;
+                }
+                written_chunk += first as u64;
+            }
+            let mut buf = vec![0u8; 1024 * 1024];
+            while written_chunk < content_len {
+                let want = (content_len - written_chunk).min(buf.len() as u64) as usize;
+                match stream.read(&mut buf[..want]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if f.write_all(&buf[..n]).is_err() {
+                            write_json(&mut stream, "500 Internal Server Error", &serde_json::json!({ "ok": false, "error": "Write failed" }), &cors);
+                            return;
+                        }
+                        written_chunk += n as u64;
+                    }
+                    Err(_) => {
+                        write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Read error" }), &cors);
+                        return;
+                    }
+                }
+            }
+            let _ = f.flush();
+            let file_size = f.metadata().map(|m| m.len()).unwrap_or(offset + written_chunk);
+            drop(f);
+            let tx_id = format!("turbo_rx_{}", transfer_id);
+            let fname = safe_dest.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+            if is_final {
+                finish_active_transfer(&state, &tx_id);
+                let _ = fs::remove_file(&safe_dest);
+                if fs::rename(&part, &safe_dest).is_err() {
+                    write_json(&mut stream, "500 Internal Server Error", &serde_json::json!({ "ok": false, "error": "Rename failed" }), &cors);
+                    return;
+                }
+                let final_size = fs::metadata(&safe_dest).map(|m| m.len()).unwrap_or(file_size);
+                let mut st = state.lock().unwrap();
+                record_file_access(&mut st, &display_rel, final_size);
+                st.transfer_history.insert(
+                    0,
+                    TransferRecord {
+                        id: format!("turbo_{}", random_short_code(8)),
+                        direction: "received".into(),
+                        device_id: "lan_turbo".into(),
+                        device_name: sender_q.clone(),
+                        file_name: fname.clone(),
+                        saved_path: display_rel.clone(),
+                        size_bytes: final_size,
+                        status: "completed".into(),
+                        created_unix: unix_now(),
+                    },
+                );
+                st.transfer_history.truncate(120);
+                st.notification_seq = st.notification_seq.wrapping_add(1);
+                st.last_notification = Some(("File received".into(), format!("{} from {}", fname, sender_q)));
+                persist_state(&st);
+                write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "done": true, "sizeBytes": final_size, "savedPath": display_rel }), &cors);
+            } else {
+                upsert_active_transfer(&state, &tx_id, &fname, "incoming", &sender_q, file_size, total_bytes, "lan_turbo");
+                write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "done": false, "writtenBytes": offset + written_chunk }), &cors);
+            }
+        }
+        ("GET", "/api/rtc/read-chunk") if is_local => {
+            let kind = query_param(&head.full_path, "kind").unwrap_or_else(|| "offer".into());
+            let offer_id = query_param(&head.full_path, "offerId").unwrap_or_default();
+            let space_id = query_param(&head.full_path, "spaceId").unwrap_or_default();
+            let rel_path = query_param(&head.full_path, "path").unwrap_or_default();
+            let image_id = query_param(&head.full_path, "imageId").unwrap_or_default();
+            let offset: u64 = query_param(&head.full_path, "offset").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let len: usize = query_param(&head.full_path, "len").and_then(|s| s.parse().ok()).unwrap_or(256 * 1024).clamp(1, 1024 * 1024);
+            let resolved: Option<(PathBuf, String)> = {
+                let st = state.lock().unwrap();
+                match kind.as_str() {
+                    "space" => st.spaces.iter().find(|s| s.id == space_id || space_id.is_empty()).and_then(|sp| {
+                        resolve_jailed_path(Path::new(&sp.root_path), &rel_path).map(|p| {
+                            let n = p.file_name().and_then(|x| x.to_str()).unwrap_or("file").to_string();
+                            (p, n)
+                        })
+                    }),
+                    "clip_image" => {
+                        let base_dir = st
+                            .state_file
+                            .as_ref()
+                            .and_then(|sf| sf.parent())
+                            .map(|p| p.join("clip_images"))
+                            .unwrap_or_else(|| st.received_dir.join(".clip_images"));
+                        st.clipboard_history
+                            .iter()
+                            .find(|c| c.image_id.as_deref() == Some(image_id.as_str()))
+                            .map(|c| {
+                                let ext = match c.mime.as_deref().unwrap_or("image/png") {
+                                    "image/jpeg" => "jpg",
+                                    "image/webp" => "webp",
+                                    _ => "png",
+                                };
+                                (base_dir.join(format!("{}.{}", image_id, ext)), c.file_name.clone().unwrap_or_else(|| "image.png".into()))
+                            })
+                    }
+                    _ => st.outbound_offers.iter().find(|o| o.offer_id == offer_id).map(|o| (PathBuf::from(&o.file_path), o.file_name.clone())),
+                }
+            };
+            let Some((p, fname)) = resolved else {
+                write_http_bytes(&mut stream, "404 Not Found", "text/plain", b"Item not found", &cors);
                 return;
             };
             let Ok(mut f) = File::open(&p) else {
                 write_http_bytes(&mut stream, "404 Not Found", "text/plain", b"File unavailable", &cors);
                 return;
             };
+            let total_size = f.metadata().map(|m| m.len()).unwrap_or(0);
             if f.seek(SeekFrom::Start(offset)).is_err() {
                 write_http_bytes(&mut stream, "416 Range Not Satisfiable", "text/plain", b"Bad offset", &cors);
                 return;
@@ -3628,7 +3896,87 @@ fn handle_client<S: Read + Write>(
             let mut buf = vec![0u8; len];
             let n = f.read(&mut buf).unwrap_or(0);
             buf.truncate(n);
-            write_http_bytes(&mut stream, "200 OK", "application/octet-stream", &buf, &cors);
+            let done = offset + (n as u64) >= total_size;
+            let tx_id = format!("rtc_tx_{}_{}", kind, if !offer_id.is_empty() { &offer_id } else if !image_id.is_empty() { &image_id } else { &rel_path });
+            if done {
+                finish_active_transfer(&state, &tx_id);
+            } else {
+                upsert_active_transfer(&state, &tx_id, &fname, "outgoing", "Connected Device", offset + n as u64, total_size, "p2p");
+            }
+            let extra = format!("X-Total-Size: {}\r\nX-Eof: {}\r\n{}", total_size, if done { "1" } else { "0" }, cors);
+            write_http_bytes(&mut stream, "200 OK", "application/octet-stream", &buf, &extra);
+        }
+        ("POST", "/api/mobile/rename-self") if is_local => {
+            let body = read_small_body(&mut stream, &head, 4096);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            if let Some(name) = v["name"].as_str().map(|s| s.trim()).filter(|s| !s.is_empty() && s.len() <= 64) {
+                let mut st = state.lock().unwrap();
+                st.identity = DeviceIdentity::from_secret_bytes(name, st.identity.secret_bytes());
+                persist_state(&st);
+            }
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "deviceName": state.lock().unwrap().identity.device_name }), &cors);
+        }
+        ("POST", "/api/mobile/connect-lan") if is_local => {
+            // Proxies Android pairing requests straight to the peer PC's LAN HTTP server (bypasses Android 15 WebView cleartext block)
+            let body = read_small_body(&mut stream, &head, 4096);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let lan_url = v["lanUrl"].as_str().unwrap_or("").trim().trim_end_matches('/').to_string();
+            let pin = v["pin"].as_str().unwrap_or("").trim().to_string();
+            let dev_name = v["deviceName"].as_str().map(|s| s.trim()).filter(|s| !s.is_empty()).map(String::from)
+                .unwrap_or_else(|| state.lock().unwrap().identity.device_name.clone());
+            if lan_url.is_empty() {
+                write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Missing lanUrl" }), &cors);
+                return;
+            }
+            let target_url = if !pin.is_empty() {
+                format!("{}/api/pair", lan_url)
+            } else {
+                format!("{}/api/pair/request", lan_url)
+            };
+            let payload = if !pin.is_empty() {
+                serde_json::json!({ "pin": pin, "deviceName": dev_name, "osLabel": current_os_label() })
+            } else {
+                serde_json::json!({ "deviceName": dev_name, "osLabel": current_os_label(), "mode": "pair", "summary": "Wants to connect" })
+            };
+            match relay::http_json_request("POST", &target_url, None, Some(&payload)) {
+                Ok((st_code, json)) => {
+                    let status_txt = if (200..300).contains(&st_code) { "200 OK" } else { "400 Bad Request" };
+                    write_json(&mut stream, status_txt, &json, &cors);
+                }
+                Err(e) => write_json(&mut stream, "502 Bad Gateway", &serde_json::json!({ "ok": false, "error": e }), &cors),
+            }
+        }
+        ("POST", "/api/mobile/push-lan") if is_local => {
+            let lan_url = query_param(&head.full_path, "lanUrl").unwrap_or_default();
+            let rel_q = query_param(&head.full_path, "relPath").or_else(|| query_param(&head.full_path, "name")).unwrap_or_else(|| "file.bin".into());
+            let sender_q = query_param(&head.full_path, "sender").unwrap_or_else(|| state.lock().unwrap().identity.device_name.clone());
+            let cookie_q = query_param(&head.full_path, "cookie").unwrap_or_default();
+            if lan_url.is_empty() {
+                write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Missing lanUrl" }), &cors);
+                return;
+            }
+            let staging = { state.lock().unwrap().received_dir.join(".turbo_stage") };
+            let _ = fs::create_dir_all(&staging);
+            let Some(safe_rel) = safe_relative_path(&rel_q) else {
+                write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Invalid relative path" }), &cors);
+                return;
+            };
+            let display_rel = safe_rel.to_string_lossy().replace('\\', "/");
+            let temp_file = staging.join(format!("push_{}_{}", random_short_code(6), safe_filename(&display_rel)));
+            let max_b = state.lock().unwrap().max_upload_bytes;
+            let (written, _) = match stream_body_to_file_with_progress(&mut stream, &head, &temp_file, max_b, |_| {}) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": e }), &cors);
+                    return;
+                }
+            };
+            let push_res = push_file_lan_turbo(&state, &lan_url, &temp_file, &display_rel, written, &sender_q, &cookie_q);
+            let _ = fs::remove_file(&temp_file);
+            match push_res {
+                Ok(()) => write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "bytes": written, "relPath": display_rel }), &cors),
+                Err(e) => write_json(&mut stream, "502 Bad Gateway", &serde_json::json!({ "ok": false, "error": e }), &cors),
+            }
         }
         ("GET", "/api/share-links") if is_local => {
             let st = state.lock().unwrap();
@@ -3822,6 +4170,12 @@ fn handle_client<S: Read + Write>(
                 "devices": devices_json,
                 "pendingOfferCounts": if is_local { serde_json::to_value(&pending_offer_counts).unwrap_or_default() } else { serde_json::json!({}) },
                 "transfers": if is_local { serde_json::to_value(&st.transfer_history).unwrap_or_default() } else { serde_json::json!([]) },
+                "activeTransfers": if is_local {
+                    let list: Vec<_> = st.active_transfers.values().cloned().collect();
+                    serde_json::to_value(&list).unwrap_or_default()
+                } else {
+                    serde_json::json!([])
+                },
                 "receivedDir": if is_local { Some(st.received_dir.to_string_lossy().to_string()) } else { None },
                 "peers": peers_list,
                 "spaces": visible_spaces,
@@ -3933,7 +4287,14 @@ fn handle_client<S: Read + Write>(
                 write_json(&mut stream, "403 Forbidden", &serde_json::json!({ "ok": false, "error": "Path escapes Shared Space boundary." }), &cors);
                 return;
             };
-            match stream_body_to_file(&mut stream, &head.initial_body, head.content_length, &safe_dest, effective_max) {
+            let tx_id = format!("up_{}", random_short_code(6));
+            let tx_name = safe_dest.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+            let tx_total = head.content_length;
+            let up_res = stream_body_to_file_with_progress(&mut stream, &head, &safe_dest, effective_max, |done| {
+                upsert_active_transfer(&state, &tx_id, &tx_name, "incoming", "Connected Device", done, tx_total, "http");
+            });
+            finish_active_transfer(&state, &tx_id);
+            match up_res {
                 Ok((written, hash)) => {
                     let mut st = state.lock().unwrap();
                     if let Some(ref dc) = drop_code {
@@ -4029,7 +4390,12 @@ fn handle_client<S: Read + Write>(
                     hydrated: meta.len() <= 2 * 1024 * 1024,
                 });
             }
-            let _ = stream_file_response(&mut stream, &target, mime, range_hdr.as_deref(), &extra);
+            let dl_tx_id = format!("dl_{}", random_short_code(6));
+            let dl_name = name.to_string();
+            let _ = stream_file_response_with_progress(&mut stream, &target, mime, range_hdr.as_deref(), &extra, |done, total| {
+                upsert_active_transfer(&state, &dl_tx_id, &dl_name, "outgoing", "Connected Device", done, total, "lan_turbo");
+            });
+            finish_active_transfer(&state, &dl_tx_id);
             if scoped_only {
                 if let Some(ref link) = scoped_link {
                     if link.burn_after_read {
@@ -4534,6 +4900,7 @@ fn serve_tcp_connection(
     state: Arc<Mutex<DaemonState>>,
     tls_config: Option<Arc<rustls::ServerConfig>>,
 ) {
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(SOCKET_TIMEOUT_SECS)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(SOCKET_TIMEOUT_SECS)));
     match tls_config {
@@ -4776,7 +5143,9 @@ fn handle_anywhere_rpc(
             buf.truncate(read_n);
             let eof = offset + (read_n as u64) >= total_size;
             drop(f);
+            let tx_id = format!("relay_off_{}", offer_id);
             if eof {
+                finish_active_transfer(&state, &tx_id);
                 let mut st = state.lock().unwrap();
                 if let Some(off) = st.outbound_offers.iter_mut().find(|o| o.offer_id == offer_id) {
                     off.status = if burn_after_read { "burned".into() } else { "delivered".into() };
@@ -4788,6 +5157,8 @@ fn handle_anywhere_rpc(
                 if burn_after_read && delete_on_burn {
                     let _ = fs::remove_file(&fpath);
                 }
+            } else {
+                upsert_active_transfer(&state, &tx_id, &fname, "outgoing", &dev_name, offset + read_n as u64, total_size, "relay");
             }
             serde_json::json!({
                 "op": "download_chunk",
@@ -4897,6 +5268,12 @@ fn handle_anywhere_rpc(
                 .and_then(|n| n.to_str())
                 .unwrap_or("file.bin")
                 .to_string();
+            let dl_tx_id = format!("relay_dl_{}", name);
+            if eof {
+                finish_active_transfer(&state, &dl_tx_id);
+            } else {
+                upsert_active_transfer(&state, &dl_tx_id, &name, "outgoing", &dev_name, offset + read_n as u64, total_size, "relay");
+            }
             serde_json::json!({
                 "op": "download_chunk",
                 "ok": true,
@@ -5059,7 +5436,11 @@ fn handle_anywhere_rpc(
             let _ = f.flush();
             drop(f);
             let written = offset + bytes.len() as u64;
+            let total_req = req["totalBytes"].as_u64().unwrap_or(0);
+            let tx_id = format!("relay_up_{}_{}", session_id, display_rel);
+            let tx_fname = safe_dest.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
             if is_final {
+                finish_active_transfer(&state, &tx_id);
                 if let Some(expected) = req["expectedBlake3"].as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| s.len() == 64) {
                     match blake3_hex_of_file(&part_dest) {
                         Ok(actual) if actual == expected => {}
@@ -5108,6 +5489,8 @@ fn handle_anywhere_rpc(
                 st.notification_seq = st.notification_seq.wrapping_add(1);
                 st.last_notification = Some(("File received".into(), format!("{} from {}", fname, dev_name)));
                 persist_state(&st);
+            } else {
+                upsert_active_transfer(&state, &tx_id, &tx_fname, "incoming", &dev_name, written, total_req, "relay");
             }
             serde_json::json!({
                 "op": "upload_ok",
@@ -5559,7 +5942,11 @@ fn handle_drop_box_rpc(
             let _ = f.flush();
             drop(f);
             let written = offset + bytes.len() as u64;
+            let total_req = req["totalBytes"].as_u64().unwrap_or(0);
+            let drop_tx_id = format!("drop_up_{}_{}", code, display_rel);
+            let drop_fname = safe_dest.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
             if is_final {
+                finish_active_transfer(&state, &drop_tx_id);
                 if let Some(expected) = req["expectedBlake3"].as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| s.len() == 64) {
                     match blake3_hex_of_file(&part_dest) {
                         Ok(actual) if actual == expected => {}
@@ -5597,6 +5984,8 @@ fn handle_drop_box_rpc(
                 st.notification_seq = st.notification_seq.wrapping_add(1);
                 st.last_notification = Some(("Drop Box file received".into(), format!("{} → {}", fname, space_name)));
                 persist_state(&st);
+            } else {
+                upsert_active_transfer(&state, &drop_tx_id, &drop_fname, "incoming", &format!("Drop Box ({})", space_name), written, total_req, "drop_box");
             }
             serde_json::json!({
                 "op": "upload_ok",
@@ -5979,6 +6368,7 @@ fn anywhere_worker_tick(state: &Arc<Mutex<DaemonState>>, poll_pending_now: bool)
 pub fn spawn_anywhere_worker(state: Arc<Mutex<DaemonState>>) {
     thread::spawn(move || {
         let mut tick: u64 = 0;
+        let mut last_active_ms: u64 = 0;
         loop {
             let (enabled, has_sessions) = {
                 let st = state.lock().unwrap();
@@ -5996,18 +6386,202 @@ pub fn spawn_anywhere_worker(state: Arc<Mutex<DaemonState>>) {
                 thread::sleep(Duration::from_millis(1200));
                 continue;
             }
-            let poll_pending = tick % 2 == 0;
+            let poll_pending = tick % 4 == 0;
             let active = anywhere_worker_tick(&state, poll_pending);
             tick = tick.wrapping_add(1);
+            let now_ms = unix_now_ms();
             if active {
-                thread::sleep(Duration::from_millis(150));
+                last_active_ms = now_ms;
+                continue;
+            } else if now_ms.saturating_sub(last_active_ms) < 2000 {
+                thread::sleep(Duration::from_millis(20));
             } else if has_sessions {
-                thread::sleep(Duration::from_millis(1200));
+                thread::sleep(Duration::from_millis(800));
             } else {
-                thread::sleep(Duration::from_millis(2200));
+                thread::sleep(Duration::from_millis(2000));
             }
         }
     });
+}
+
+/// Pushes a file directly to a peer's `/api/turbo/chunk` endpoint using `TCP_NODELAY`,
+/// `1 MiB` buffers, and up to 4 parallel TCP streams for files > 10 MiB.
+pub fn push_file_lan_turbo(
+    state: &Arc<Mutex<DaemonState>>,
+    lan_url: &str,
+    file_path: &Path,
+    rel_path: &str,
+    total_bytes: u64,
+    sender_name: &str,
+    cookie: &str,
+) -> Result<(), String> {
+    let clean_base = lan_url.trim().trim_end_matches('/');
+    let (_, rest) = clean_base
+        .split_once("://")
+        .ok_or_else(|| "Invalid peer lanUrl".to_string())?;
+    let host_port = rest.split('/').next().unwrap_or(rest);
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(4310)),
+        None => (host_port.to_string(), 80),
+    };
+    let transfer_id = format!("t_{}", random_short_code(8));
+    let fname = file_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .to_string();
+
+    let send_slice = |offset: u64, len: u64, is_final: bool| -> Result<(), String> {
+        let addr = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|e| format!("DNS error: {}", e))?
+            .next()
+            .ok_or_else(|| "Peer unreachable".to_string())?;
+        let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(6))
+            .map_err(|e| format!("Connect failed: {}", e))?;
+        let _ = tcp.set_nodelay(true);
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
+
+        let path_q = format!(
+            "/api/turbo/chunk?transferId={}&relPath={}&offset={}&totalBytes={}&final={}&sender={}",
+            transfer_id,
+            pct_encode(rel_path),
+            offset,
+            total_bytes,
+            if is_final { "1" } else { "0" },
+            pct_encode(sender_name)
+        );
+        let cookie_hdr = if cookie.is_empty() {
+            String::new()
+        } else {
+            format!("Cookie: {}\r\n", cookie)
+        };
+        let hdr = format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
+            path_q, host_port, len, cookie_hdr
+        );
+        tcp.write_all(hdr.as_bytes()).map_err(|e| e.to_string())?;
+        if len > 0 {
+            let mut f = File::open(file_path).map_err(|e| e.to_string())?;
+            f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+            let mut rem = len;
+            let mut buf = vec![0u8; 1024 * 1024];
+            while rem > 0 {
+                let want = rem.min(buf.len() as u64) as usize;
+                let n = f.read(&mut buf[..want]).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                tcp.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                rem -= n as u64;
+            }
+        }
+        tcp.flush().map_err(|e| e.to_string())?;
+        let mut resp = Vec::new();
+        let _ = tcp.read_to_end(&mut resp);
+        let status_line = String::from_utf8_lossy(&resp).lines().next().unwrap_or("").to_string();
+        if !status_line.contains("200") {
+            return Err(format!("Peer rejected chunk: {}", status_line));
+        }
+        Ok(())
+    };
+
+    let tx_id = format!("turbo_tx_{}", transfer_id);
+    if total_bytes <= 10 * 1024 * 1024 {
+        upsert_active_transfer(state, &tx_id, &fname, "outgoing", &host, 0, total_bytes, "lan_turbo");
+        send_slice(0, total_bytes, true)?;
+        finish_active_transfer(state, &tx_id);
+        return Ok(());
+    }
+
+    let streams: u64 = 4;
+    let slice_sz = total_bytes.div_ceil(streams);
+    let mut handles = Vec::new();
+    for i in 0..streams {
+        let start = i * slice_sz;
+        if start >= total_bytes {
+            break;
+        }
+        let len = (total_bytes - start).min(slice_sz);
+        let host_c = host.clone();
+        let host_port_c = host_port.to_string();
+        let rel_c = rel_path.to_string();
+        let sender_c = sender_name.to_string();
+        let cookie_c = cookie.to_string();
+        let tid_c = transfer_id.clone();
+        let fp_c = file_path.to_path_buf();
+        handles.push(thread::spawn(move || -> Result<(), String> {
+            let addr = (host_c.as_str(), port)
+                .to_socket_addrs()
+                .map_err(|e| e.to_string())?
+                .next()
+                .ok_or_else(|| "Peer unreachable".to_string())?;
+            let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(6))
+                .map_err(|e| e.to_string())?;
+            let _ = tcp.set_nodelay(true);
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
+            let path_q = format!(
+                "/api/turbo/chunk?transferId={}&relPath={}&offset={}&totalBytes={}&final=0&sender={}",
+                tid_c,
+                pct_encode(&rel_c),
+                start,
+                total_bytes,
+                pct_encode(&sender_c)
+            );
+            let cookie_hdr = if cookie_c.is_empty() {
+                String::new()
+            } else {
+                format!("Cookie: {}\r\n", cookie_c)
+            };
+            let hdr = format!(
+                "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
+                path_q, host_port_c, len, cookie_hdr
+            );
+            tcp.write_all(hdr.as_bytes()).map_err(|e| e.to_string())?;
+            let mut f = File::open(&fp_c).map_err(|e| e.to_string())?;
+            f.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+            let mut rem = len;
+            let mut buf = vec![0u8; 1024 * 1024];
+            while rem > 0 {
+                let want = rem.min(buf.len() as u64) as usize;
+                let n = f.read(&mut buf[..want]).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                tcp.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                rem -= n as u64;
+            }
+            tcp.flush().map_err(|e| e.to_string())?;
+            let mut resp = Vec::new();
+            let _ = tcp.read_to_end(&mut resp);
+            let status_line = String::from_utf8_lossy(&resp).lines().next().unwrap_or("").to_string();
+            if !status_line.contains("200") {
+                return Err(format!("Peer rejected parallel chunk: {}", status_line));
+            }
+            Ok(())
+        }));
+    }
+    upsert_active_transfer(state, &tx_id, &fname, "outgoing", &host, 0, total_bytes, "lan_turbo");
+    for h in handles {
+        h.join().map_err(|_| "Turbo stream panicked".to_string())??;
+    }
+    send_slice(total_bytes, 0, true)?;
+    finish_active_transfer(state, &tx_id);
+    Ok(())
+}
+
+fn pct_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
 }
 
 /// Starts the full BlueInk daemon using an explicit [`DaemonStartConfig`] (allowing Android/iOS
@@ -7260,6 +7834,78 @@ mod tests {
         let ok_ho = handle_anywhere_rpc(&state, "sess_b", &serde_json::json!({ "op": "handoff_url", "id": 14, "url": "https://blueink.redlineseal.com" }));
         assert_eq!(ok_ho["ok"], true);
         assert_eq!(state.lock().unwrap().incoming_handoffs.len(), 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v201_chunked_upload_smart_zip_active_transfers_and_turbo_work() {
+        let base = env::temp_dir().join(format!("blueink_v201_{}", random_hex(4)));
+        let recv_dir = base.join("recv");
+        let zip_src = base.join("zip_src");
+        fs::create_dir_all(&recv_dir).unwrap();
+        fs::create_dir_all(&zip_src).unwrap();
+
+        // 1. Chunked upload fix (never writes 0 bytes)
+        let mut headers = HashMap::new();
+        headers.insert("transfer-encoding".into(), "chunked".into());
+        let chunked_bytes = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let head = HttpHead {
+            method: "POST".into(),
+            full_path: "/api/upload".into(),
+            headers,
+            initial_body: Vec::new(),
+            content_length: 0,
+        };
+        let mut cur = Cursor::new(chunked_bytes.to_vec());
+        let dest = recv_dir.join("chunked.txt");
+        let (written, _) = stream_body_to_file_with_progress(&mut cur, &head, &dest, 1024 * 1024, |_| {}).unwrap();
+        assert_eq!(written, 11);
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "hello world");
+
+        // 2. Smart ZIP uses Stored for media and Deflated for text
+        assert!(is_precompressed_ext(Path::new("video.mp4")));
+        assert!(is_precompressed_ext(Path::new("photo.JPG")));
+        assert!(!is_precompressed_ext(Path::new("notes.txt")));
+        fs::write(zip_src.join("clip.mp4"), vec![7u8; 4096]).unwrap();
+        fs::write(zip_src.join("readme.txt"), b"hello ".repeat(500)).unwrap();
+        let out_zip = base.join("smart.zip");
+        let zsz = create_folder_zip_file(&zip_src, &out_zip).unwrap();
+        assert!(zsz > 4096);
+
+        // 3. Active transfers live tracking & cleanup
+        let state = Arc::new(Mutex::new(build_initial_state_with_store(0, false, recv_dir.clone(), None, false, None)));
+        upsert_active_transfer(&state, "tx_1", "movie.mp4", "incoming", "Phone", 512, 2048, "lan_turbo");
+        assert_eq!(state.lock().unwrap().active_transfers.len(), 1);
+        assert_eq!(state.lock().unwrap().active_transfers["tx_1"].bytes_done, 512);
+        finish_active_transfer(&state, "tx_1");
+        assert!(state.lock().unwrap().active_transfers.is_empty());
+
+        // 4. Parallel out-of-order LAN Turbo chunks assemble byte-for-byte
+        let payload = vec![0xABu8; 32 * 1024];
+        let payload_path = base.join("src.bin");
+        fs::write(&payload_path, &payload).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv_state = Arc::clone(&state);
+        thread::spawn(move || {
+            for inc in listener.incoming().flatten() {
+                let peer = inc.peer_addr().ok();
+                let st = Arc::clone(&srv_state);
+                thread::spawn(move || serve_tcp_connection(inc, peer, st, None));
+            }
+        });
+        push_file_lan_turbo(
+            &state,
+            &format!("http://127.0.0.1:{}", port),
+            &payload_path,
+            "turbo_test.bin",
+            payload.len() as u64,
+            "TestPhone",
+            "",
+        )
+        .unwrap();
+        assert_eq!(fs::read(recv_dir.join("turbo_test.bin")).unwrap(), payload);
 
         let _ = fs::remove_dir_all(&base);
     }

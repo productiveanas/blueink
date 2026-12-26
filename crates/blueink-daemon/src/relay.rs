@@ -3,7 +3,7 @@ use blueink_core::{sanitize_anywhere_phrase, RelayKeypair};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -412,31 +412,6 @@ impl AnywhereState {
     }
 }
 
-fn decode_chunked_body(raw: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut idx = 0usize;
-    while idx < raw.len() {
-        let Some(rel_end) = raw[idx..].windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let size_line = std::str::from_utf8(&raw[idx..idx + rel_end]).unwrap_or("0");
-        let hex_part = size_line.split(';').next().unwrap_or("0").trim();
-        let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
-            break;
-        };
-        idx += rel_end + 2;
-        if chunk_len == 0 || idx + chunk_len > raw.len() {
-            break;
-        }
-        out.extend_from_slice(&raw[idx..idx + chunk_len]);
-        idx += chunk_len;
-        if raw.get(idx..idx + 2) == Some(b"\r\n") {
-            idx += 2;
-        }
-    }
-    out
-}
-
 fn parse_http_url(url: &str) -> Result<(bool, String, u16, String), String> {
     let (is_tls, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
@@ -459,29 +434,232 @@ fn parse_http_url(url: &str) -> Result<(bool, String, u16, String), String> {
     Ok((is_tls, host, port, path.to_string()))
 }
 
-/// Minimal HTTP/HTTPS JSON client using pure-Rust `rustls` (`ring`) + `webpki-roots`
-/// so RSA/ECDSA cloud certs verify cleanly across Windows, macOS, Linux, and Android
-/// with zero OpenSSL / C library dependency.
-pub fn http_json_request(
-    method: &str,
-    url: &str,
-    secret: Option<&str>,
-    body: Option<&serde_json::Value>,
-) -> Result<(u16, serde_json::Value), String> {
-    use std::io::{Read, Write};
-    use std::net::ToSocketAddrs;
+/// Cached pure-Rust `rustls` client config (`ring` + `webpki-roots`) so relay calls never
+/// rebuild the root cert store or crypto provider on every request.
+fn shared_tls_client_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    static CFG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    CFG.get_or_init(|| {
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        #[allow(deprecated)] // Pure-Rust `ring` avoids C/cmake cross-compile requirements on Android/ARM64.
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS protocol init failed: {}", e))?
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        Ok(Arc::new(cfg))
+    })
+    .clone()
+}
 
-    let (is_tls, host, port, path) = parse_http_url(url)?;
-    let addr = (host.as_str(), port)
+enum PooledIo {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl std::io::Read for PooledIo {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            PooledIo::Plain(s) => s.read(buf),
+            PooledIo::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl std::io::Write for PooledIo {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            PooledIo::Plain(s) => s.write(buf),
+            PooledIo::Tls(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            PooledIo::Plain(s) => s.flush(),
+            PooledIo::Tls(s) => s.flush(),
+        }
+    }
+}
+
+struct PooledConn {
+    io: PooledIo,
+    leftover: Vec<u8>,
+}
+
+fn relay_conn_pool() -> &'static Mutex<HashMap<(String, u16, bool), Vec<PooledConn>>> {
+    static POOL: OnceLock<Mutex<HashMap<(String, u16, bool), Vec<PooledConn>>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn open_relay_conn(host: &str, port: u16, is_tls: bool) -> Result<PooledConn, String> {
+    use std::net::ToSocketAddrs;
+    let addr = (host, port)
         .to_socket_addrs()
         .map_err(|e| format!("DNS lookup failed for {}: {}", host, e))?
         .next()
         .ok_or_else(|| format!("No address resolved for {}", host))?;
     let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(6))
         .map_err(|e| format!("Could not connect to {}: {}", host, e))?;
+    let _ = tcp.set_nodelay(true);
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+    let io = if is_tls {
+        let cfg = shared_tls_client_config()?;
+        let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+            .map_err(|_| format!("Invalid TLS host name: {}", host))?;
+        let conn = rustls::ClientConnection::new(cfg, server_name)
+            .map_err(|e| format!("TLS init failed for {}: {}", host, e))?;
+        PooledIo::Tls(Box::new(rustls::StreamOwned::new(conn, tcp)))
+    } else {
+        PooledIo::Plain(tcp)
+    };
+    Ok(PooledConn {
+        io,
+        leftover: Vec::new(),
+    })
+}
 
+fn read_exact_buffered(conn: &mut PooledConn, needed: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut out = Vec::with_capacity(needed);
+    if !conn.leftover.is_empty() {
+        let take = needed.min(conn.leftover.len());
+        out.extend_from_slice(&conn.leftover[..take]);
+        conn.leftover.drain(..take);
+    }
+    let mut buf = [0u8; 8192];
+    while out.len() < needed {
+        let want = (needed - out.len()).min(buf.len());
+        let n = conn.io.read(&mut buf[..want]).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("Connection closed prematurely".into());
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
+fn read_line_buffered(conn: &mut PooledConn) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    loop {
+        if let Some(pos) = conn.leftover.iter().position(|&b| b == b'\n') {
+            let line = conn.leftover[..=pos].to_vec();
+            conn.leftover.drain(..=pos);
+            return Ok(line);
+        }
+        let mut buf = [0u8; 4096];
+        let n = conn.io.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("EOF reading relay line".into());
+        }
+        conn.leftover.extend_from_slice(&buf[..n]);
+        if conn.leftover.len() > 256 * 1024 {
+            return Err("Relay line too long".into());
+        }
+    }
+}
+
+fn read_chunked_keepalive(conn: &mut PooledConn) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let line = read_line_buffered(conn)?;
+        let line_str = String::from_utf8_lossy(&line);
+        let size_hex = line_str.trim().split(';').next().unwrap_or("");
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| "Invalid chunk size from relay".to_string())?;
+        if chunk_len == 0 {
+            // Drain trailer lines until blank CRLF
+            loop {
+                let tr = read_line_buffered(conn)?;
+                if tr == b"\r\n" || tr == b"\n" {
+                    break;
+                }
+            }
+            break;
+        }
+        let data = read_exact_buffered(conn, chunk_len)?;
+        out.extend_from_slice(&data);
+        let _ = read_line_buffered(conn)?; // trailing CRLF
+    }
+    Ok(out)
+}
+
+fn perform_http_json_once(
+    conn: &mut PooledConn,
+    req_bytes: &[u8],
+    body_bytes: &[u8],
+) -> Result<(u16, serde_json::Value, bool), String> {
+    use std::io::{Read, Write};
+    conn.io.write_all(req_bytes).map_err(|e| format!("write error: {}", e))?;
+    if !body_bytes.is_empty() {
+        conn.io.write_all(body_bytes).map_err(|e| format!("body write error: {}", e))?;
+    }
+    conn.io.flush().map_err(|e| format!("flush error: {}", e))?;
+
+    // Read headers until \r\n\r\n
+    let mut buf = [0u8; 8192];
+    let header_end = loop {
+        if let Some(pos) = conn.leftover.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let n = conn.io.read(&mut buf).map_err(|e| format!("read error: {}", e))?;
+        if n == 0 {
+            return Err("Empty or truncated relay response".into());
+        }
+        conn.leftover.extend_from_slice(&buf[..n]);
+        if conn.leftover.len() > 128 * 1024 {
+            return Err("Relay response headers too large".into());
+        }
+    };
+    let headers_str = String::from_utf8_lossy(&conn.leftover[..header_end]).to_string();
+    conn.leftover.drain(..header_end + 4);
+
+    let status_code = headers_str
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    let lower = headers_str.to_ascii_lowercase();
+    let is_chunked = lower.contains("transfer-encoding: chunked");
+    let conn_close = lower.contains("connection: close");
+    let content_len = headers_str
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                v.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        });
+
+    let (body, keep_alive) = if is_chunked {
+        (read_chunked_keepalive(conn)?, !conn_close)
+    } else if let Some(len) = content_len {
+        (read_exact_buffered(conn, len)?, !conn_close)
+    } else {
+        let mut rest = std::mem::take(&mut conn.leftover);
+        let _ = conn.io.read_to_end(&mut rest);
+        (rest, false)
+    };
+
+    let json = serde_json::from_slice::<serde_json::Value>(&body)
+        .unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": format!("HTTP {}", status_code) }));
+    Ok((status_code, json, keep_alive))
+}
+
+/// Persistent HTTP/1.1 Keep-Alive JSON client using cached pure-Rust `rustls` (`ring`)
+/// + `webpki-roots` so RSA/ECDSA cloud certs verify cleanly across Windows, macOS, Linux,
+/// and Android with zero OpenSSL dependency and zero repeated TCP+TLS handshakes.
+pub fn http_json_request(
+    method: &str,
+    url: &str,
+    secret: Option<&str>,
+    body: Option<&serde_json::Value>,
+) -> Result<(u16, serde_json::Value), String> {
+    let (is_tls, host, port, path) = parse_http_url(url)?;
     let body_bytes = match body {
         Some(v) => serde_json::to_vec(v).map_err(|e| e.to_string())?,
         None => Vec::new(),
@@ -495,63 +673,44 @@ pub fn http_json_request(
         .map(|s| format!("X-Relay-Secret: {}\r\n", s))
         .unwrap_or_default();
     let req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: BlueInk/2.0\r\nAccept: application/json\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: BlueInk/2.0.1\r\nAccept: application/json\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: keep-alive\r\n\r\n",
         method, path, host_hdr, sec_hdr, body_bytes.len()
     );
+    let pool_key = (host.clone(), port, is_tls);
 
-    let mut raw_resp = Vec::new();
-    if is_tls {
-        let mut root_store = rustls::RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        #[allow(deprecated)] // Pure-Rust `ring` avoids C/cmake cross-compile requirements on Android/ARM64.
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let cfg = Arc::new(
-            rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| format!("TLS protocol init failed: {}", e))?
-                .with_root_certificates(root_store)
-                .with_no_client_auth(),
-        );
-        let server_name = rustls::pki_types::ServerName::try_from(host.clone())
-            .map_err(|_| format!("Invalid TLS host name: {}", host))?;
-        let conn = rustls::ClientConnection::new(cfg, server_name)
-            .map_err(|e| format!("TLS init failed for {}: {}", host, e))?;
-        let mut tls_stream = rustls::StreamOwned::new(conn, tcp);
-        tls_stream.write_all(req.as_bytes()).map_err(|e| format!("TLS write error: {}", e))?;
-        if !body_bytes.is_empty() {
-            tls_stream.write_all(&body_bytes).map_err(|e| format!("TLS body write error: {}", e))?;
+    // 1. Try reusing a live pooled Keep-Alive connection first
+    let pooled = {
+        relay_conn_pool()
+            .lock()
+            .ok()
+            .and_then(|mut map| map.get_mut(&pool_key).and_then(|v| v.pop()))
+    };
+    if let Some(mut conn) = pooled {
+        if let Ok((status, json, keep)) = perform_http_json_once(&mut conn, req.as_bytes(), &body_bytes) {
+            if keep {
+                if let Ok(mut map) = relay_conn_pool().lock() {
+                    let list = map.entry(pool_key).or_default();
+                    if list.len() < 4 {
+                        list.push(conn);
+                    }
+                }
+            }
+            return Ok((status, json));
         }
-        tls_stream.flush().ok();
-        let _ = tls_stream.read_to_end(&mut raw_resp);
-    } else {
-        let mut s = tcp;
-        s.write_all(req.as_bytes()).map_err(|e| format!("HTTP write error: {}", e))?;
-        if !body_bytes.is_empty() {
-            s.write_all(&body_bytes).map_err(|e| format!("HTTP body write error: {}", e))?;
-        }
-        s.flush().ok();
-        let _ = s.read_to_end(&mut raw_resp);
     }
 
-    let Some(split) = raw_resp.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return Err("Empty or truncated relay response".into());
-    };
-    let headers_str = String::from_utf8_lossy(&raw_resp[..split]);
-    let status_code = headers_str
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|c| c.parse::<u16>().ok())
-        .unwrap_or(0);
-    let body_slice = &raw_resp[split + 4..];
-    let decoded = if headers_str.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-        decode_chunked_body(body_slice)
-    } else {
-        body_slice.to_vec()
-    };
-    let json = serde_json::from_slice::<serde_json::Value>(&decoded)
-        .unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": format!("HTTP {}", status_code) }));
-    Ok((status_code, json))
+    // 2. Open fresh connection (and return it to pool if Keep-Alive stays open)
+    let mut conn = open_relay_conn(&host, port, is_tls)?;
+    let (status, json, keep) = perform_http_json_once(&mut conn, req.as_bytes(), &body_bytes)?;
+    if keep {
+        if let Ok(mut map) = relay_conn_pool().lock() {
+            let list = map.entry(pool_key).or_default();
+            if list.len() < 4 {
+                list.push(conn);
+            }
+        }
+    }
+    Ok((status, json))
 }
 
 pub fn relay_register_room(

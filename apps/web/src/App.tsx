@@ -72,6 +72,8 @@ import { DevicesView } from './components/DevicesView';
 import { TransferView } from './components/TransferView';
 import { FoldersView } from './components/FoldersView';
 import { ClipboardView } from './components/ClipboardView';
+import { MobileApp } from './components/MobileApp';
+import { formatBytes } from './utils/format';
 
 const FOLDER_PERM_OPTIONS: { value: SpacePermission; label: string; description: string }[] = [
   { value: 'view_only', label: 'View only', description: 'Preview files without downloading' },
@@ -255,17 +257,19 @@ export default function App() {
     return () => bridge.stop();
   }, [status?.isHostPc, refreshShareLinks]);
 
+  const hasActiveTransfers = (status?.activeTransfers?.length || 0) > 0;
   useEffect(() => {
     if (!status) return;
+    const intervalMs = hasActiveTransfers ? 600 : 3000;
     const t = setInterval(async () => {
       refreshStatus();
       if (status.isHostPc) {
         const p = await api.getPendingConsent();
         if (p.data.ok) setPendingConsent(p.data.pending || []);
       }
-    }, 3000);
+    }, intervalMs);
     return () => clearInterval(t);
-  }, [status, refreshStatus]);
+  }, [status, hasActiveTransfers, refreshStatus]);
 
   useEffect(() => {
     if (status?.isHostPc) refreshNetwork();
@@ -341,7 +345,7 @@ export default function App() {
           if (firstDev) setHandoffTarget(firstDev);
         }
       } catch {
-        // ignore parse errors
+        // ignore transient errors
       }
     };
     const onFolderDone = (ev: Event) => {
@@ -680,6 +684,16 @@ export default function App() {
     );
   }
 
+  // Dedicated Mobile-First Android App shell (never renders the desktop sidebar UI on Android)
+  if (isAndroidApp() && status) {
+    return (
+      <>
+        <MobileApp status={status} onRefreshStatus={refreshStatus} onToast={showToast} />
+        {toast && <div className="toast-bar" role="status">{toast}</div>}
+      </>
+    );
+  }
+
   // Guest browser pairing gate (only when visiting host PC directly over Wi-Fi)
   if (authNeeded || !status) {
     return (
@@ -922,6 +936,29 @@ export default function App() {
           </nav>
 
           <div className="rail-footer">
+            {(status.activeTransfers || []).length > 0 && (() => {
+              const tx = status.activeTransfers![0];
+              const pct = tx.totalBytes > 0 ? Math.min(100, Math.round((tx.bytesDone / tx.totalBytes) * 100)) : 0;
+              return (
+                <button
+                  type="button"
+                  className="rail-live-transfer"
+                  title="View live transfer"
+                  onClick={() => { setTab('transfers'); setRailOpen(false); }}
+                >
+                  <div className="rail-live-row">
+                    <span className="rail-live-name">{tx.direction === 'incoming' ? '↓' : '↑'} {tx.fileName}</span>
+                    <span className="tabular">{pct}%</span>
+                  </div>
+                  <div className="progress-track" style={{ height: 4 }}>
+                    <div className="progress-fill" style={{ width: `${pct}%` }} />
+                  </div>
+                  {tx.speedBps > 0 && (
+                    <div className="rail-live-speed tabular">{formatBytes(tx.speedBps)}/s</div>
+                  )}
+                </button>
+              );
+            })()}
             {fwMissing && (
               <button
                 type="button"
@@ -1048,6 +1085,7 @@ export default function App() {
 
           {tab === 'transfers' && (
             <TransferView
+              activeTransfers={status.activeTransfers || []}
               batches={transfers}
               history={status.transfers}
               receivedDir={status.receivedDir}
