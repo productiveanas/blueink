@@ -3,6 +3,7 @@ import {
   Clipboard,
   FolderUp,
   Laptop,
+  Link2,
   Lock,
   Mic,
   MicOff,
@@ -32,6 +33,7 @@ interface DevicesViewProps {
   onConnectPeer: (peer: DiscoveredPeer) => void;
   onSendFiles: (device: PairedDevice, files?: FileList | null) => void;
   onSendFolder?: (device: PairedDevice) => void;
+  onSendLink?: (device: PairedDevice) => void;
   onOpenPermissions: (device: PairedDevice) => void;
   onOpenClipboard: (device: PairedDevice) => void;
   onRemoveDevice: (device: PairedDevice) => void;
@@ -52,6 +54,7 @@ export function DevicesView({
   onConnectPeer,
   onSendFiles,
   onSendFolder,
+  onSendLink,
   onOpenPermissions,
   onOpenClipboard,
   onRemoveDevice,
@@ -262,11 +265,22 @@ export function DevicesView({
                   <button
                     type="button"
                     className="btn"
-                    title="Send folder (.zip)"
+                    title="Send folder"
                     aria-label={`Send folder to ${dev.name}`}
                     onClick={() => onSendFolder(dev)}
                   >
                     <FolderUp size={14} />
+                  </button>
+                )}
+                {onSendLink && (
+                  <button
+                    type="button"
+                    className="btn"
+                    title="Open link on device"
+                    aria-label={`Send link to ${dev.name}`}
+                    onClick={() => onSendLink(dev)}
+                  >
+                    <Link2 size={14} />
                   </button>
                 )}
                 <button

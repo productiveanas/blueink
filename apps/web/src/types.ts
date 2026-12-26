@@ -15,6 +15,7 @@ export interface PairedDevice {
   transport: 'lan' | 'relay' | string;
   verificationCode?: string | null;
   allowClipboard: boolean;
+  autoOpenLinks?: boolean;
   allowedFolderIds: string[];
   pairedUnix: number;
   lastSeenUnix: number;
@@ -79,10 +80,24 @@ export interface ShareLinkItem {
   spaceId: string;
   relPath: string;
   permission: SpacePermission;
+  mode?: 'share' | 'drop_box';
+  burnAfterRead?: boolean;
+  maxUploadBytes?: number | null;
+  receivedBytes?: number;
+  dropUrl?: string | null;
   hasPin: boolean;
   expiresUnix: number | null;
   url: string;
   ipUrl: string;
+}
+
+export interface HandoffItem {
+  id: string;
+  url: string;
+  device_id: string;
+  sender_name: string;
+  auto_open: boolean;
+  created_unix: number;
 }
 
 export interface PendingConsentRequest {
@@ -99,12 +114,15 @@ export interface PendingConsentRequest {
 
 export interface ClipboardEntry {
   id: string;
-  kind?: 'text' | 'image';
+  kind?: 'text' | 'image' | 'burn';
   text: string;
   image_id?: string | null;
   mime?: string | null;
   size_bytes?: number | null;
   file_name?: string | null;
+  burn_id?: string | null;
+  expires_unix?: number | null;
+  burned?: boolean;
   sender_name: string;
   created_unix: number;
 }
@@ -164,6 +182,7 @@ export interface DaemonStatus {
   clipboard: string;
   clipboardSeq?: number;
   clipboardHistory?: ClipboardEntry[];
+  pendingHandoffs?: HandoffItem[];
   anywhere: AnywhereStatus | null;
   tapLink?: TapLinkInfo | null;
   nearbyVisible?: boolean;

@@ -13,11 +13,11 @@
 
 <p align="center">
   <a href="https://github.com/productiveanas/blueink/releases/latest">
-    <img src="https://img.shields.io/badge/Download_Latest-Windows_%C2%B7_macOS_%C2%B7_Linux-2563EB?style=for-the-badge" alt="Download Latest Release" />
+    <img src="https://img.shields.io/badge/Download_Latest-Windows_%C2%B7_macOS_%C2%B7_Linux_%C2%B7_Android-2563EB?style=for-the-badge" alt="Download Latest Release" />
   </a>
   &nbsp;
   <a href="https://github.com/productiveanas/blueink/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.6.0-0F172A?style=for-the-badge" alt="Release v1.6.0" />
+    <img src="https://img.shields.io/badge/Release-v2.0.0-0F172A?style=for-the-badge" alt="Release v2.0.0" />
   </a>
   &nbsp;
   <a href="https://blueink.redlineseal.com">
@@ -33,10 +33,11 @@ Grab the latest build directly from **[BlueInk Releases](https://github.com/prod
 
 | Platform | Download | Notes |
 | :--- | :--- | :--- |
-| **Windows 10 / 11 (x64)** | `BlueInk_1.6.0_x64-setup.exe` or `.msi` | Adaptive 3-tier UI (down to `560px` half-screen snap), native Explorer drag-and-drop for files & folders, `Ctrl+K` quick actions, signed auto-updates, silent login autostart, System Tray mode, Explorer right-click **Send with BlueInk**, opt-in **Auto-sync PC clipboard**, and Wi-Fi firewall setup. |
-| **macOS 14+ (Apple Silicon)** | `BlueInk_1.6.0_aarch64.dmg` | Drag **BlueInk** into **Applications**. Includes native drag-and-drop, `Cmd+K` quick actions, and signed automatic updates. |
-| **Linux (x64)** | `BlueInk_1.6.0_amd64.AppImage` or `.deb` | Run directly or install via `.deb`. Headless CLI (`blueink`) stays free of desktop dependencies. |
-| **Phone / Tablet / Any Browser** | No install required | Open **[blueink.redlineseal.com](https://blueink.redlineseal.com)** (installable PWA with **Download Folder (.zip)**, **Upload Here** for shared folders, WebRTC P2P, streaming multi-GB downloads, Snap Photo, and Android Share Sheet). |
+| **Windows 10 / 11 (x64)** | `BlueInk_2.0.0_x64-setup.exe` or `.msi` | Fixed Explorer right-click **Send with BlueInk** (auto-healed on launch), native drag-and-drop, Blind Drop Box links, Instant Handoff, Burn-After-Read, adaptive 3-tier UI (`>= 560px`), signed auto-updates, tray mode, and clipboard auto-sync. |
+| **macOS 14+ (Apple Silicon)** | `BlueInk_2.0.0_aarch64.dmg` | Drag **BlueInk** into **Applications**. Includes Blind Drop Box, Instant Handoff, Burn-After-Read, native drag-and-drop, and signed auto-updates. |
+| **Linux (x64)** | `BlueInk_2.0.0_amd64.AppImage` or `.deb` | Run directly or install via `.deb`. Headless CLI (`blueink`) stays free of desktop dependencies. |
+| **Android 7+ (arm64)** | `BlueInk_2.0.0_android-arm64.apk` | Native signed `.apk` with Scoped Storage folder picker (`ACTION_OPEN_DOCUMENT_TREE`), foreground service surviving screen lock, native Share Sheet (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`), and `MulticastLock` same-Wi-Fi discovery. |
+| **Phone / Tablet / Any Browser** | No install required | Open **[blueink.redlineseal.com](https://blueink.redlineseal.com)** (also hosts write-only **`/drop/<code>`** Blind Drop Boxes). |
 
 *Already running an older `v1.x` build? Open **Settings → Check → Update & Restart** to upgrade inside the app.*
 

@@ -80,3 +80,79 @@ jobs:
       - name: Verify Tauri v2 Windows desktop app compiles
         working-directory: apps/desktop/src-tauri
         run: cargo check --all-targets
+
+  android-apk:
+    needs: web
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: blueink-web-dist
+          path: apps/web/dist
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop/src-tauri -> target"
+      - name: Initialize & patch Android project
+        run: |
+          npm install --no-save @tauri-apps/cli@2
+          cd apps/desktop
+          npx tauri android init --ci
+          cd ../..
+          node scripts/patch_android_project.mjs
+      - name: Decode Android release keystore & build signed ARM64 APK
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -e
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$(ls -d $ANDROID_HOME/ndk/* | sort -V | tail -n1)}"
+          echo "Using ANDROID_HOME=$ANDROID_HOME ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/blueink-release.keystore"
+            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/blueink-release.keystore"
+          fi
+          cd apps/desktop
+          npx tauri android build --apk --target aarch64
+          cd ../..
+          mkdir -p dist
+          APK_SRC=$(find apps/desktop/src-tauri/gen/android/app/build/outputs/apk -name "*release*.apk" | head -n1)
+          test -n "$APK_SRC"
+          cp "$APK_SRC" dist/BlueInk_2.0.0_android-arm64.apk
+          rm -f "$RUNNER_TEMP/blueink-release.keystore"
+          ls -lh dist/BlueInk_2.0.0_android-arm64.apk
+      - name: Gate 2 — Verify APK Signature & Manifest Badging
+        run: |
+          set -e
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n1)
+          APK=dist/BlueInk_2.0.0_android-arm64.apk
+          "$BUILD_TOOLS/apksigner" verify --verbose "$APK"
+          "$BUILD_TOOLS/aapt2" dump badging "$APK" > /tmp/badging.txt
+          grep -E "package:|native-code:|FOREGROUND_SERVICE_DATA_SYNC|CHANGE_WIFI_MULTICAST_STATE" /tmp/badging.txt
+          grep -q "versionName='2.0.0'" /tmp/badging.txt
+          grep -q "arm64-v8a" /tmp/badging.txt
+          grep -q "FOREGROUND_SERVICE_DATA_SYNC" /tmp/badging.txt
+          grep -q "CHANGE_WIFI_MULTICAST_STATE" /tmp/badging.txt
+          "$BUILD_TOOLS/aapt2" dump xmltree "$APK" --file AndroidManifest.xml > /tmp/manifest.txt
+          grep -q "android.intent.action.SEND" /tmp/manifest.txt
+          grep -q "android.intent.action.SEND_MULTIPLE" /tmp/manifest.txt
+          grep -q "networkSecurityConfig" /tmp/manifest.txt
+          echo "GATE_2_APK_VERIFIED=true"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blueink-android-apk
+          path: dist/BlueInk_2.0.0_android-arm64.apk
+          retention-days: 3

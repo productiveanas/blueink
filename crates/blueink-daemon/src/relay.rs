@@ -459,8 +459,9 @@ fn parse_http_url(url: &str) -> Result<(bool, String, u16, String), String> {
     Ok((is_tls, host, port, path.to_string()))
 }
 
-/// Minimal HTTP/HTTPS JSON client using OS-native TLS (`native-tls`: Schannel on Windows,
-/// Security.framework on macOS, OpenSSL on Linux) so all RSA/ECDSA cloud certs verify cleanly.
+/// Minimal HTTP/HTTPS JSON client using pure-Rust `rustls` (`ring`) + `webpki-roots`
+/// so RSA/ECDSA cloud certs verify cleanly across Windows, macOS, Linux, and Android
+/// with zero OpenSSL / C library dependency.
 pub fn http_json_request(
     method: &str,
     url: &str,
@@ -494,17 +495,27 @@ pub fn http_json_request(
         .map(|s| format!("X-Relay-Secret: {}\r\n", s))
         .unwrap_or_default();
     let req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: BlueInk/1.0\r\nAccept: application/json\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: BlueInk/2.0\r\nAccept: application/json\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
         method, path, host_hdr, sec_hdr, body_bytes.len()
     );
 
     let mut raw_resp = Vec::new();
     if is_tls {
-        let connector = native_tls::TlsConnector::new()
-            .map_err(|e| format!("TLS init failed: {}", e))?;
-        let mut tls_stream = connector
-            .connect(&host, tcp)
-            .map_err(|e| format!("TLS handshake failed for {}: {}", host, e))?;
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("TLS protocol init failed: {}", e))?
+                .with_root_certificates(root_store)
+                .with_no_client_auth(),
+        );
+        let server_name = rustls::pki_types::ServerName::try_from(host.clone())
+            .map_err(|_| format!("Invalid TLS host name: {}", host))?;
+        let conn = rustls::ClientConnection::new(cfg, server_name)
+            .map_err(|e| format!("TLS init failed for {}: {}", host, e))?;
+        let mut tls_stream = rustls::StreamOwned::new(conn, tcp);
         tls_stream.write_all(req.as_bytes()).map_err(|e| format!("TLS write error: {}", e))?;
         if !body_bytes.is_empty() {
             tls_stream.write_all(&body_bytes).map_err(|e| format!("TLS body write error: {}", e))?;

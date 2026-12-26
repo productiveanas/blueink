@@ -82,8 +82,71 @@ jobs:
           name: ${{ matrix.asset }}
           path: dist/${{ matrix.asset }}
 
+  android-apk:
+    needs: build-web
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: blueink-web-dist
+          path: apps/web/dist
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop/src-tauri -> target"
+      - name: Initialize & patch Android project
+        run: |
+          npm install --no-save @tauri-apps/cli@2
+          cd apps/desktop
+          npx tauri android init --ci
+          cd ../..
+          node scripts/patch_android_project.mjs
+      - name: Decode keystore & build signed ARM64 APK
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -e
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$(ls -d $ANDROID_HOME/ndk/* | sort -V | tail -n1)}"
+          VER="${GITHUB_REF_NAME#v}"
+          echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/blueink-release.keystore"
+          export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/blueink-release.keystore"
+          cd apps/desktop
+          npx tauri android build --apk --target aarch64
+          cd ../..
+          mkdir -p dist
+          APK_SRC=$(find apps/desktop/src-tauri/gen/android/app/build/outputs/apk -name "*release*.apk" | head -n1)
+          test -n "$APK_SRC"
+          cp "$APK_SRC" "dist/BlueInk_${VER}_android-arm64.apk"
+          rm -f "$RUNNER_TEMP/blueink-release.keystore"
+      - name: Verify APK signature & manifest
+        run: |
+          set -e
+          VER="${GITHUB_REF_NAME#v}"
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n1)
+          APK="dist/BlueInk_${VER}_android-arm64.apk"
+          "$BUILD_TOOLS/apksigner" verify --verbose "$APK"
+          "$BUILD_TOOLS/aapt2" dump badging "$APK" | grep -E "package:|native-code:"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blueink-cli-android-apk
+          path: dist/BlueInk_*_android-arm64.apk
+
   publish-cli:
-    needs: [build-web, desktop-installers]
+    needs: [build-web, desktop-installers, android-apk]
     if: always() && needs.build-web.result == 'success'
     runs-on: ubuntu-latest
     steps:
@@ -94,18 +157,17 @@ jobs:
           merge-multiple: true
       - run: |
           set -e
-          if ! ls dist/blueink-* >/dev/null 2>&1; then
-            echo "No CLI artifacts available to publish."
+          if ! ls dist/* >/dev/null 2>&1; then
+            echo "No CLI/APK artifacts available to publish."
             exit 0
           fi
           cd dist
-          sha256sum blueink-* > SHA256SUMS.txt
+          sha256sum blueink-* BlueInk_* 2>/dev/null > SHA256SUMS.txt || sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
-        if: hashFiles('dist/blueink-*') != ''
+        if: hashFiles('dist/*') != ''
         with:
           tag_name: ${{ github.ref_name }}
           files: |
-            dist/blueink-*
-            dist/SHA256SUMS.txt
+            dist/*
           generate_release_notes: false

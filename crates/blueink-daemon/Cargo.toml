@@ -27,9 +27,9 @@ qrcode = "0.14"
 rand_core = { version = "0.6", features = ["getrandom"] }
 rcgen = { version = "0.14", default-features = false }
 rust-embed = "8"
-rustls = { version = "0.23", default-features = false, features = ["std"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pure = "0.15"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-native-tls = "0.2"
+webpki-roots = "0.26"
 zip = { version = "2", default-features = false, features = ["deflate"] }

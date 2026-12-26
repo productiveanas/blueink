@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Enforce HTTPS for all internet traffic (including api.redlineseal.com relay) -->
+    <base-config cleartextTrafficPermitted="false" />
+    <!-- Allow cleartext HTTP only for local Rust daemon (:4310) and offline LAN/hotspot peers -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="true">local</domain>
+    </domain-config>
+</network-security-config>

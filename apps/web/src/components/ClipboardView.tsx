@@ -6,6 +6,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Flame,
   Image as ImageIcon,
   Send,
   Trash2,
@@ -25,8 +26,10 @@ interface ClipboardViewProps {
   autoSyncPaused?: boolean;
   onToggleAutoSync?: (enabled: boolean) => Promise<void>;
   onToggleAutoSyncPaused?: (paused: boolean) => Promise<void>;
-  onSend: (text: string) => Promise<void>;
+  onSend: (text: string, burnAfterRead?: boolean) => Promise<void>;
   onSendImage: (file: File | Blob, fileName?: string) => Promise<void>;
+  onReadBurn?: (burnId: string) => Promise<{ ok: boolean; text?: string; error?: string }>;
+  onHandoffUrl?: (url: string) => Promise<void>;
   onCopy: (text: string) => void;
   onCopyImage: (entry: ClipboardEntry) => Promise<void>;
   onClear: () => Promise<void>;
@@ -50,6 +53,8 @@ export function ClipboardView({
   onToggleAutoSyncPaused,
   onSend,
   onSendImage,
+  onReadBurn,
+  onHandoffUrl,
   onCopy,
   onCopyImage,
   onClear,
@@ -57,6 +62,8 @@ export function ClipboardView({
 }: ClipboardViewProps) {
   const [sending, setSending] = useState(false);
   const [sendingImage, setSendingImage] = useState(false);
+  const [burnMode, setBurnMode] = useState(false);
+  const [revealedBurns, setRevealedBurns] = useState<Record<string, string>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [pasteErr, setPasteErr] = useState('');
   const imageInputRef = useRef<HTMLInputElement | null>(null);
@@ -100,7 +107,8 @@ export function ClipboardView({
     if (!text) return;
     setSending(true);
     try {
-      await onSend(draft);
+      await onSend(draft, burnMode);
+      if (burnMode) setBurnMode(false);
     } finally {
       setSending(false);
     }
@@ -178,9 +186,20 @@ export function ClipboardView({
               {copiedId === 'draft' ? <Check size={14} /> : <Copy size={14} />} {copiedId === 'draft' ? 'Copied' : 'Copy'}
             </button>
           </div>
-          <button type="submit" className="btn primary" disabled={sending || !draft.trim()}>
-            <Send size={14} /> {sending ? 'Sending…' : 'Send'}
-          </button>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+            <button
+              type="button"
+              className={`btn sm ${burnMode ? 'primary' : ''}`}
+              aria-pressed={burnMode}
+              onClick={() => setBurnMode((v) => !v)}
+              title="One-time secret auto-expires in 5 minutes and is wiped after first view"
+            >
+              <Flame size={13} /> {burnMode ? 'Burn After Read: On (5m)' : 'Burn After Read'}
+            </button>
+            <button type="submit" className="btn primary" disabled={sending || !draft.trim()}>
+              <Send size={14} /> {sending ? 'Sending…' : burnMode ? 'Send Secret' : 'Send'}
+            </button>
+          </div>
         </div>
       </form>
 
@@ -285,6 +304,43 @@ export function ClipboardView({
               );
             }
 
+            if (entry.kind === 'burn' && entry.burn_id) {
+              const revealed = revealedBurns[entry.burn_id];
+              return (
+                <div key={entry.id} className="clipboard-item-card">
+                  <div className="clipboard-item-head">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                      <span className="status-pill accent"><Flame size={11} style={{ marginRight: 4 }} />One-time secret</span>
+                      <span className="clipboard-time">{entry.sender_name} · {entry.burned && !revealed ? 'Burned' : '5m TTL'}</span>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                      {revealed ? (
+                        <button type="button" className="btn sm" onClick={() => handleCopyItem(entry.id, revealed)}>
+                          {copiedId === entry.id ? <Check size={13} /> : <Copy size={13} />} {copiedId === entry.id ? 'Copied' : 'Copy'}
+                        </button>
+                      ) : !entry.burned && onReadBurn ? (
+                        <button
+                          type="button"
+                          className="btn sm primary"
+                          onClick={async () => {
+                            const r = await onReadBurn(entry.burn_id!);
+                            if (r.ok && typeof r.text === 'string') {
+                              setRevealedBurns((prev) => ({ ...prev, [entry.burn_id!]: r.text! }));
+                            }
+                          }}
+                        >
+                          <Flame size={13} /> Reveal &amp; Burn
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                  <div className="clipboard-item-text" style={revealed ? undefined : { color: 'var(--text-muted)', fontStyle: 'italic' }}>
+                    {revealed ?? (entry.burned ? 'This secret was viewed and permanently wiped from memory.' : '•••••••••• (hidden until opened once)')}
+                  </div>
+                </div>
+              );
+            }
+
             const url = isSafeUrl(entry.text);
             return (
               <div key={entry.id} className="clipboard-item-card">
@@ -294,6 +350,11 @@ export function ClipboardView({
                     <span className="clipboard-time">{formatRelativeTime(entry.created_unix) || 'just now'}</span>
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                    {url && onHandoffUrl && (
+                      <button type="button" className="btn sm" onClick={() => onHandoffUrl(entry.text.trim())}>
+                        <Send size={12} /> Open on Device
+                      </button>
+                    )}
                     {url && (
                       <a
                         className="btn sm"

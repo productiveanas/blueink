@@ -2,6 +2,16 @@
 
 All notable changes to BlueInk follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.0.0] - 2026-12-26
+### Added
+- **Native Signed Android App (`BlueInk_2.0.0_android-arm64.apk`):** Tauri v2 Mobile build with clean desktop/mobile Rust gating, pure-Rust `rustls` (`ring` + `webpki-roots`), `network_security_config.xml` enforcing HTTPS for internet traffic while permitting cleartext HTTP for `127.0.0.1` / `localhost` / `*.local`, `ACTION_OPEN_DOCUMENT_TREE` native folder picker preserving nested subfolders via `ContentResolver.openInputStream`, `BlueInkTransferService` (`FOREGROUND_SERVICE_DATA_SYNC` + `PARTIAL_WAKE_LOCK` + progress notifications), `ACTION_SEND` / `ACTION_SEND_MULTIPLE` Share Sheet intake, and `WifiManager.MulticastLock` LAN auto-discovery.
+- **Cross-Internet Blind Drop Box (`/drop/<code>`):** Create strictly write-only Drop Box links from **Shared Folders** (optional PIN, expiry, max upload cap). Senders open `https://blueink.redlineseal.com/drop/<code>` in any browser (zero app, zero account), drop files or folders E2EE straight to your PC folder, and cannot list or read existing contents (`403 Forbidden`).
+- **Cross-OS Instant Handoff ("Open Link on Device"):** 1-click safe link handoff strictly restricted to `http://` / `https://` URLs with per-device opt-in **Auto-open links** (defaults to safe 1-click prompt).
+- **Burn-After-Read Secrets & One-Time Drops:** Volatile in-memory 5-minute secrets (`POST /api/burn/:id/read` + E2EE `burn_read`) never written to `state.enc` and returning `410 Gone` after first view; one-time `burnAfterRead` option on Share Links and Quick Send offers.
+
+### Fixed
+- **Windows Explorer "Send with BlueInk":** Enabled `"withGlobalTauri": true` in `tauri.conf.json` so `blueink://send-files` and `blueink://drag-drop` listeners actually fire, fixed `installer-hooks.nsh` to target `blueink-desktop.exe`, added zero-UAC `HKCU` startup self-healing for `.msi` auto-updates, added `window.focus` drain fallback, used `FilePath::into_path()`, and returned `400` instead of silent empty `200` when no valid offers are staged.
+
 ## [1.6.0] - 2026-12-26
 ### Added
 - **Bulletproof 3-Tier Adaptive Desktop Shell:** Eliminated the `768px`–`820px` CSS Grid collision permanently by moving overlays outside `.app-shell` and adding dedicated Wide (`>= 960px`, `232px` rail), Compact Desktop (`640px–959px`, `68px` icon-only mini rail with tooltips), and Mobile (`<= 639px`, bottom tab bar + fixed drawer) tiers; lowered `minWidth` to `560px` for crisp half-screen snapping.

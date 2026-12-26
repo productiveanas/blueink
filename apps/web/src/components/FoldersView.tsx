@@ -13,7 +13,16 @@ interface FoldersViewProps {
   onUpdatePerm: (spaceId: string, permission: SpacePermission) => void;
   onRemoveFolder: (space: SharedSpace) => void;
   onToggleDeviceFolder: (device: PairedDevice, spaceId: string) => void;
-  onCreateShareLink?: (payload: { spaceId: string; relPath: string; permission: SpacePermission; pin?: string; expiresIn?: string }) => Promise<void>;
+  onCreateShareLink?: (payload: {
+    spaceId: string;
+    relPath: string;
+    permission: SpacePermission;
+    mode?: 'share' | 'drop_box';
+    burnAfterRead?: boolean;
+    maxUploadMb?: number;
+    pin?: string;
+    expiresIn?: string;
+  }) => Promise<void>;
   onDeleteShareLink?: (code: string) => Promise<void>;
 }
 
@@ -24,10 +33,23 @@ const PERM_OPTIONS: { value: SpacePermission; label: string; description: string
 ];
 
 const EXPIRY_OPTIONS: { value: string; label: string; description: string }[] = [
+  { value: '5m', label: '5 minutes', description: 'Expires quickly for sensitive items' },
   { value: '1h', label: '1 hour', description: 'Link expires automatically after 1 hour' },
   { value: '24h', label: '24 hours', description: 'Link expires automatically tomorrow' },
   { value: '7d', label: '7 days', description: 'Link stays active for one week' },
   { value: 'never', label: 'No expiry', description: 'Active until you revoke it' },
+];
+
+const LINK_MODE_OPTIONS: { value: 'share' | 'drop_box'; label: string; description: string }[] = [
+  { value: 'drop_box', label: 'Blind Drop Box (receive files)', description: 'Write-only cross-internet link — senders cannot view existing files' },
+  { value: 'share', label: 'Share Link (browse / download)', description: 'View, download, or collaborate over local Wi-Fi' },
+];
+
+const DROP_CAP_OPTIONS: { value: string; label: string; description: string }[] = [
+  { value: '100', label: '100 MB max', description: 'Best for documents and photos' },
+  { value: '500', label: '500 MB max', description: 'Good for short videos or archives' },
+  { value: '2048', label: '2 GB max', description: 'Large project handoffs' },
+  { value: '0', label: 'No limit', description: 'Accept up to daemon upload limit' },
 ];
 
 export function FoldersView({
@@ -42,8 +64,11 @@ export function FoldersView({
   onDeleteShareLink,
 }: FoldersViewProps) {
   const [linkTarget, setLinkTarget] = useState<SharedSpace | null>(null);
+  const [linkMode, setLinkMode] = useState<'share' | 'drop_box'>('drop_box');
   const [linkPerm, setLinkPerm] = useState<SpacePermission>('read_download');
   const [linkExpiry, setLinkExpiry] = useState('24h');
+  const [linkMaxMb, setLinkMaxMb] = useState('500');
+  const [linkBurn, setLinkBurn] = useState(false);
   const [linkPin, setLinkPin] = useState('');
   const [creating, setCreating] = useState(false);
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
@@ -53,15 +78,20 @@ export function FoldersView({
     if (!linkTarget || !onCreateShareLink) return;
     setCreating(true);
     try {
+      const capNum = Number(linkMaxMb) || 0;
       await onCreateShareLink({
         spaceId: linkTarget.id,
         relPath: '',
-        permission: linkPerm,
+        permission: linkMode === 'drop_box' ? 'drop_two_way' : linkPerm,
+        mode: linkMode,
+        burnAfterRead: linkMode === 'share' ? linkBurn : false,
+        maxUploadMb: linkMode === 'drop_box' && capNum > 0 ? capNum : undefined,
         pin: linkPin.trim() || undefined,
-        expiresIn: linkExpiry === 'never' ? undefined : linkExpiry,
+        expiresIn: linkMode === 'share' && linkBurn ? '5m' : linkExpiry === 'never' ? undefined : linkExpiry,
       });
       setLinkTarget(null);
       setLinkPin('');
+      setLinkBurn(false);
     } finally {
       setCreating(false);
     }
@@ -118,13 +148,16 @@ export function FoldersView({
                       className="btn sm"
                       title="Create private link"
                       onClick={() => {
+                        setLinkMode('drop_box');
                         setLinkPerm(sp.permission);
                         setLinkExpiry('24h');
+                        setLinkMaxMb('500');
+                        setLinkBurn(false);
                         setLinkPin('');
                         setLinkTarget(sp);
                       }}
                     >
-                      <Link2 size={13} /> Link
+                      <Link2 size={13} /> Link / Drop
                     </button>
                   )}
                   <button
@@ -192,10 +225,11 @@ export function FoldersView({
                       >
                         <div style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                           <span style={{ fontFamily: "'JetBrains Mono', ui-monospace, monospace", fontWeight: 600 }}>
-                            /s/{lnk.code}
+                            {lnk.mode === 'drop_box' ? `/drop/${lnk.code}` : `/s/${lnk.code}`}
                           </span>
                           <span style={{ color: 'var(--text-muted)', marginLeft: 6 }}>
-                            {lnk.hasPin ? 'PIN' : 'Open'} · {lnk.permission === 'drop_two_way' ? 'Upload' : lnk.permission === 'view_only' ? 'View' : 'Download'}
+                            {lnk.mode === 'drop_box' ? 'Drop Box · Write-only' : lnk.burnAfterRead ? 'Burn after read' : lnk.permission === 'drop_two_way' ? 'Upload' : lnk.permission === 'view_only' ? 'View' : 'Download'}
+                            {lnk.hasPin ? ' · PIN' : ''}
                           </span>
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
@@ -203,7 +237,7 @@ export function FoldersView({
                             type="button"
                             className="btn sm"
                             onClick={async () => {
-                              const ok = await safeCopyText(lnk.url || lnk.ipUrl);
+                              const ok = await safeCopyText(lnk.dropUrl || lnk.url || lnk.ipUrl);
                               if (ok) {
                                 setCopiedCode(lnk.code);
                                 setTimeout(() => setCopiedCode((c) => (c === lnk.code ? null : c)), 1500);
@@ -235,19 +269,50 @@ export function FoldersView({
 
       <NativeDialog
         open={Boolean(linkTarget)}
-        title={linkTarget ? `Create Private Link — ${linkTarget.name}` : 'Create Private Link'}
+        title={linkTarget ? `Create Link or Drop Box — ${linkTarget.name}` : 'Create Link'}
         onClose={() => setLinkTarget(null)}
       >
         <form onSubmit={handleCreateSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 13 }}>
-          <ModernSelect<SpacePermission>
-            label="Access level"
-            value={linkPerm}
-            options={PERM_OPTIONS}
-            onChange={setLinkPerm}
+          <ModernSelect<'share' | 'drop_box'>
+            label="Link type"
+            value={linkMode}
+            options={LINK_MODE_OPTIONS}
+            onChange={setLinkMode}
           />
+          {linkMode === 'drop_box' ? (
+            <ModernSelect
+              label="Max total uploads"
+              value={linkMaxMb}
+              options={DROP_CAP_OPTIONS}
+              onChange={setLinkMaxMb}
+            />
+          ) : (
+            <>
+              <ModernSelect<SpacePermission>
+                label="Access level"
+                value={linkPerm}
+                options={PERM_OPTIONS}
+                onChange={setLinkPerm}
+              />
+              <div className="perm-row" style={{ gap: 10 }}>
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: '0.84rem' }}>Burn After Read (1 download · 5m)</div>
+                  <div style={{ fontSize: '0.73rem', color: 'var(--text-secondary)' }}>Auto-revokes right after the first download</div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  className="toggle-switch"
+                  aria-checked={linkBurn}
+                  aria-label="Burn After Read"
+                  onClick={() => setLinkBurn((v) => !v)}
+                />
+              </div>
+            </>
+          )}
           <ModernSelect
             label="Expires after"
-            value={linkExpiry}
+            value={linkMode === 'share' && linkBurn ? '5m' : linkExpiry}
             options={EXPIRY_OPTIONS}
             onChange={setLinkExpiry}
           />
@@ -262,7 +327,7 @@ export function FoldersView({
             />
           </div>
           <button type="submit" className="btn primary" disabled={creating} style={{ height: 40 }}>
-            {creating ? 'Creating…' : 'Create Private Link'}
+            {creating ? 'Creating…' : linkMode === 'drop_box' ? 'Create Blind Drop Box' : 'Create Private Link'}
           </button>
         </form>
       </NativeDialog>

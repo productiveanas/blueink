@@ -11,11 +11,11 @@
 
   ; Register "Send with BlueInk" in Windows Explorer right-click menu (HKLM for perMachine install)
   WriteRegStr HKLM "Software\Classes\*\shell\BlueInkSend" "" "Send with BlueInk"
-  WriteRegStr HKLM "Software\Classes\*\shell\BlueInkSend" "Icon" "$INSTDIR\BlueInk.exe,0"
-  WriteRegStr HKLM "Software\Classes\*\shell\BlueInkSend\command" "" '"$INSTDIR\BlueInk.exe" --send "%1"'
+  WriteRegStr HKLM "Software\Classes\*\shell\BlueInkSend" "Icon" "$INSTDIR\blueink-desktop.exe,0"
+  WriteRegStr HKLM "Software\Classes\*\shell\BlueInkSend\command" "" '"$INSTDIR\blueink-desktop.exe" --send "%1"'
   WriteRegStr HKLM "Software\Classes\Directory\shell\BlueInkSend" "" "Send with BlueInk"
-  WriteRegStr HKLM "Software\Classes\Directory\shell\BlueInkSend" "Icon" "$INSTDIR\BlueInk.exe,0"
-  WriteRegStr HKLM "Software\Classes\Directory\shell\BlueInkSend\command" "" '"$INSTDIR\BlueInk.exe" --send "%1"'
+  WriteRegStr HKLM "Software\Classes\Directory\shell\BlueInkSend" "Icon" "$INSTDIR\blueink-desktop.exe,0"
+  WriteRegStr HKLM "Software\Classes\Directory\shell\BlueInkSend\command" "" '"$INSTDIR\blueink-desktop.exe" --send "%1"'
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL

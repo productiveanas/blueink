@@ -4,6 +4,8 @@ import {
   Clipboard,
   Copy,
   Download,
+  ExternalLink,
+  Flame,
   FolderOpen,
   FolderUp,
   Laptop,
@@ -29,7 +31,9 @@ import {
   getAutostart,
   initApiBase,
   installDesktopUpdate,
+  isAndroidApp,
   isTauriDesktop,
+  openExternalSafeUrl,
   pickNativeFiles,
   pickNativeFolder,
   setAutostart,
@@ -132,10 +136,14 @@ export default function App() {
   const [newFolderPerm, setNewFolderPerm] = useState<SpacePermission>('read_download');
   const [newFolderDeviceIds, setNewFolderDeviceIds] = useState<string[]>([]);
 
-  // v1.6.0 Drag-and-Drop & Ctrl+K Command Palette
+  // v1.6.0 Drag-and-Drop & Ctrl+K Command Palette + v2.0.0 Handoff & Burn
   const [dragActive, setDragActive] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [cmdQuery, setCmdQuery] = useState('');
+  const [handoffTarget, setHandoffTarget] = useState<PairedDevice | null>(null);
+  const [handoffUrlDraft, setHandoffUrlDraft] = useState('');
+  const [quickSendBurn, setQuickSendBurn] = useState(false);
+  const autoOpenedHandoffsRef = useRef<Set<string>>(new Set());
   const hiddenFolderRef = useRef<HTMLInputElement | null>(null);
 
   const [permDevice, setPermDevice] = useState<PairedDevice | null>(null);
@@ -292,9 +300,12 @@ export default function App() {
     };
     const scheduleDrain = () => {
       if (sendBatchTimerRef.current) clearTimeout(sendBatchTimerRef.current);
-      sendBatchTimerRef.current = setTimeout(() => { drain(); }, 250);
+      sendBatchTimerRef.current = setTimeout(() => { drain(); }, 180);
     };
+    const onFocusDrain = () => { scheduleDrain(); };
     drain();
+    window.addEventListener('focus', onFocusDrain);
+    document.addEventListener('visibilitychange', onFocusDrain);
     let unlisten: (() => void) | undefined;
     const listenFn = window.__TAURI__?.event?.listen;
     if (listenFn) {
@@ -304,10 +315,66 @@ export default function App() {
     }
     return () => {
       active = false;
+      window.removeEventListener('focus', onFocusDrain);
+      document.removeEventListener('visibilitychange', onFocusDrain);
       if (sendBatchTimerRef.current) clearTimeout(sendBatchTimerRef.current);
       unlisten?.();
     };
   }, []);
+
+  // Native Android Share Sheet & Folder Picker listeners
+  useEffect(() => {
+    if (!isAndroidApp()) return undefined;
+    const drainAndroidShare = () => {
+      try {
+        const raw = window.BlueInkAndroid?.takePendingSharedItems?.();
+        if (!raw) return;
+        const items = JSON.parse(raw) as { type: string; path?: string; url?: string; text?: string }[];
+        const paths = items.filter((i) => i.type === 'file' && i.path).map((i) => i.path!);
+        const urlItem = items.find((i) => i.type === 'url' && i.url);
+        if (paths.length > 0) {
+          setPendingSendPaths((prev) => [...new Set([...prev, ...paths])]);
+        }
+        if (urlItem?.url) {
+          setHandoffUrlDraft(urlItem.url);
+          const firstDev = status?.devices?.find((d) => d.online) || status?.devices?.[0];
+          if (firstDev) setHandoffTarget(firstDev);
+        }
+      } catch {
+        // ignore parse errors
+      }
+    };
+    const onFolderDone = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ ok?: boolean; cancelled?: boolean; count?: number; folder?: string; error?: string }>).detail;
+      if (detail?.cancelled) return;
+      if (detail?.ok) {
+        refreshStatus();
+        showToast(`Queued ${detail.count} file(s) from ${detail.folder || 'folder'}`);
+      } else if (detail?.error) {
+        showToast(detail.error);
+      }
+    };
+    drainAndroidShare();
+    window.addEventListener('blueink-android-share', drainAndroidShare);
+    window.addEventListener('blueink-android-folder-done', onFolderDone);
+    return () => {
+      window.removeEventListener('blueink-android-share', drainAndroidShare);
+      window.removeEventListener('blueink-android-folder-done', onFolderDone);
+    };
+  }, [refreshStatus, showToast, status?.devices]);
+
+  // Auto-open opt-in incoming Handoff links (strictly http/https only)
+  useEffect(() => {
+    const incoming = status?.pendingHandoffs || [];
+    for (const h of incoming) {
+      if (h.auto_open && !autoOpenedHandoffsRef.current.has(h.id)) {
+        autoOpenedHandoffsRef.current.add(h.id);
+        openExternalSafeUrl(h.url).then((ok) => {
+          if (ok) api.dismissHandoff(h.id).then(refreshStatus);
+        });
+      }
+    }
+  }, [status?.pendingHandoffs, refreshStatus]);
 
   const handleOpenPair = async (mode: 'anywhere' | 'lan' = 'anywhere') => {
     setPairMode(mode);
@@ -398,6 +465,10 @@ export default function App() {
   }, []);
 
   const handleSendFolder = async (device: PairedDevice) => {
+    if (isAndroidApp() && window.BlueInkAndroid?.pickFolderAndSend) {
+      window.BlueInkAndroid.pickFolderAndSend(device.id);
+      return;
+    }
     if (isTauriDesktop()) {
       const folder = await pickNativeFolder();
       if (!folder) return;
@@ -904,6 +975,43 @@ export default function App() {
         </header>
 
         <div className="content-scroll">
+          {(status.pendingHandoffs || []).length > 0 && (
+            <div className="panel-card" style={{ marginBottom: 14, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', borderColor: 'var(--accent)' }}>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontWeight: 700, fontSize: '0.84rem' }}>
+                  Link from {status.pendingHandoffs![0].sender_name}
+                </div>
+                <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', wordBreak: 'break-all' }}>
+                  {status.pendingHandoffs![0].url}
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="btn sm primary"
+                  onClick={async () => {
+                    const ho = status.pendingHandoffs![0];
+                    await openExternalSafeUrl(ho.url);
+                    await api.dismissHandoff(ho.id);
+                    refreshStatus();
+                  }}
+                >
+                  <ExternalLink size={13} /> Open Link
+                </button>
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={async () => {
+                    await api.dismissHandoff(status.pendingHandoffs![0].id);
+                    refreshStatus();
+                  }}
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
+
           {tab === 'devices' && (
             <DevicesView
               devices={status.devices}
@@ -920,6 +1028,7 @@ export default function App() {
               onConnectPeer={handleConnectLanPeer}
               onSendFiles={handleSendFiles}
               onSendFolder={handleSendFolder}
+              onSendLink={(d) => { setHandoffUrlDraft(''); setHandoffTarget(d); }}
               onOpenPermissions={(d) => { setRenameDraft(d.name); setPermDevice(d); }}
               onOpenClipboard={async (d) => {
                 if (!d.allowClipboard) {
@@ -972,13 +1081,33 @@ export default function App() {
                 setClipAutoSync(next);
                 showToast(next.paused ? 'Auto-sync paused' : 'Auto-sync resumed');
               }}
-              onSend={async (text) => {
-                const r = await api.sendClipboard(text);
+              onSend={async (text, burnAfterRead = false) => {
+                const r = await api.sendClipboard(text, burnAfterRead);
                 if (r.data.ok) {
                   if (typeof r.data.clipboardSeq === 'number') lastClipSeqRef.current = r.data.clipboardSeq;
                   await refreshStatus();
-                  showToast('Sent to synced devices');
+                  showToast(burnAfterRead ? 'One-time secret sent (5m TTL)' : 'Sent to synced devices');
                 }
+              }}
+              onReadBurn={async (burnId) => {
+                const r = await api.readBurnSecret(burnId);
+                if (r.data.ok) {
+                  await refreshStatus();
+                  showToast('Secret revealed & permanently burned');
+                  return { ok: true, text: r.data.text };
+                }
+                await refreshStatus();
+                showToast(r.data.error || 'Secret already burned or expired');
+                return { ok: false, error: r.data.error };
+              }}
+              onHandoffUrl={async (url) => {
+                const target = status.devices.find((d) => d.online) || status.devices[0];
+                if (!target) {
+                  showToast('Pair a device first to open a link remotely.');
+                  return;
+                }
+                setHandoffUrlDraft(url);
+                setHandoffTarget(target);
               }}
               onSendImage={async (file, fileName) => {
                 const r = await api.sendClipboardImage(file, fileName);
@@ -1047,7 +1176,9 @@ export default function App() {
                 const r = await api.createShareLink(payload);
                 if (r.data.ok) {
                   await refreshShareLinks();
-                  showToast('Private link created');
+                  const copyUrl = r.data.dropUrl || r.data.url || r.data.ipUrl;
+                  if (copyUrl) await safeCopyText(copyUrl);
+                  showToast(payload.mode === 'drop_box' ? 'Blind Drop Box link created & copied' : 'Private link created & copied');
                 } else {
                   showToast(r.data.error || 'Could not create link');
                 }
@@ -1308,6 +1439,27 @@ export default function App() {
                 aria-label="Allow clipboard sync"
                 onClick={async () => {
                   const r = await api.updateDevice(permDevice.id, { allowClipboard: !permDevice.allowClipboard });
+                  if (r.data.ok && r.data.device) {
+                    setPermDevice(r.data.device);
+                    refreshStatus();
+                  }
+                }}
+              />
+            </div>
+
+            <div className="perm-row">
+              <div>
+                <div style={{ fontWeight: 700, fontSize: '0.88rem' }}>Auto-open links from this device</div>
+                <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>Off by default (shows a safe 1-click prompt instead)</div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                className="toggle-switch"
+                aria-checked={Boolean(permDevice.autoOpenLinks)}
+                aria-label="Auto-open links from this device"
+                onClick={async () => {
+                  const r = await api.updateDevice(permDevice.id, { autoOpenLinks: !permDevice.autoOpenLinks });
                   if (r.data.ok && r.data.device) {
                     setPermDevice(r.data.device);
                     refreshStatus();
@@ -1594,6 +1746,22 @@ export default function App() {
             </strong>
             .
           </div>
+          <div className="perm-row" style={{ gap: 10 }}>
+            <div>
+              <div style={{ fontWeight: 700, fontSize: '0.82rem', display: 'flex', alignItems: 'center', gap: 5 }}>
+                <Flame size={13} /> Burn After Read
+              </div>
+              <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>Delete staged offer right after first download</div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              className="toggle-switch"
+              aria-checked={quickSendBurn}
+              aria-label="Burn After Read"
+              onClick={() => setQuickSendBurn((v) => !v)}
+            />
+          </div>
           {status.devices.length === 0 ? (
             <button
               type="button"
@@ -1613,8 +1781,10 @@ export default function App() {
                   className="quick-send-device"
                   onClick={async () => {
                     const paths = pendingSendPaths;
+                    const burnNow = quickSendBurn;
                     setPendingSendPaths([]);
-                    const r = await api.sendPathsToDevice(dev.id, paths);
+                    setQuickSendBurn(false);
+                    const r = await api.sendPathsToDevice(dev.id, paths, burnNow);
                     if (r.data.ok) {
                       refreshStatus();
                       showToast(`Queued ${paths.length} item${paths.length === 1 ? '' : 's'} for ${dev.name}`);
@@ -1638,6 +1808,50 @@ export default function App() {
             </div>
           )}
         </div>
+      </NativeDialog>
+
+      {/* Cross-OS Instant Handoff Dialog */}
+      <NativeDialog
+        open={Boolean(handoffTarget)}
+        title={handoffTarget ? `Open Link on ${handoffTarget.name}` : 'Open Link on Device'}
+        onClose={() => setHandoffTarget(null)}
+      >
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (!handoffTarget) return;
+            const url = handoffUrlDraft.trim();
+            if (!/^https?:\/\/\S+$/i.test(url)) {
+              showToast('Only http:// and https:// links are allowed.');
+              return;
+            }
+            const r = await api.sendHandoffUrl(handoffTarget.id, url);
+            if (r.data.ok) {
+              setHandoffTarget(null);
+              setHandoffUrlDraft('');
+              showToast(`Link sent to ${handoffTarget.name}`);
+            } else {
+              showToast(r.data.error || 'Could not send link');
+            }
+          }}
+          style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
+        >
+          <div className="form-field">
+            <label htmlFor="ho-url">Link (https:// or http://)</label>
+            <input
+              id="ho-url"
+              className="text-input"
+              type="url"
+              placeholder="https://example.com"
+              value={handoffUrlDraft}
+              onChange={(e) => setHandoffUrlDraft(e.target.value)}
+              required
+            />
+          </div>
+          <button type="submit" className="btn primary" style={{ height: 40 }}>
+            <Send size={14} /> Send to {handoffTarget?.name}
+          </button>
+        </form>
       </NativeDialog>
 
       {/* Ctrl+K Command Palette */}

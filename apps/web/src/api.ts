@@ -23,17 +23,56 @@ declare global {
         listen: (event: string, handler: (ev: { payload: unknown }) => void) => Promise<() => void>;
       };
     };
+    BlueInkAndroid?: {
+      isAndroidApp: () => boolean;
+      pickFolderAndSend: (deviceId: string) => void;
+      takePendingSharedItems: () => string;
+      startTransferForeground: (title: string, body: string) => void;
+      updateTransferForeground: (title: string, body: string, progress: number) => void;
+      stopTransferForeground: () => void;
+      openExternalUrl: (url: string) => boolean;
+    };
   }
 }
 
 let apiBase = '';
 
+export function isAndroidApp(): boolean {
+  try {
+    return Boolean(typeof window !== 'undefined' && window.BlueInkAndroid?.isAndroidApp?.());
+  } catch {
+    return false;
+  }
+}
+
 export function isTauriDesktop(): boolean {
+  return Boolean(typeof window !== 'undefined' && window.__TAURI_INTERNALS__?.invoke && !isAndroidApp());
+}
+
+export function isTauriShell(): boolean {
   return Boolean(typeof window !== 'undefined' && window.__TAURI_INTERNALS__?.invoke);
 }
 
+export async function openExternalSafeUrl(url: string): Promise<boolean> {
+  const s = url.trim();
+  if (!/^https?:\/\/\S+$/i.test(s)) return false;
+  if (isAndroidApp() && window.BlueInkAndroid?.openExternalUrl) {
+    return window.BlueInkAndroid.openExternalUrl(s);
+  }
+  if (isTauriDesktop() && window.__TAURI_INTERNALS__?.invoke) {
+    try {
+      await window.__TAURI_INTERNALS__.invoke('open_handoff_url', { url: s });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  window.open(s, '_blank', 'noopener,noreferrer');
+  return true;
+}
+
 export async function initApiBase(): Promise<void> {
-  if (!isTauriDesktop()) {
+  if (!isTauriShell()) {
     apiBase = '';
     return;
   }
@@ -225,26 +264,41 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ reqId, accept }),
     }),
-  updateDevice: (id: string, patch: { name?: string; allowClipboard?: boolean; allowedFolderIds?: string[] }) =>
+  updateDevice: (id: string, patch: { name?: string; allowClipboard?: boolean; autoOpenLinks?: boolean; allowedFolderIds?: string[] }) =>
     reqJson<{ ok: boolean; device?: PairedDevice; error?: string }>(`/api/devices/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
   removeDevice: (id: string) =>
     reqJson<{ ok: boolean }>(`/api/devices/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  sendPathsToDevice: (id: string, paths: string[]) =>
+  sendPathsToDevice: (id: string, paths: string[], burnAfterRead = false) =>
     reqJson<{ ok: boolean; offers?: string[]; error?: string }>(`/api/devices/${encodeURIComponent(id)}/send`, {
       method: 'POST',
-      body: JSON.stringify({ paths }),
+      body: JSON.stringify({ paths, burnAfterRead }),
     }),
-  sendRawFileToDevice: async (id: string, file: File): Promise<{ ok: boolean; error?: string }> => {
-    const res = await fetch(apiUrl(`/api/devices/${encodeURIComponent(id)}/send?name=${encodeURIComponent(file.name)}`), {
-      method: 'POST',
-      credentials: 'include',
-      body: file,
-    });
+  sendRawFileToDevice: async (id: string, file: File, burnAfterRead = false): Promise<{ ok: boolean; error?: string }> => {
+    const res = await fetch(
+      apiUrl(`/api/devices/${encodeURIComponent(id)}/send?name=${encodeURIComponent(file.name)}${burnAfterRead ? '&burn=1' : ''}`),
+      {
+        method: 'POST',
+        credentials: 'include',
+        body: file,
+      }
+    );
     return (await res.json().catch(() => ({ ok: res.ok }))) as { ok: boolean; error?: string };
   },
+  sendHandoffUrl: (deviceId: string, url: string) =>
+    reqJson<{ ok: boolean; error?: string }>(`/api/devices/${encodeURIComponent(deviceId)}/handoff`, {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    }),
+  dismissHandoff: (handoffId: string) =>
+    reqJson<{ ok: boolean }>(`/api/handoff/${encodeURIComponent(handoffId)}/dismiss`, { method: 'POST' }),
+  readBurnSecret: (burnId: string) =>
+    reqJson<{ ok: boolean; text?: string; senderName?: string; burned?: boolean; error?: string }>(
+      `/api/burn/${encodeURIComponent(burnId)}/read`,
+      { method: 'POST' }
+    ),
   openReceivedFolder: (relPath?: string) =>
     reqJson<{ ok: boolean }>('/api/open-received', {
       method: 'POST',
@@ -265,8 +319,17 @@ export const api = {
       method: 'DELETE',
     }),
   getShareLinks: () => reqJson<{ ok: boolean; links: ShareLinkItem[] }>('/api/share-links'),
-  createShareLink: (payload: { spaceId: string; relPath: string; permission: SpacePermission; pin?: string; expiresIn?: string }) =>
-    reqJson<{ ok: boolean; code: string; url: string; ipUrl: string; error?: string }>('/api/share-links', {
+  createShareLink: (payload: {
+    spaceId: string;
+    relPath: string;
+    permission: SpacePermission;
+    mode?: 'share' | 'drop_box';
+    burnAfterRead?: boolean;
+    maxUploadMb?: number;
+    pin?: string;
+    expiresIn?: string;
+  }) =>
+    reqJson<{ ok: boolean; code: string; mode?: string; url: string; ipUrl: string; dropUrl?: string | null; error?: string }>('/api/share-links', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -284,10 +347,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ sessionId, signal }),
     }),
-  sendClipboard: (text: string) =>
-    reqJson<{ ok: boolean; clipboard: string; clipboardSeq?: number; clipboardHistory?: ClipboardEntry[] }>('/api/clipboard', {
+  sendClipboard: (text: string, burnAfterRead = false) =>
+    reqJson<{ ok: boolean; burnAfterRead?: boolean; burnId?: string; clipboard?: string; clipboardSeq?: number; clipboardHistory?: ClipboardEntry[] }>('/api/clipboard', {
       method: 'POST',
-      body: JSON.stringify({ text }),
+      body: JSON.stringify({ text, burnAfterRead }),
     }),
   sendClipboardImage: async (file: File | Blob, fileName?: string): Promise<{ ok: boolean; entry?: ClipboardEntry; clipboardSeq?: number; error?: string }> => {
     const name = fileName || (file instanceof File ? file.name : 'screenshot.png');

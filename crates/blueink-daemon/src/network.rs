@@ -220,8 +220,10 @@ pub fn bind_http_listener(preferred_port: Option<u16>) -> Result<(TcpListener, u
         return Ok((listener, bound, bound == 80));
     }
 
-    if let Ok(listener) = TcpListener::bind(("0.0.0.0", 80)) {
-        return Ok((listener, 80, true));
+    if !cfg!(any(target_os = "android", target_os = "ios")) {
+        if let Ok(listener) = TcpListener::bind(("0.0.0.0", 80)) {
+            return Ok((listener, 80, true));
+        }
     }
     if let Ok(listener) = TcpListener::bind(("0.0.0.0", 4310)) {
         return Ok((listener, 4310, false));
@@ -238,6 +240,10 @@ pub fn current_os_label() -> &'static str {
         "windows"
     } else if cfg!(target_os = "macos") {
         "macos"
+    } else if cfg!(target_os = "android") {
+        "android"
+    } else if cfg!(target_os = "ios") {
+        "ios"
     } else if cfg!(target_os = "linux") {
         "linux"
     } else {
