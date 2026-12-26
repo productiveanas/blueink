@@ -1,7 +1,10 @@
-import { useRef } from 'react';
+import { useRef, useState } from 'react';
 import {
   Clipboard,
   Laptop,
+  Lock,
+  Mic,
+  MicOff,
   Plus,
   Send,
   Settings2,
@@ -19,6 +22,9 @@ interface DevicesViewProps {
   spaces: SharedSpace[];
   pendingOfferCounts?: Record<string, number>;
   isHostPc: boolean;
+  canListenAcoustic?: boolean;
+  acousticListening?: boolean;
+  onToggleAcousticListen?: () => void;
   onPairDevice: () => void;
   onConnectPeer: (peer: DiscoveredPeer) => void;
   onSendFiles: (device: PairedDevice, files?: FileList | null) => void;
@@ -34,6 +40,9 @@ export function DevicesView({
   spaces,
   pendingOfferCounts = {},
   isHostPc,
+  canListenAcoustic = false,
+  acousticListening = false,
+  onToggleAcousticListen,
   onPairDevice,
   onConnectPeer,
   onSendFiles,
@@ -42,6 +51,7 @@ export function DevicesView({
   onRemoveDevice,
 }: DevicesViewProps) {
   const fileRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const [openVerifyId, setOpenVerifyId] = useState<string | null>(null);
 
   const nearbySection = isHostPc && peers.length > 0 && (
     <div className="nearby-section">
@@ -82,6 +92,18 @@ export function DevicesView({
     </div>
   );
 
+  const listenBtn = isHostPc && canListenAcoustic && onToggleAcousticListen ? (
+    <button
+      type="button"
+      className={`btn ${acousticListening ? 'primary' : ''}`}
+      onClick={onToggleAcousticListen}
+      title="Listen for a nearby phone or computer broadcasting a pairing tone"
+    >
+      {acousticListening ? <MicOff size={15} /> : <Mic size={15} />}
+      {acousticListening ? 'Stop Listening' : 'Listen Nearby'}
+    </button>
+  ) : null;
+
   if (devices.length === 0) {
     return (
       <div className="devices-stack">
@@ -92,12 +114,15 @@ export function DevicesView({
           </div>
           <h3>No devices connected yet</h3>
           <p>
-            Pair a phone or computer to send files, photos, and clipboard text straight between your devices. No folders are shared until you choose them.
+            Pair a phone or computer to send files, screenshots, and clipboard text straight between your devices. No folders are shared until you choose them.
           </p>
           {isHostPc && (
-            <button type="button" className="btn primary lg" onClick={onPairDevice}>
-              <Plus size={16} /> Pair Device
-            </button>
+            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', justifyContent: 'center' }}>
+              <button type="button" className="btn primary lg" onClick={onPairDevice}>
+                <Plus size={16} /> Pair Device
+              </button>
+              {listenBtn}
+            </div>
           )}
         </div>
       </div>
@@ -112,9 +137,12 @@ export function DevicesView({
           <p className="section-sub">{devices.filter((d) => d.online).length} online now · {devices.length} paired</p>
         </div>
         {isHostPc && (
-          <button type="button" className="btn primary" onClick={onPairDevice}>
-            <Plus size={15} /> Pair Device
-          </button>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            {listenBtn}
+            <button type="button" className="btn primary" onClick={onPairDevice}>
+              <Plus size={15} /> Pair Device
+            </button>
+          </div>
         )}
       </div>
 
@@ -125,6 +153,7 @@ export function DevicesView({
           const isMobile = /mobile|ios|android/i.test(dev.osLabel);
           const sharedCount = dev.allowedFolderIds.filter((fid) => spaces.some((s) => s.id === fid)).length;
           const waitingCount = pendingOfferCounts[dev.id] || 0;
+          const showVerify = openVerifyId === dev.id;
           return (
             <div key={dev.id} className="device-hero-card">
               <div className="device-card-head">
@@ -146,6 +175,16 @@ export function DevicesView({
               </div>
 
               <div className="device-perm-summary">
+                <button
+                  type="button"
+                  className="encrypted-pill"
+                  aria-expanded={showVerify}
+                  onClick={() => setOpenVerifyId(showVerify ? null : dev.id)}
+                  title="View encryption verification code"
+                >
+                  <Lock size={11} />
+                  <span>Encrypted</span>
+                </button>
                 <span className={`status-pill ${sharedCount > 0 ? 'accent' : ''}`}>
                   {sharedCount === 0 ? 'No folders shared' : `${sharedCount} folder${sharedCount === 1 ? '' : 's'} shared`}
                 </span>
@@ -158,6 +197,27 @@ export function DevicesView({
                   </span>
                 )}
               </div>
+
+              {showVerify && (
+                <div className="verify-popover" role="region" aria-label="Encryption verification">
+                  <div className="verify-popover-label">
+                    <Lock size={12} />
+                    <span>{dev.verificationCode ? 'Verification code' : 'Local Wi-Fi session'}</span>
+                  </div>
+                  {dev.verificationCode ? (
+                    <>
+                      <div className="verify-code-mono">{dev.verificationCode}</div>
+                      <div className="verify-popover-note">
+                        Match this code on both screens to verify private end-to-end encryption.
+                      </div>
+                    </>
+                  ) : (
+                    <div className="verify-popover-note">
+                      Connected directly over your local Wi-Fi network without passing through the cloud.
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="device-actions">
                 <input

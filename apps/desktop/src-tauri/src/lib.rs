@@ -5,13 +5,14 @@ use std::thread;
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartExt};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_updater::UpdaterExt;
 
 struct AppDaemon(Mutex<DaemonHandle>);
+struct PendingSendPaths(Mutex<Vec<String>>);
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -150,13 +151,70 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+fn extract_send_paths(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "--send" {
+            if let Some(next) = args.get(i + 1) {
+                let p = next.trim();
+                if !p.is_empty() && std::path::Path::new(p).exists() {
+                    out.push(p.to_string());
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = args[i].strip_prefix("--send=") {
+            let p = rest.trim();
+            if !p.is_empty() && std::path::Path::new(p).exists() {
+                out.push(p.to_string());
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn enqueue_send_paths(app: &AppHandle, paths: Vec<String>) {
+    if paths.is_empty() {
+        return;
+    }
+    if let Some(pending) = app.try_state::<PendingSendPaths>() {
+        let mut q = pending.0.lock().unwrap();
+        for p in paths {
+            if !q.contains(&p) {
+                q.push(p);
+            }
+        }
+    }
+    show_main_window(app);
+    let _ = app.emit("blueink://send-files", true);
+}
+
+#[tauri::command]
+fn take_pending_send_paths(pending: State<'_, PendingSendPaths>) -> Vec<String> {
+    let mut q = pending.0.lock().unwrap();
+    let out = q.clone();
+    q.clear();
+    out
+}
+
 pub fn run() {
+    let launch_args: Vec<String> = std::env::args().collect();
+    let start_minimized = launch_args.iter().any(|a| a == "--minimized");
+    let initial_send_paths = extract_send_paths(&launch_args);
+
     let handle = start_daemon(None, false, false).expect("Failed to start BlueInk engine");
     let notify_state = handle.state.clone();
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_main_window(app);
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            let send_paths = extract_send_paths(&args);
+            if !send_paths.is_empty() {
+                enqueue_send_paths(app, send_paths);
+            } else {
+                show_main_window(app);
+            }
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
@@ -167,16 +225,26 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppDaemon(Mutex::new(handle)))
+        .manage(PendingSendPaths(Mutex::new(initial_send_paths.clone())))
         .invoke_handler(tauri::generate_handler![
             get_daemon_info,
             pick_folder,
             pick_files,
+            take_pending_send_paths,
             get_autostart,
             set_autostart,
             check_update,
             install_update
         ])
         .setup(move |app| {
+            if start_minimized && initial_send_paths.is_empty() {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            } else if !initial_send_paths.is_empty() {
+                show_main_window(app.handle());
+                let _ = app.handle().emit("blueink://send-files", true);
+            }
             let open_i = MenuItem::with_id(app, "open", "Open BlueInk", true, None::<&str>)?;
             let pause_i = MenuItem::with_id(app, "pause", "Pause / Resume Sharing", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;

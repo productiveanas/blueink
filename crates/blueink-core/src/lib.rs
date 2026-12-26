@@ -15,6 +15,8 @@ pub use phrases::{
     random_anywhere_phrase, random_local_phrase, sanitize_anywhere_phrase, sanitize_local_phrase,
     shuffle_anywhere_phrase, shuffle_local_phrase, ANYWHERE_NOUNS, LOCAL_PHRASES,
 };
-pub use relay_crypto::{open_frame, parse_public_key_hex, seal_frame, RelayKeypair};
+pub use relay_crypto::{
+    derive_verification_code, open_frame, parse_public_key_hex, seal_frame, RelayKeypair,
+};
 pub use transport::{LinkCandidate, SmartSwitchRouter, TransportTier};
 pub use vfs::{GhostDriveEntry, GhostDriveMount, HydrationState, VfsAdapterKind};

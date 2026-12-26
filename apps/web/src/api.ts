@@ -17,6 +17,11 @@ declare global {
     __TAURI_INTERNALS__?: {
       invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
     };
+    __TAURI__?: {
+      event?: {
+        listen: (event: string, handler: (ev: { payload: unknown }) => void) => Promise<() => void>;
+      };
+    };
   }
 }
 
@@ -61,6 +66,16 @@ export async function pickNativeFiles(): Promise<string[]> {
   if (!isTauriDesktop()) return [];
   try {
     const res = await window.__TAURI_INTERNALS__!.invoke('pick_files');
+    return Array.isArray(res) ? res.filter((x): x is string => typeof x === 'string' && x.length > 0) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function takePendingSendPaths(): Promise<string[]> {
+  if (!isTauriDesktop()) return [];
+  try {
+    const res = await window.__TAURI_INTERNALS__!.invoke('take_pending_send_paths');
     return Array.isArray(res) ? res.filter((x): x is string => typeof x === 'string' && x.length > 0) : [];
   } catch {
     return [];
@@ -231,6 +246,19 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ text }),
     }),
+  sendClipboardImage: async (file: File | Blob, fileName?: string): Promise<{ ok: boolean; entry?: ClipboardEntry; clipboardSeq?: number; error?: string }> => {
+    const name = fileName || (file instanceof File ? file.name : 'screenshot.png');
+    const res = await fetch(apiUrl(`/api/clipboard/image?name=${encodeURIComponent(name)}`), {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': file.type || 'image/png',
+        'X-File-Name': encodeURIComponent(name),
+      },
+      body: file,
+    });
+    return (await res.json().catch(() => ({ ok: res.ok }))) as { ok: boolean; entry?: ClipboardEntry; clipboardSeq?: number; error?: string };
+  },
   clearClipboard: () =>
     reqJson<{ ok: boolean }>('/api/clipboard', { method: 'DELETE' }),
   clearTransfers: () =>

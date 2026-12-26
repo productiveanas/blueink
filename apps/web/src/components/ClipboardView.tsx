@@ -1,7 +1,19 @@
-import { useState } from 'react';
-import { Check, Clipboard, ClipboardPaste, Copy, ExternalLink, Send, Trash2 } from 'lucide-react';
+import { useRef, useState } from 'react';
+import {
+  Check,
+  Clipboard,
+  ClipboardPaste,
+  Copy,
+  Download,
+  ExternalLink,
+  Image as ImageIcon,
+  Send,
+  Trash2,
+} from 'lucide-react';
+import { apiUrl } from '../api';
 import type { ClipboardEntry, PairedDevice } from '../types';
-import { formatRelativeTime } from '../utils/format';
+import { formatBytes, formatRelativeTime } from '../utils/format';
+import { canWriteClipboardImage, safeReadClipboardText } from '../utils/safeBrowser';
 
 interface ClipboardViewProps {
   draft: string;
@@ -9,7 +21,9 @@ interface ClipboardViewProps {
   history: ClipboardEntry[];
   devices: PairedDevice[];
   onSend: (text: string) => Promise<void>;
+  onSendImage: (file: File | Blob, fileName?: string) => Promise<void>;
   onCopy: (text: string) => void;
+  onCopyImage: (entry: ClipboardEntry) => Promise<void>;
   onClear: () => Promise<void>;
   onToggleDeviceClipboard: (device: PairedDevice) => Promise<void>;
 }
@@ -25,25 +39,48 @@ export function ClipboardView({
   history,
   devices,
   onSend,
+  onSendImage,
   onCopy,
+  onCopyImage,
   onClear,
   onToggleDeviceClipboard,
 }: ClipboardViewProps) {
   const [sending, setSending] = useState(false);
+  const [sendingImage, setSendingImage] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [pasteErr, setPasteErr] = useState('');
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
 
   const handlePasteFromPc = async () => {
     setPasteErr('');
+    const res = await safeReadClipboardText();
+    if (!res.ok) {
+      setPasteErr(res.reason || 'Press Ctrl+V inside the box instead.');
+      return;
+    }
+    onDraftChange(res.text);
+  };
+
+  const handleImageFile = async (file: File | Blob, fileName?: string) => {
+    setPasteErr('');
+    setSendingImage(true);
     try {
-      const text = await navigator.clipboard.readText();
-      if (!text) {
-        setPasteErr('Your clipboard is empty right now.');
-        return;
+      await onSendImage(file, fileName);
+    } finally {
+      setSendingImage(false);
+    }
+  };
+
+  const handleComposerPaste = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const imgItem = items.find((it) => it.type.startsWith('image/'));
+    if (imgItem) {
+      const blob = imgItem.getAsFile();
+      if (blob) {
+        e.preventDefault();
+        const ext = imgItem.type.includes('jpeg') ? 'jpg' : imgItem.type.includes('webp') ? 'webp' : 'png';
+        await handleImageFile(blob, `screenshot.${ext}`);
       }
-      onDraftChange(text);
-    } catch {
-      setPasteErr('Clipboard read was blocked. Press Ctrl+V inside the box instead.');
     }
   };
 
@@ -65,12 +102,20 @@ export function ClipboardView({
     setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1500);
   };
 
+  const handleCopyImg = async (entry: ClipboardEntry) => {
+    await onCopyImage(entry);
+    setCopiedId(entry.id);
+    setTimeout(() => setCopiedId((cur) => (cur === entry.id ? null : cur)), 1500);
+  };
+
+  const allowCopyImg = canWriteClipboardImage();
+
   return (
     <div className="devices-stack">
       <div className="section-bar">
         <div>
           <h2 className="section-title">Clipboard</h2>
-          <p className="section-sub">Send text, notes, or links straight between this computer and your paired devices</p>
+          <p className="section-sub">Send text, links, or screenshots straight between this computer and your paired devices</p>
         </div>
         {history.length > 0 && (
           <button type="button" className="btn sm danger-ghost" onClick={onClear}>
@@ -79,19 +124,40 @@ export function ClipboardView({
         )}
       </div>
 
+      <input
+        ref={imageInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp"
+        hidden
+        onChange={async (e) => {
+          const f = e.target.files?.[0];
+          if (f) await handleImageFile(f, f.name);
+          e.target.value = '';
+        }}
+      />
+
       <form className="panel-card clipboard-composer" onSubmit={handleSubmit}>
         <textarea
           className="textarea-input"
           rows={4}
-          placeholder="Paste text, a link, or a code to send to your connected devices…"
+          placeholder="Paste text, a link, or press Ctrl+V with a screenshot to send immediately…"
           value={draft}
           onChange={(e) => onDraftChange(e.target.value)}
+          onPaste={handleComposerPaste}
         />
         {pasteErr && <div className="clipboard-note">{pasteErr}</div>}
         <div className="clipboard-actions-row">
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <button type="button" className="btn" onClick={handlePasteFromPc}>
-              <ClipboardPaste size={15} /> Paste from PC
+              <ClipboardPaste size={15} /> Paste Text
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={sendingImage}
+              onClick={() => imageInputRef.current?.click()}
+            >
+              <ImageIcon size={15} /> {sendingImage ? 'Sending Image…' : 'Send Image'}
             </button>
             <button
               type="button"
@@ -133,11 +199,52 @@ export function ClipboardView({
             <Clipboard size={26} color="var(--text-muted)" />
           </div>
           <h3>No synced clipboard items yet</h3>
-          <p>Anything you send from this computer or from a connected phone will show up here for 1-click copying.</p>
+          <p>Anything you copy or paste here — text, links, or screenshots up to 10 MB — syncs across your connected devices.</p>
         </div>
       ) : (
         <div className="transfer-list">
           {history.map((entry) => {
+            if (entry.kind === 'image' && entry.image_id) {
+              const imgUrl = apiUrl(`/api/clipboard/image/${encodeURIComponent(entry.image_id)}`);
+              return (
+                <div key={entry.id} className="clipboard-item-card">
+                  <div className="clipboard-item-head">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                      <span className="status-pill accent">{entry.sender_name}</span>
+                      <span className="clipboard-time">
+                        {entry.file_name || 'Image'}
+                        {entry.size_bytes ? ` · ${formatBytes(entry.size_bytes)}` : ''}
+                        {' · '}
+                        {formatRelativeTime(entry.created_unix) || 'just now'}
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                      {allowCopyImg && (
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => handleCopyImg(entry)}
+                        >
+                          {copiedId === entry.id ? <Check size={13} /> : <Copy size={13} />}{' '}
+                          {copiedId === entry.id ? 'Copied' : 'Copy Image'}
+                        </button>
+                      )}
+                      <a
+                        className="btn sm"
+                        href={imgUrl}
+                        download={entry.file_name || 'clipboard.png'}
+                      >
+                        <Download size={13} /> Save
+                      </a>
+                    </div>
+                  </div>
+                  <div className="clipboard-image-preview">
+                    <img src={imgUrl} alt={entry.file_name || 'Shared clipboard screenshot'} loading="lazy" />
+                  </div>
+                </div>
+              );
+            }
+
             const url = isSafeUrl(entry.text);
             return (
               <div key={entry.id} className="clipboard-item-card">

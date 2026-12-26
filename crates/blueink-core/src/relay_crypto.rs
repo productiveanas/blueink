@@ -51,6 +51,17 @@ impl RelayKeypair {
     }
 }
 
+/// Derives a sleek, deterministic 32-bit verification code (`XXXX · XXXX` uppercase hex)
+/// from the negotiated X25519 session key using BLAKE3 key derivation.
+/// Matching codes on both screens confirm end-to-end encryption without a man-in-the-middle.
+pub fn derive_verification_code(session_key: &[u8; 32]) -> String {
+    let hash = blake3::derive_key("blueink-sas-code-v1", session_key);
+    format!(
+        "{:02X}{:02X} · {:02X}{:02X}",
+        hash[0], hash[1], hash[2], hash[3]
+    )
+}
+
 /// Parses a 64-character hex-encoded X25519 public key.
 pub fn parse_public_key_hex(s: &str) -> Option<[u8; 32]> {
     let bytes = hex::decode(s.trim()).ok()?;
@@ -145,5 +156,25 @@ mod tests {
         ).unwrap();
         let plain = open_frame(&key, &js_frame).unwrap();
         assert_eq!(plain, b"blueink-parity-check");
+    }
+
+    #[test]
+    fn verification_code_is_deterministic_formatted_and_sensitive() {
+        let key_a = [0x42u8; 32];
+        let mut key_b = key_a;
+        key_b[31] ^= 0x01;
+
+        let code_a1 = derive_verification_code(&key_a);
+        let code_a2 = derive_verification_code(&key_a);
+        let code_b = derive_verification_code(&key_b);
+
+        assert_eq!(code_a1, code_a2);
+        assert_eq!(code_a1, "4D6F · 1440");
+        assert_ne!(code_a1, code_b);
+        assert_eq!(code_a1.chars().count(), 11);
+        assert!(code_a1.contains(" · "));
+        let parts: Vec<&str> = code_a1.split(" · ").collect();
+        assert_eq!(parts.len(), 2);
+        assert!(parts.iter().all(|p| p.len() == 4 && p.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase())));
     }
 }

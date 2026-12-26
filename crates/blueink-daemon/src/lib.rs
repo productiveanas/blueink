@@ -8,10 +8,11 @@ pub mod stream_io;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use blueink_core::chunker::DEFAULT_CHUNK_SIZE;
 use blueink_core::{
-    open_frame, parse_public_key_hex, random_anywhere_phrase, random_local_phrase,
-    sanitize_anywhere_phrase, sanitize_local_phrase, seal_frame, shuffle_anywhere_phrase,
-    shuffle_local_phrase, CacheEntry, DeviceIdentity, FileManifest, GhostDriveMount, LinkCandidate,
-    PredictiveCacheManager, SmartSwitchRouter, TransportTier, WorkspaceCrdt,
+    derive_verification_code, open_frame, parse_public_key_hex, random_anywhere_phrase,
+    random_local_phrase, sanitize_anywhere_phrase, sanitize_local_phrase, seal_frame,
+    shuffle_anywhere_phrase, shuffle_local_phrase, CacheEntry, DeviceIdentity, FileManifest,
+    GhostDriveMount, LinkCandidate, PredictiveCacheManager, SmartSwitchRouter, TransportTier,
+    WorkspaceCrdt,
 };
 use discovery::{
     prune_expired_peers, spawn_lan_discovery, DiscoveredPeer, DiscoveryConfig,
@@ -61,16 +62,32 @@ const DEFAULT_RELAY_URL: &str = "https://api.redlineseal.com";
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024 * 1024;
 const ANYWHERE_CHUNK_BYTES: usize = 128 * 1024; // 128 KiB keeps base64 safely under 256 KB relay item cap
 const STATE_SCHEMA_VERSION: u32 = 3;
-const DEVICE_ONLINE_TTL_SECS: u64 = 35;
+const DEVICE_ONLINE_TTL_SECS: u64 = 90;
+const MAX_CLIPBOARD_IMAGE_BYTES: usize = 10 * 1024 * 1024; // 10 MiB max clipboard screenshot/image
+const MAX_CLIPBOARD_IMAGES_STORED: usize = 20;
 
 fn default_lan_source() -> String {
     "lan".into()
 }
 
+fn default_clipboard_kind() -> String {
+    "text".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClipboardEntry {
     pub id: String,
+    #[serde(default = "default_clipboard_kind")]
+    pub kind: String, // "text" | "image"
     pub text: String,
+    #[serde(default)]
+    pub image_id: Option<String>,
+    #[serde(default)]
+    pub mime: Option<String>,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub file_name: Option<String>,
     pub sender_name: String,
     pub created_unix: u64,
 }
@@ -87,6 +104,8 @@ pub struct PairedDevice {
     pub session_token_hash: Option<String>,
     #[serde(default)]
     pub relay_session_id: Option<String>,
+    #[serde(default)]
+    pub verification_code: Option<String>,
     #[serde(default)]
     pub allow_clipboard: bool,
     #[serde(default)]
@@ -162,14 +181,19 @@ fn push_clipboard_entry(st: &mut DaemonState, text: &str, sender_name: &str) {
         let same_as_top = st
             .clipboard_history
             .first()
-            .map(|e| e.text == text)
+            .map(|e| e.kind == "text" && e.text == text)
             .unwrap_or(false);
         if !same_as_top {
             st.clipboard_history.insert(
                 0,
                 ClipboardEntry {
                     id: format!("clip_{}", random_short_code(8)),
+                    kind: "text".into(),
                     text: text.to_string(),
+                    image_id: None,
+                    mime: None,
+                    size_bytes: None,
+                    file_name: None,
                     sender_name: sender_name.to_string(),
                     created_unix: now,
                 },
@@ -179,6 +203,129 @@ fn push_clipboard_entry(st: &mut DaemonState, text: &str, sender_name: &str) {
     }
 }
 
+fn sniff_clipboard_image_type(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some(("image/png", "png"));
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some(("image/jpeg", "jpg"));
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(("image/webp", "webp"));
+    }
+    None
+}
+
+fn sanitize_image_id(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 64 {
+        return None;
+    }
+    if !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+fn clipboard_images_dir(st: &DaemonState) -> PathBuf {
+    st.state_file
+        .as_ref()
+        .and_then(|p| p.parent())
+        .map(|d| d.join("clipboard"))
+        .unwrap_or_else(|| st.received_dir.join(".blueink-clipboard"))
+}
+
+fn find_clipboard_image_path(dir: &Path, image_id: &str) -> Option<(PathBuf, &'static str)> {
+    let clean = sanitize_image_id(image_id)?;
+    for (ext, mime) in [
+        ("png", "image/png"),
+        ("jpg", "image/jpeg"),
+        ("webp", "image/webp"),
+    ] {
+        let p = dir.join(format!("{}.{}", clean, ext));
+        if p.is_file() {
+            return Some((p, mime));
+        }
+    }
+    None
+}
+
+fn save_clipboard_image(
+    st: &mut DaemonState,
+    bytes: &[u8],
+    sender_name: &str,
+    raw_file_name: Option<&str>,
+) -> Result<ClipboardEntry, String> {
+    if bytes.is_empty() {
+        return Err("Empty image payload.".into());
+    }
+    if bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        return Err("Clipboard image exceeds 10 MB limit.".into());
+    }
+    let Some((mime, ext)) = sniff_clipboard_image_type(bytes) else {
+        return Err("Only PNG, JPEG, or WebP clipboard images are supported.".into());
+    };
+    let dir = clipboard_images_dir(st);
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create clipboard folder: {}", e))?;
+
+    let image_id = format!("img_{}", random_short_code(10));
+    let dest = dir.join(format!("{}.{}", image_id, ext));
+    fs::write(&dest, bytes).map_err(|e| format!("Failed to save clipboard image: {}", e))?;
+
+    let fname = raw_file_name
+        .map(safe_filename)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("clipboard.{}", ext));
+
+    let entry = ClipboardEntry {
+        id: format!("clip_{}", random_short_code(8)),
+        kind: "image".into(),
+        text: String::new(),
+        image_id: Some(image_id.clone()),
+        mime: Some(mime.to_string()),
+        size_bytes: Some(bytes.len() as u64),
+        file_name: Some(fname.clone()),
+        sender_name: sender_name.to_string(),
+        created_unix: unix_now(),
+    };
+    st.clipboard_history.insert(0, entry.clone());
+    st.clipboard_seq = st.clipboard_seq.wrapping_add(1);
+
+    // FIFO prune: retain at most MAX_CLIPBOARD_IMAGES_STORED image entries and remove old files
+    let mut seen_imgs = 0usize;
+    let mut dropped_ids = Vec::new();
+    st.clipboard_history.retain(|item| {
+        if item.kind == "image" {
+            seen_imgs += 1;
+            if seen_imgs > MAX_CLIPBOARD_IMAGES_STORED {
+                if let Some(ref old_id) = item.image_id {
+                    dropped_ids.push(old_id.clone());
+                }
+                return false;
+            }
+        }
+        true
+    });
+    for old_id in dropped_ids {
+        if let Some((old_path, _)) = find_clipboard_image_path(&dir, &old_id) {
+            let _ = fs::remove_file(old_path);
+        }
+    }
+    st.clipboard_history.truncate(25);
+    Ok(entry)
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingClipboardImageUpload {
+    pub upload_id: String,
+    pub mime: String,
+    pub file_name: String,
+    pub sender_name: String,
+    pub total_size: u64,
+    pub chunks: HashMap<u64, Vec<u8>>,
+    pub created_unix: u64,
+}
+
 impl PairedDevice {
     pub fn public_json(&self, now: u64) -> serde_json::Value {
         serde_json::json!({
@@ -186,6 +333,7 @@ impl PairedDevice {
             "name": self.name,
             "osLabel": self.os_label,
             "transport": self.transport,
+            "verificationCode": self.verification_code,
             "allowClipboard": self.allow_clipboard,
             "allowedFolderIds": self.allowed_folder_ids,
             "pairedUnix": self.paired_unix,
@@ -258,6 +406,8 @@ pub struct PendingConsentRequest {
     pub guest_pub_hex: Option<String>,
     #[serde(default)]
     pub room_phrase: Option<String>,
+    #[serde(default)]
+    pub verification_code: Option<String>,
     pub created_unix: u64,
 }
 
@@ -332,6 +482,7 @@ pub struct DaemonState {
     pub clipboard: String,
     pub clipboard_seq: u64,
     pub clipboard_history: Vec<ClipboardEntry>,
+    pub pending_clip_uploads: HashMap<String, PendingClipboardImageUpload>,
     pub tap_token: String,
     pub tap_enabled: bool,
     pub tap_host_secret: Option<String>,
@@ -345,9 +496,34 @@ fn tap_link_json(st: &DaemonState) -> serde_json::Value {
         "enabled": st.tap_enabled,
         "connected": st.tap_connected,
         "token": st.tap_token,
-        "url": format!("{}?code={}", relay::DEFAULT_GUEST_CONNECT_URL, st.tap_token),
+        "url": format!("{}?code={}", relay::guest_connect_base_url(), st.tap_token),
         "lastError": st.tap_last_error,
     })
+}
+
+/// Re-scans physical Wi-Fi / USB-tether / Ethernet adapters and updates daemon state,
+/// discovery beacon URL, and mDNS announcement immediately if the active IP changed.
+pub fn refresh_network_if_changed(state: &Arc<Mutex<DaemonState>>) -> Option<String> {
+    let preferred = state.lock().unwrap().selected_adapter_ip.clone();
+    let best_ip = pick_best_lan_ip(preferred.as_deref());
+    let mut st = state.lock().unwrap();
+    if best_ip == st.lan_ip {
+        return None;
+    }
+    let old_ip = st.lan_ip.clone();
+    st.lan_ip = best_ip.clone();
+    let new_lan_url = lan_origin(&st);
+    if let Ok(mut d) = st.discovery_dyn.lock() {
+        d.lan_url = new_lan_url;
+    }
+    let phrase = st.local_phrase.clone();
+    if let Some(ref mut mdns) = st.mdns {
+        mdns.register(&phrase, &best_ip);
+    }
+    st.timeline
+        .insert(0, format!("Network updated: {} → {}", old_ip, best_ip));
+    st.timeline.truncate(20);
+    Some(best_ip)
 }
 
 /// Strict SSRF guard for 1-click "Nearby on this Wi-Fi" peer pairing.
@@ -1103,6 +1279,7 @@ fn build_initial_state_with_store(
         clipboard: final_clip,
         clipboard_seq: 1,
         clipboard_history,
+        pending_clip_uploads: HashMap::new(),
         tap_token,
         tap_enabled,
         tap_host_secret: None,
@@ -1455,6 +1632,7 @@ fn handle_client<S: Read + Write>(
             source: "lan".into(),
             guest_pub_hex: None,
             room_phrase: None,
+            verification_code: None,
             created_unix: now,
         });
         st.timeline.insert(0, format!("{} requested to {}", device_name, if mode == "transfer" { "send files" } else { "pair" }));
@@ -1557,7 +1735,7 @@ fn handle_client<S: Read + Write>(
         let pair_url = if mode == "lan" {
             format!("{}?pair={}", lan_origin(&st), st.pair_token)
         } else {
-            format!("{}?code={}", relay::DEFAULT_GUEST_CONNECT_URL, st.pair_pin)
+            format!("{}?code={}", relay::guest_connect_base_url(), st.pair_pin)
         };
         let code = QrCode::new(pair_url.as_bytes()).unwrap();
         let svg_xml = code
@@ -1675,6 +1853,7 @@ fn handle_client<S: Read + Write>(
                         "summary": r.summary,
                         "totalBytes": r.total_bytes,
                         "fileCount": r.file_count,
+                        "verificationCode": r.verification_code,
                         "createdUnix": r.created_unix,
                     })
                 })
@@ -1733,9 +1912,11 @@ fn handle_client<S: Read + Write>(
                         .as_deref()
                         .map(|s| s.trim().to_ascii_lowercase())
                         .filter(|s| s.len() >= 16);
+                    let mut derived_vcode: Option<String> = None;
                     if let Some(ref guest_hex) = guest_hex_norm {
                         if let Some(guest_pub) = parse_public_key_hex(guest_hex) {
                             let key = st.anywhere.keypair.derive_session_key(&guest_pub, &phrase);
+                            derived_vcode = Some(derive_verification_code(&key));
                             st.anywhere.active_sessions.insert(
                                 req_id.clone(),
                                 AnywhereSession {
@@ -1771,6 +1952,9 @@ fn handle_client<S: Read + Write>(
                         }
                         let existing = &mut st.paired_devices[idx];
                         existing.relay_session_id = Some(req_id.clone());
+                        if derived_vcode.is_some() {
+                            existing.verification_code = derived_vcode.clone();
+                        }
                         if guest_hex_norm.is_some() {
                             existing.guest_pub_hex = guest_hex_norm.clone();
                         }
@@ -1785,6 +1969,7 @@ fn handle_client<S: Read + Write>(
                             guest_pub_hex: guest_hex_norm,
                             session_token_hash: None,
                             relay_session_id: Some(req_id.clone()),
+                            verification_code: derived_vcode,
                             allow_clipboard: true,
                             allowed_folder_ids: Vec::new(),
                             paired_unix: now,
@@ -1842,6 +2027,7 @@ fn handle_client<S: Read + Write>(
                         guest_pub_hex: None,
                         session_token_hash: Some(tok_hash),
                         relay_session_id: None,
+                        verification_code: None,
                         allow_clipboard: true,
                         allowed_folder_ids: Vec::new(),
                         paired_unix: now,
@@ -1896,7 +2082,7 @@ fn handle_client<S: Read + Write>(
                     (false, serde_json::Value::String(err))
                 }
             };
-            let connect_url = format!("{}?code={}", relay::DEFAULT_GUEST_CONNECT_URL, pin);
+            let connect_url = format!("{}?code={}", relay::guest_connect_base_url(), pin);
             write_json(
                 &mut stream,
                 "200 OK",
@@ -2468,7 +2654,7 @@ fn handle_client<S: Read + Write>(
             // Two-word codes containing '-' route straight to the E2E encrypted Anywhere relay web client
             if raw_input.contains('-') {
                 let code = sanitize_anywhere_phrase(&raw_input);
-                let url = format!("{}?code={}", relay::DEFAULT_GUEST_CONNECT_URL, code);
+                let url = format!("{}?code={}", relay::guest_connect_base_url(), code);
                 write_json(
                     &mut stream,
                     "200 OK",
@@ -3243,10 +3429,99 @@ fn handle_client<S: Read + Write>(
                 &cors,
             );
         }
+        ("POST", "/api/clipboard/image") if !scoped_only => {
+            let ct = head.header("content-type").unwrap_or("").to_ascii_lowercase();
+            let raw_name = head
+                .header("x-file-name")
+                .map(url_decode)
+                .or_else(|| query_param(&head.full_path, "name"));
+            let mut img_bytes = read_small_body(&mut stream, &head, MAX_CLIPBOARD_IMAGE_BYTES + 1024);
+            let mut resolved_name = raw_name;
+            if ct.contains("application/json") {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&img_bytes) {
+                    if let Some(n) = v["fileName"].as_str() {
+                        resolved_name = Some(n.to_string());
+                    }
+                    let b64_raw = v["dataB64"].as_str().unwrap_or("");
+                    let b64_clean = b64_raw.split(',').next_back().unwrap_or(b64_raw);
+                    img_bytes = B64.decode(b64_clean.trim()).unwrap_or_default();
+                } else {
+                    img_bytes.clear();
+                }
+            }
+            let mut st = state.lock().unwrap();
+            let mut sender_name = st.identity.device_name.clone();
+            if !is_local {
+                let tok = extract_cookie(&cookie_hdr, "blueink_session").unwrap_or_default();
+                let h = hash_session_token(&tok);
+                let found = st
+                    .paired_devices
+                    .iter()
+                    .find(|d| d.session_token_hash.as_deref() == Some(h.as_str()))
+                    .map(|d| (d.allow_clipboard, d.name.clone()));
+                let Some((allowed, name)) = found else {
+                    write_json(&mut stream, "403 Forbidden", &serde_json::json!({ "ok": false, "error": "Device not recognized." }), &cors);
+                    return;
+                };
+                if !allowed {
+                    write_json(&mut stream, "403 Forbidden", &serde_json::json!({ "ok": false, "error": "Clipboard sync is disabled for this device." }), &cors);
+                    return;
+                }
+                sender_name = name;
+            }
+            match save_clipboard_image(&mut st, &img_bytes, &sender_name, resolved_name.as_deref()) {
+                Ok(entry) => {
+                    if !is_local {
+                        st.notification_seq = st.notification_seq.wrapping_add(1);
+                        st.last_notification = Some((
+                            format!("Image from {}", sender_name),
+                            entry.file_name.clone().unwrap_or_else(|| "Screenshot".into()),
+                        ));
+                    }
+                    st.timeline.insert(0, format!("Clipboard image synced ({} B)", img_bytes.len()));
+                    st.timeline.truncate(20);
+                    persist_state(&st);
+                    write_json(
+                        &mut stream,
+                        "200 OK",
+                        &serde_json::json!({
+                            "ok": true,
+                            "entry": entry,
+                            "clipboardSeq": st.clipboard_seq,
+                            "clipboardHistory": st.clipboard_history,
+                        }),
+                        &cors,
+                    );
+                }
+                Err(e) => {
+                    write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": e }), &cors);
+                }
+            }
+        }
+        ("GET", p) if !scoped_only && p.starts_with("/api/clipboard/image/") => {
+            let raw_id = p.trim_start_matches("/api/clipboard/image/");
+            let Some(clean_id) = sanitize_image_id(raw_id) else {
+                write_http_bytes(&mut stream, "400 Bad Request", "text/plain", b"Invalid image id", &cors);
+                return;
+            };
+            let found = {
+                let st = state.lock().unwrap();
+                find_clipboard_image_path(&clipboard_images_dir(&st), &clean_id)
+            };
+            let Some((path, mime)) = found else {
+                write_http_bytes(&mut stream, "404 Not Found", "text/plain", b"Image not found", &cors);
+                return;
+            };
+            let extra = format!("Cache-Control: private, max-age=3600\r\n{}", cors);
+            let _ = stream_file_response(&mut stream, &path, mime, range_hdr.as_deref(), &extra);
+        }
         ("DELETE", "/api/clipboard") if is_local => {
             let mut st = state.lock().unwrap();
+            let dir = clipboard_images_dir(&st);
+            let _ = fs::remove_dir_all(&dir);
             st.clipboard.clear();
             st.clipboard_history.clear();
+            st.pending_clip_uploads.clear();
             st.clipboard_seq = st.clipboard_seq.wrapping_add(1);
             persist_state(&st);
             write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true }), &cors);
@@ -3483,14 +3758,26 @@ fn handle_anywhere_rpc(
                 })
                 .collect();
             let shared_count = st.spaces.iter().filter(|s| allowed_ids.contains(&s.id)).count();
+            let vcode = st
+                .anywhere
+                .active_sessions
+                .get(session_id)
+                .map(|s| derive_verification_code(&s.key));
+            let clip_history_json = if allow_clip {
+                serde_json::to_value(&st.clipboard_history).unwrap_or_else(|_| serde_json::json!([]))
+            } else {
+                serde_json::json!([])
+            };
             serde_json::json!({
                 "op": "pong",
                 "ok": true,
                 "id": id,
                 "deviceName": st.identity.device_name,
+                "verificationCode": vcode,
                 "allowClipboard": allow_clip,
                 "clipboardSeq": if allow_clip { st.clipboard_seq } else { 0 },
                 "clipboardText": if allow_clip { st.clipboard.clone() } else { String::new() },
+                "clipboardHistory": clip_history_json,
                 "sharedFoldersCount": shared_count,
                 "pendingOffers": pending_offers,
             })
@@ -3823,8 +4110,155 @@ fn handle_anywhere_rpc(
             if !allow_clip {
                 return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Clipboard sync is off for this device." });
             }
-            let clip = state.lock().unwrap().clipboard.clone();
-            serde_json::json!({ "op": "clipboard_ok", "ok": true, "id": id, "text": clip })
+            let st = state.lock().unwrap();
+            serde_json::json!({
+                "op": "clipboard_ok",
+                "ok": true,
+                "id": id,
+                "text": st.clipboard.clone(),
+                "clipboardSeq": st.clipboard_seq,
+                "clipboardHistory": serde_json::to_value(&st.clipboard_history).unwrap_or_else(|_| serde_json::json!([])),
+            })
+        }
+        "clipboard_image_start" => {
+            if !allow_clip {
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Clipboard sync is off for this device." });
+            }
+            let total_size = req["sizeBytes"].as_u64().unwrap_or(0);
+            if total_size == 0 || total_size > MAX_CLIPBOARD_IMAGE_BYTES as u64 {
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Clipboard image must be between 1 byte and 10 MB." });
+            }
+            let upload_id = req["uploadId"]
+                .as_str()
+                .and_then(sanitize_image_id)
+                .unwrap_or_else(|| format!("cupl_{}", random_short_code(8)));
+            let mime = req["mime"].as_str().unwrap_or("image/png").to_string();
+            let file_name = req["fileName"].as_str().unwrap_or("clipboard.png").to_string();
+            let mut st = state.lock().unwrap();
+            st.pending_clip_uploads.retain(|_, u| now.saturating_sub(u.created_unix) <= 300);
+            st.pending_clip_uploads.insert(
+                upload_id.clone(),
+                PendingClipboardImageUpload {
+                    upload_id: upload_id.clone(),
+                    mime,
+                    file_name,
+                    sender_name: dev_name,
+                    total_size,
+                    chunks: HashMap::new(),
+                    created_unix: now,
+                },
+            );
+            serde_json::json!({ "op": "clipboard_image_start_ok", "ok": true, "id": id, "uploadId": upload_id })
+        }
+        "clipboard_image_chunk" => {
+            if !allow_clip {
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Clipboard sync is off for this device." });
+            }
+            let Some(upload_id) = req["uploadId"].as_str().and_then(sanitize_image_id) else {
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Invalid uploadId." });
+            };
+            let seq = req["seq"].as_u64().unwrap_or(0);
+            let data_b64 = req["dataB64"].as_str().unwrap_or("");
+            let Ok(chunk) = B64.decode(data_b64) else {
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Invalid chunk base64." });
+            };
+            if chunk.len() > ANYWHERE_CHUNK_BYTES {
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Chunk exceeds 128 KB limit." });
+            }
+            let mut st = state.lock().unwrap();
+            let Some(up) = st.pending_clip_uploads.get_mut(&upload_id) else {
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Upload session expired or not found." });
+            };
+            let cur_bytes: usize = up.chunks.values().map(|c| c.len()).sum();
+            if cur_bytes.saturating_add(chunk.len()) > MAX_CLIPBOARD_IMAGE_BYTES {
+                st.pending_clip_uploads.remove(&upload_id);
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Image exceeds 10 MB limit." });
+            }
+            up.chunks.insert(seq, chunk);
+            serde_json::json!({ "op": "clipboard_image_chunk_ok", "ok": true, "id": id, "uploadId": upload_id, "seq": seq })
+        }
+        "clipboard_image_finish" => {
+            if !allow_clip {
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Clipboard sync is off for this device." });
+            }
+            let Some(upload_id) = req["uploadId"].as_str().and_then(sanitize_image_id) else {
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Invalid uploadId." });
+            };
+            let mut st = state.lock().unwrap();
+            let Some(up) = st.pending_clip_uploads.remove(&upload_id) else {
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Upload session not found." });
+            };
+            let mut seqs: Vec<u64> = up.chunks.keys().copied().collect();
+            seqs.sort_unstable();
+            let mut full = Vec::with_capacity(up.total_size as usize);
+            for s in seqs {
+                if let Some(part) = up.chunks.get(&s) {
+                    full.extend_from_slice(part);
+                }
+            }
+            match save_clipboard_image(&mut st, &full, &up.sender_name, Some(&up.file_name)) {
+                Ok(entry) => {
+                    st.notification_seq = st.notification_seq.wrapping_add(1);
+                    st.last_notification = Some((
+                        format!("Image from {}", up.sender_name),
+                        entry.file_name.clone().unwrap_or_else(|| "Screenshot".into()),
+                    ));
+                    st.timeline.insert(0, format!("Clipboard image synced ({} B)", full.len()));
+                    st.timeline.truncate(20);
+                    persist_state(&st);
+                    serde_json::json!({
+                        "op": "clipboard_image_finish_ok",
+                        "ok": true,
+                        "id": id,
+                        "imageId": entry.image_id,
+                        "entry": entry,
+                        "clipboardSeq": st.clipboard_seq,
+                    })
+                }
+                Err(e) => serde_json::json!({ "op": "error", "ok": false, "id": id, "error": e }),
+            }
+        }
+        "clipboard_image_get" => {
+            if !allow_clip {
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Clipboard sync is off for this device." });
+            }
+            let Some(image_id) = req["imageId"].as_str().and_then(sanitize_image_id) else {
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Invalid imageId." });
+            };
+            let offset = req["offset"].as_u64().unwrap_or(0);
+            let want_len = (req["chunkSize"].as_u64().unwrap_or(ANYWHERE_CHUNK_BYTES as u64) as usize)
+                .clamp(1, ANYWHERE_CHUNK_BYTES);
+            let found = {
+                let st = state.lock().unwrap();
+                find_clipboard_image_path(&clipboard_images_dir(&st), &image_id)
+            };
+            let Some((path, mime)) = found else {
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Clipboard image not found." });
+            };
+            let Ok(mut f) = File::open(&path) else {
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Could not open clipboard image." });
+            };
+            let total_size = f.metadata().map(|m| m.len()).unwrap_or(0);
+            if offset > total_size {
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Offset past end of image." });
+            }
+            let _ = f.seek(SeekFrom::Start(offset));
+            let mut buf = vec![0u8; want_len];
+            let read_n = f.read(&mut buf).unwrap_or(0);
+            buf.truncate(read_n);
+            let eof = offset + (read_n as u64) >= total_size;
+            serde_json::json!({
+                "op": "clipboard_image_chunk_data",
+                "ok": true,
+                "id": id,
+                "imageId": image_id,
+                "mime": mime,
+                "sizeBytes": total_size,
+                "offset": offset,
+                "readBytes": read_n,
+                "eof": eof,
+                "dataB64": B64.encode(&buf),
+            })
         }
         "clipboard_set" => {
             if !allow_clip {
@@ -3944,6 +4378,10 @@ fn anywhere_worker_tick(state: &Arc<Mutex<DaemonState>>, poll_pending_now: bool)
                     let now = unix_now();
                     for req in pend {
                         if !st.pending_requests.iter().any(|r| r.req_id == req.req_id) {
+                            let vcode = parse_public_key_hex(&req.guest_pub_hex).map(|gpk| {
+                                let k = st.anywhere.keypair.derive_session_key(&gpk, &phrase);
+                                derive_verification_code(&k)
+                            });
                             st.pending_requests.push(PendingConsentRequest {
                                 req_id: req.req_id,
                                 peer_ip: "Anywhere Relay".into(),
@@ -3958,6 +4396,7 @@ fn anywhere_worker_tick(state: &Arc<Mutex<DaemonState>>, poll_pending_now: bool)
                                 source: "relay".into(),
                                 guest_pub_hex: Some(req.guest_pub_hex),
                                 room_phrase: Some(phrase.clone()),
+                                verification_code: vcode,
                                 created_unix: now,
                             });
                             st.notification_seq = st.notification_seq.wrapping_add(1);
@@ -3969,8 +4408,21 @@ fn anywhere_worker_tick(state: &Arc<Mutex<DaemonState>>, poll_pending_now: bool)
                     }
                 }
                 Err(err) => {
-                    let mut st = state.lock().unwrap();
-                    st.anywhere.last_error = Some(err);
+                    let should_rereg = err.to_ascii_lowercase().contains("room not found")
+                        || err.to_ascii_lowercase().contains("expired");
+                    {
+                        let mut st = state.lock().unwrap();
+                        st.anywhere.connected = false;
+                        st.anywhere.last_error = Some(err);
+                    }
+                    if should_rereg {
+                        if let Ok(new_secret) = relay_register_room(&relay_url, &phrase, &host_pub_hex, &host_dev_name, current_os_label()) {
+                            let mut st = state.lock().unwrap();
+                            st.anywhere.host_secret = Some(new_secret);
+                            st.anywhere.connected = true;
+                            st.anywhere.last_error = None;
+                        }
+                    }
                 }
             }
         }
@@ -3986,6 +4438,10 @@ fn anywhere_worker_tick(state: &Arc<Mutex<DaemonState>>, poll_pending_now: bool)
                     let now = unix_now();
                     for req in pend {
                         if !st.pending_requests.iter().any(|r| r.req_id == req.req_id) {
+                            let vcode = parse_public_key_hex(&req.guest_pub_hex).map(|gpk| {
+                                let k = st.anywhere.keypair.derive_session_key(&gpk, &tap_token);
+                                derive_verification_code(&k)
+                            });
                             st.pending_requests.push(PendingConsentRequest {
                                 req_id: req.req_id,
                                 peer_ip: "Tap Link".into(),
@@ -4000,6 +4456,7 @@ fn anywhere_worker_tick(state: &Arc<Mutex<DaemonState>>, poll_pending_now: bool)
                                 source: "relay_tap".into(),
                                 guest_pub_hex: Some(req.guest_pub_hex),
                                 room_phrase: Some(tap_token.clone()),
+                                verification_code: vcode,
                                 created_unix: now,
                             });
                             st.notification_seq = st.notification_seq.wrapping_add(1);
@@ -4166,6 +4623,14 @@ pub fn start_daemon(preferred_port: Option<u16>, enable_tls: bool, open_browser:
     }
 
     spawn_anywhere_worker(Arc::clone(&state));
+
+    // Lightweight 2.5s background network watcher so hotspot / Wi-Fi / USB-tether IP switches
+    // propagate live in < 4 seconds with zero restart.
+    let net_watch_state = Arc::clone(&state);
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_millis(2500));
+        let _ = refresh_network_if_changed(&net_watch_state);
+    });
 
     let srv_state = Arc::clone(&state);
     thread::spawn(move || {
@@ -4396,6 +4861,7 @@ mod tests {
                 guest_pub_hex: None,
                 session_token_hash: None,
                 relay_session_id: Some(req_id.clone()),
+                verification_code: None,
                 allow_clipboard: false,
                 allowed_folder_ids: Vec::new(),
                 paired_unix: unix_now(),
@@ -4576,6 +5042,7 @@ mod tests {
                 guest_pub_hex: Some(gpk.clone()),
                 session_token_hash: None,
                 relay_session_id: Some("old_sess".into()),
+                verification_code: None,
                 allow_clipboard: false,
                 allowed_folder_ids: vec!["sp_1".into()],
                 paired_unix: 100,
@@ -4595,6 +5062,7 @@ mod tests {
                 source: "relay".into(),
                 guest_pub_hex: Some(gpk),
                 room_phrase: Some("pair-111111".into()),
+                verification_code: None,
                 created_unix: unix_now(),
             });
         }
@@ -4652,6 +5120,7 @@ mod tests {
                     guest_pub_hex: None,
                     session_token_hash: None,
                     relay_session_id: Some("r1".into()),
+                    verification_code: None,
                     allow_clipboard: false,
                     allowed_folder_ids: vec!["sp_a".into()],
                     paired_unix: 10,
@@ -4665,6 +5134,7 @@ mod tests {
                     guest_pub_hex: None,
                     session_token_hash: None,
                     relay_session_id: Some("r2".into()),
+                    verification_code: None,
                     allow_clipboard: true,
                     allowed_folder_ids: vec!["sp_b".into()],
                     paired_unix: 30,
@@ -4703,6 +5173,7 @@ mod tests {
                 guest_pub_hex: Some(bytes_to_hex(&[0x22; 32])),
                 session_token_hash: None,
                 relay_session_id: Some("sess_d".into()),
+                verification_code: None,
                 allow_clipboard: true,
                 allowed_folder_ids: vec![],
                 paired_unix: unix_now(),
@@ -4869,5 +5340,136 @@ mod tests {
         assert!(!is_safe_lan_peer_url("https://example.com"));
         assert!(!is_safe_lan_peer_url("http://8.8.8.8:80"));
         assert!(!is_safe_lan_peer_url("file:///etc/passwd"));
+    }
+
+    #[test]
+    fn clipboard_image_chunked_roundtrip_over_1mb_and_fifo_pruning() {
+        let base = env::temp_dir().join(format!("blueink_cimg_{}", random_hex(4)));
+        fs::create_dir_all(&base).unwrap();
+        let state = Arc::new(Mutex::new(build_initial_state_with_store(
+            0, false, base.clone(), None, false, None,
+        )));
+        {
+            let mut st = state.lock().unwrap();
+            st.paired_devices.push(PairedDevice {
+                id: "dev_img".into(),
+                name: "Pixel".into(),
+                os_label: "mobile".into(),
+                transport: "relay".into(),
+                guest_pub_hex: None,
+                session_token_hash: None,
+                relay_session_id: Some("sess_img".into()),
+                verification_code: Some(derive_verification_code(&[0x42u8; 32])),
+                allow_clipboard: true,
+                allowed_folder_ids: vec![],
+                paired_unix: unix_now(),
+                last_seen_unix: unix_now(),
+            });
+            st.anywhere.active_sessions.insert(
+                "sess_img".into(),
+                AnywhereSession {
+                    key: [0x42u8; 32],
+                    last_guest_seq: 0,
+                    device_name: "Pixel".into(),
+                    os_label: "mobile".into(),
+                    phrase: "pair-777777".into(),
+                },
+            );
+        }
+
+        // Build a synthetic >1.2 MB valid-header PNG buffer
+        let mut fake_png = Vec::with_capacity(1_250_000);
+        fake_png.extend_from_slice(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR");
+        for i in 0..(1_250_000 - fake_png.len()) {
+            fake_png.push(((i * 31 + 7) & 0xff) as u8);
+        }
+
+        let start = handle_anywhere_rpc(
+            &state,
+            "sess_img",
+            &serde_json::json!({
+                "op": "clipboard_image_start",
+                "id": 1,
+                "uploadId": "up_1mb",
+                "mime": "image/png",
+                "sizeBytes": fake_png.len(),
+                "fileName": "screenshot.png"
+            }),
+        );
+        assert_eq!(start["ok"], true);
+
+        for (seq, chunk) in fake_png.chunks(ANYWHERE_CHUNK_BYTES).enumerate() {
+            let r = handle_anywhere_rpc(
+                &state,
+                "sess_img",
+                &serde_json::json!({
+                    "op": "clipboard_image_chunk",
+                    "id": 10 + seq,
+                    "uploadId": "up_1mb",
+                    "seq": seq,
+                    "dataB64": B64.encode(chunk)
+                }),
+            );
+            assert_eq!(r["ok"], true);
+        }
+
+        let fin = handle_anywhere_rpc(
+            &state,
+            "sess_img",
+            &serde_json::json!({
+                "op": "clipboard_image_finish",
+                "id": 99,
+                "uploadId": "up_1mb"
+            }),
+        );
+        assert_eq!(fin["ok"], true);
+        let image_id = fin["imageId"].as_str().unwrap().to_string();
+
+        // Download back in 128 KB encrypted chunks and confirm byte-for-byte parity
+        let mut reassembled = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let dl = handle_anywhere_rpc(
+                &state,
+                "sess_img",
+                &serde_json::json!({
+                    "op": "clipboard_image_get",
+                    "id": 200 + offset,
+                    "imageId": image_id,
+                    "offset": offset,
+                    "chunkSize": ANYWHERE_CHUNK_BYTES
+                }),
+            );
+            assert_eq!(dl["ok"], true);
+            let bytes = B64.decode(dl["dataB64"].as_str().unwrap()).unwrap();
+            reassembled.extend_from_slice(&bytes);
+            offset += bytes.len() as u64;
+            if dl["eof"].as_bool() == Some(true) {
+                break;
+            }
+        }
+        assert_eq!(reassembled, fake_png);
+
+        // Verify FIFO cap deletes oldest image files beyond MAX_CLIPBOARD_IMAGES_STORED
+        {
+            let mut st = state.lock().unwrap();
+            let tiny_png = b"\x89PNG\r\n\x1a\n1234";
+            for i in 0..(MAX_CLIPBOARD_IMAGES_STORED + 2) {
+                let _ = save_clipboard_image(&mut st, tiny_png, "PC", Some(&format!("img_{}.png", i))).unwrap();
+            }
+            let img_count = st.clipboard_history.iter().filter(|e| e.kind == "image").count();
+            assert_eq!(img_count, MAX_CLIPBOARD_IMAGES_STORED);
+        }
+
+        // Verify refresh_network_if_changed updates stale lan_ip cleanly
+        {
+            let mut st = state.lock().unwrap();
+            st.lan_ip = "198.51.100.9".into();
+        }
+        let changed = refresh_network_if_changed(&state);
+        assert!(changed.is_some());
+        assert_ne!(state.lock().unwrap().lan_ip, "198.51.100.9");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

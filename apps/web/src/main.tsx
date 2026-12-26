@@ -5,7 +5,7 @@ import '@fontsource-variable/jetbrains-mono';
 import './styles.css';
 import App from './App';
 
-if ('serviceWorker' in navigator && !window.location.protocol.startsWith('tauri')) {
+if ('serviceWorker' in navigator && window.isSecureContext && !window.location.protocol.startsWith('tauri')) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});
 }
 

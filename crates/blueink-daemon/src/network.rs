@@ -59,6 +59,21 @@ fn is_wifi_name(name: &str) -> bool {
     ["wi-fi", "wifi", "wlan", "wireless", "en0", "wlp"].iter().any(|kw| l.contains(kw))
 }
 
+fn is_usb_tether_name(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    [
+        "rndis",
+        "usb0",
+        "usbnet",
+        "android",
+        "apple mobile device ethernet",
+        "iphone",
+        "usbrndis",
+    ]
+    .iter()
+    .any(|kw| l.contains(kw))
+}
+
 fn compute_broadcast(ip: Ipv4Addr, mask: Ipv4Addr) -> Ipv4Addr {
     let ip_u = u32::from(ip);
     let mask_u = u32::from(mask);
@@ -79,6 +94,7 @@ pub fn score_adapter(name: &str, ip: Ipv4Addr) -> (bool, bool, i32) {
     let oct = ip.octets();
     let virtual_name = is_virtual_name(name);
     let wifi = is_wifi_name(name);
+    let usb_tether = is_usb_tether_name(name);
     let is_wsl_range = oct[0] == 172 && (16..=31).contains(&oct[1]);
     let is_vbox_hostonly = oct[0] == 192 && oct[1] == 168 && oct[2] == 56;
     let is_cgnat = oct[0] == 100 && (64..=127).contains(&oct[1]);
@@ -87,7 +103,8 @@ pub fn score_adapter(name: &str, ip: Ipv4Addr) -> (bool, bool, i32) {
         return (true, false, -1000);
     }
 
-    let is_virtual = virtual_name || is_cgnat || is_vbox_hostonly;
+    // Real USB tethering (Android RNDIS / iPhone USB) is always treated as a physical link
+    let is_virtual = !usb_tether && (virtual_name || is_cgnat || is_vbox_hostonly);
     let mut priority = 0;
 
     if !is_virtual {
@@ -111,6 +128,8 @@ pub fn score_adapter(name: &str, ip: Ipv4Addr) -> (bool, bool, i32) {
 
     if wifi {
         priority += 30;
+    } else if usb_tether {
+        priority += 25;
     } else if name.to_ascii_lowercase().contains("ethernet") || name.to_ascii_lowercase().starts_with("eth") {
         priority += 20;
     }
@@ -391,5 +410,21 @@ mod tests {
         assert!(!parse_netsh_rule_allows_public(priv_only));
         assert!(parse_netsh_rule_allows_public(with_pub));
         assert!(parse_netsh_rule_allows_public(with_any));
+    }
+
+    #[test]
+    fn usb_tethering_beats_virtual_adapters() {
+        let (is_virt_rndis, _, rndis) = score_adapter("Remote NDIS Compatible Device (RNDIS)", Ipv4Addr::new(192, 168, 42, 129));
+        let (is_virt_iphone, _, iphone) = score_adapter("Apple Mobile Device Ethernet", Ipv4Addr::new(172, 20, 10, 2));
+        let (is_virt_eth, _, eth) = score_adapter("Ethernet", Ipv4Addr::new(192, 168, 1, 10));
+        let (is_virt_wsl, _, wsl) = score_adapter("vEthernet (WSL)", Ipv4Addr::new(172, 25, 106, 150));
+
+        assert!(!is_virt_rndis);
+        assert!(!is_virt_iphone);
+        assert!(!is_virt_eth);
+        assert!(is_virt_wsl);
+        assert!(rndis > eth);
+        assert!(rndis > wsl);
+        assert!(iphone > wsl);
     }
 }

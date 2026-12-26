@@ -347,7 +347,15 @@ fn handle_relay_conn(mut stream: TcpStream, store: Arc<Mutex<RelayStore>>) {
     write_http_bytes(&mut stream, "404 Not Found", "application/json", br#"{"ok":false,"error":"Not found"}"#, cors);
 }
 
-pub const DEFAULT_GUEST_CONNECT_URL: &str = "https://redlineseal.com/blueink";
+pub const DEFAULT_GUEST_CONNECT_URL: &str = "https://blueink.redlineseal.com";
+
+pub fn guest_connect_base_url() -> String {
+    std::env::var("BLUEINK_WEB_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .unwrap_or_else(|| DEFAULT_GUEST_CONNECT_URL.to_string())
+}
 
 /// Active end-to-end encrypted Anywhere session keyed by relay `session_id`.
 #[derive(Debug, Clone)]
@@ -386,7 +394,7 @@ impl AnywhereState {
     }
 
     pub fn connect_url(&self) -> String {
-        format!("{}?code={}", DEFAULT_GUEST_CONNECT_URL, self.phrase)
+        format!("{}?code={}", guest_connect_base_url(), self.phrase)
     }
 
     pub fn public_status(&self) -> serde_json::Value {

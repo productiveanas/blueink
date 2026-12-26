@@ -6,6 +6,7 @@ import {
   Download,
   FolderOpen,
   Laptop,
+  Lock,
   Menu,
   Moon,
   Plus,
@@ -30,6 +31,7 @@ import {
   pickNativeFiles,
   pickNativeFolder,
   setAutostart,
+  takePendingSendPaths,
 } from './api';
 import type {
   ActiveTab,
@@ -44,9 +46,12 @@ import type {
 } from './types';
 import {
   startAcousticBroadcast,
+  startAcousticListener,
   type AcousticBand,
   type AcousticBroadcaster,
+  type AcousticListener,
 } from './utils/acousticPair';
+import { canUseMicrophone, canWriteClipboardImage, safeCopyText } from './utils/safeBrowser';
 import { BlueInkLogo } from './components/BlueInkLogo';
 import { NativeDialog } from './components/NativeDialog';
 import { ModernSelect } from './components/ModernSelect';
@@ -96,7 +101,12 @@ export default function App() {
   const [connectingPeerFp, setConnectingPeerFp] = useState<string | null>(null);
   const [soundBand, setSoundBand] = useState<AcousticBand>('ultrasonic');
   const [soundBroadcasting, setSoundBroadcasting] = useState(false);
+  const [acousticListening, setAcousticListening] = useState(false);
+  const [pairFallbackNote, setPairFallbackNote] = useState('');
+  const [pendingSendPaths, setPendingSendPaths] = useState<string[]>([]);
   const broadcasterRef = useRef<AcousticBroadcaster | null>(null);
+  const listenerRef = useRef<AcousticListener | null>(null);
+  const sendBatchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [autostartOn, setAutostartOn] = useState(false);
@@ -221,8 +231,55 @@ export default function App() {
     if (status?.isHostPc) refreshNetwork();
   }, [status?.isHostPc, refreshNetwork]);
 
+  // Immediate refresh when returning from hotspot sleep / tab background / offline recovery
+  useEffect(() => {
+    const onWake = () => {
+      if (document.visibilityState === 'visible') refreshStatus();
+    };
+    const onOnline = () => refreshStatus();
+    document.addEventListener('visibilitychange', onWake);
+    window.addEventListener('online', onOnline);
+    return () => {
+      document.removeEventListener('visibilitychange', onWake);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [refreshStatus]);
+
+  // Windows Explorer right-click "Send with BlueInk" batch collector (250ms debounce)
+  useEffect(() => {
+    if (!isTauriDesktop()) return;
+    let active = true;
+    const drain = async () => {
+      const incoming = await takePendingSendPaths();
+      if (!active || incoming.length === 0) return;
+      setPendingSendPaths((prev) => {
+        const merged = [...prev];
+        for (const p of incoming) if (!merged.includes(p)) merged.push(p);
+        return merged;
+      });
+    };
+    const scheduleDrain = () => {
+      if (sendBatchTimerRef.current) clearTimeout(sendBatchTimerRef.current);
+      sendBatchTimerRef.current = setTimeout(() => { drain(); }, 250);
+    };
+    drain();
+    let unlisten: (() => void) | undefined;
+    const listenFn = window.__TAURI__?.event?.listen;
+    if (listenFn) {
+      listenFn('blueink://send-files', scheduleDrain)
+        .then((fn) => { unlisten = fn; })
+        .catch(() => {});
+    }
+    return () => {
+      active = false;
+      if (sendBatchTimerRef.current) clearTimeout(sendBatchTimerRef.current);
+      unlisten?.();
+    };
+  }, []);
+
   const handleOpenPair = async (mode: 'anywhere' | 'lan' = 'anywhere') => {
     setPairMode(mode);
+    setPairFallbackNote('');
     setPairOpen(true);
     setPairBusy(true);
     setPairSession(null);
@@ -230,6 +287,10 @@ export default function App() {
     setPairBusy(false);
     if (res.data.ok) {
       setPairSession(res.data);
+      if (mode === 'anywhere' && res.data.connected === false) {
+        setPairMode('lan');
+        setPairFallbackNote('No internet detected — showing direct offline Wi-Fi QR.');
+      }
       refreshStatus();
     } else {
       showToast('Could not start pairing session');
@@ -326,13 +387,54 @@ export default function App() {
     setSoundBroadcasting(false);
   }, []);
 
+  const stopAcousticListen = useCallback(() => {
+    listenerRef.current?.stop();
+    listenerRef.current = null;
+    setAcousticListening(false);
+  }, []);
+
   useEffect(() => {
     if (!pairOpen || pairMode !== 'anywhere') {
       stopSoundBroadcast();
     }
   }, [pairOpen, pairMode, stopSoundBroadcast]);
 
-  useEffect(() => () => stopSoundBroadcast(), [stopSoundBroadcast]);
+  useEffect(() => () => {
+    stopSoundBroadcast();
+    stopAcousticListen();
+  }, [stopSoundBroadcast, stopAcousticListen]);
+
+  const handleToggleAcousticListen = async () => {
+    if (acousticListening) {
+      stopAcousticListen();
+      return;
+    }
+    if (!canUseMicrophone()) {
+      showToast('Microphone listening requires a secure app or HTTPS connection.');
+      return;
+    }
+    setAcousticListening(true);
+    showToast('Listening for a nearby BlueInk device…');
+    listenerRef.current = await startAcousticListener({
+      timeoutMs: 20000,
+      onDetected: async (det) => {
+        stopAcousticListen();
+        showToast(`Detected nearby code ${formatSixDigitCode(det.code)}`);
+        const res = await api.pairWithPin(det.code);
+        if (res.data.ok) {
+          refreshStatus();
+          showToast('Connected to nearby device');
+        } else {
+          // Open the detected pairing code in the web companion for relay-based pairing
+          window.open(`https://blueink.redlineseal.com?code=${encodeURIComponent(det.code)}`, '_blank', 'noopener,noreferrer');
+        }
+      },
+      onError: (msg) => {
+        stopAcousticListen();
+        showToast(msg);
+      },
+    });
+  };
 
   const handleToggleSoundBroadcast = (bandOverride?: AcousticBand) => {
     const targetBand = bandOverride || soundBand;
@@ -600,6 +702,9 @@ export default function App() {
               spaces={status.spaces}
               pendingOfferCounts={status.pendingOfferCounts}
               isHostPc={status.isHostPc}
+              canListenAcoustic={canUseMicrophone()}
+              acousticListening={acousticListening}
+              onToggleAcousticListen={handleToggleAcousticListen}
               onPairDevice={() => handleOpenPair(pairMode)}
               onConnectPeer={handleConnectLanPeer}
               onSendFiles={handleSendFiles}
@@ -650,9 +755,36 @@ export default function App() {
                   showToast('Sent to synced devices');
                 }
               }}
-              onCopy={(text) => {
-                navigator.clipboard?.writeText(text).catch(() => {});
-                showToast('Copied to PC clipboard');
+              onSendImage={async (file, fileName) => {
+                const r = await api.sendClipboardImage(file, fileName);
+                if (r.ok) {
+                  if (typeof r.clipboardSeq === 'number') lastClipSeqRef.current = r.clipboardSeq;
+                  await refreshStatus();
+                  showToast('Screenshot sent to synced devices');
+                } else {
+                  showToast(r.error || 'Could not send image');
+                }
+              }}
+              onCopy={async (text) => {
+                const ok = await safeCopyText(text);
+                showToast(ok ? 'Copied to clipboard' : 'Select and copy the text manually');
+              }}
+              onCopyImage={async (entry) => {
+                if (!entry.image_id || !canWriteClipboardImage()) {
+                  showToast('Use Save to download this image.');
+                  return;
+                }
+                try {
+                  const res = await fetch(apiUrl(`/api/clipboard/image/${encodeURIComponent(entry.image_id)}`), {
+                    credentials: 'include',
+                  });
+                  const blob = await res.blob();
+                  const mime = blob.type || entry.mime || 'image/png';
+                  await navigator.clipboard.write([new window.ClipboardItem({ [mime]: blob })]);
+                  showToast('Image copied to clipboard');
+                } catch {
+                  showToast('Could not copy image. Click Save instead.');
+                }
               }}
               onClear={async () => {
                 await api.clearClipboard();
@@ -698,7 +830,7 @@ export default function App() {
               role="tab"
               aria-selected={pairMode === 'anywhere'}
               className={pairMode === 'anywhere' ? 'active' : ''}
-              onClick={() => setPairMode('anywhere')}
+              onClick={() => { setPairFallbackNote(''); setPairMode('anywhere'); }}
             >
               Any Network
             </button>
@@ -712,6 +844,8 @@ export default function App() {
               Same Wi-Fi (Offline)
             </button>
           </div>
+
+          {pairFallbackNote && <div className="pair-fallback-banner">{pairFallbackNote}</div>}
 
           {pairBusy ? (
             <div style={{ padding: '44px 0', color: 'var(--text-secondary)', fontSize: '0.86rem' }}>
@@ -730,7 +864,7 @@ export default function App() {
                 <div>
                   <div className="pair-code-digits">{formatSixDigitCode(pairSession.code)}</div>
                   <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginTop: 4 }}>
-                    Scan with your camera, or open <strong style={{ color: 'var(--text-primary)' }}>redlineseal.com/blueink</strong>
+                    Scan with your camera, or open <strong style={{ color: 'var(--text-primary)' }}>blueink.redlineseal.com</strong>
                   </div>
                 </div>
 
@@ -739,11 +873,11 @@ export default function App() {
                     type="button"
                     className="btn"
                     style={{ flex: 1 }}
-                    onClick={() => {
-                      navigator.clipboard?.writeText(pairSession.connectUrl).catch(() => {});
-                      setCopiedLink(true);
+                    onClick={async () => {
+                      const ok = await safeCopyText(pairSession.connectUrl);
+                      setCopiedLink(ok);
                       setTimeout(() => setCopiedLink(false), 1500);
-                      showToast('Link copied');
+                      showToast(ok ? 'Link copied' : 'Copy link manually');
                     }}
                   >
                     {copiedLink ? <Check size={14} /> : <Copy size={14} />} {copiedLink ? 'Copied' : 'Copy Link'}
@@ -823,11 +957,11 @@ export default function App() {
                     type="button"
                     className="btn"
                     style={{ flex: 1 }}
-                    onClick={() => {
-                      navigator.clipboard?.writeText(pairSession.lanUrl).catch(() => {});
-                      setCopiedLink(true);
+                    onClick={async () => {
+                      const ok = await safeCopyText(pairSession.lanUrl);
+                      setCopiedLink(ok);
                       setTimeout(() => setCopiedLink(false), 1500);
-                      showToast('Wi-Fi address copied');
+                      showToast(ok ? 'Wi-Fi address copied' : 'Copy address manually');
                     }}
                   >
                     {copiedLink ? <Check size={14} /> : <Copy size={14} />} {copiedLink ? 'Copied' : 'Copy Address'}
@@ -860,6 +994,15 @@ export default function App() {
                 wants to pair with this computer. No folders are shared automatically.
               </div>
             </div>
+            {pendingConsent[0].verificationCode && (
+              <div className="verify-popover" style={{ width: '100%' }}>
+                <div className="verify-popover-label" style={{ justifyContent: 'center' }}>
+                  <Lock size={12} />
+                  <span>Verification code</span>
+                </div>
+                <div className="verify-code-mono">{pendingConsent[0].verificationCode}</div>
+              </div>
+            )}
             <div style={{ display: 'flex', gap: 10, width: '100%' }}>
               <button type="button" className="btn" style={{ flex: 1, height: 42 }} onClick={() => handleRespondConsent(pendingConsent[0], false)}>
                 Decline
@@ -1085,11 +1228,11 @@ export default function App() {
                       type="button"
                       className="btn sm"
                       style={{ flex: 1 }}
-                      onClick={() => {
-                        navigator.clipboard?.writeText(status.tapLink?.url || '').catch(() => {});
-                        setCopiedTap(true);
+                      onClick={async () => {
+                        const ok = await safeCopyText(status.tapLink?.url || '');
+                        setCopiedTap(ok);
                         setTimeout(() => setCopiedTap(false), 1500);
-                        showToast('Tap link copied');
+                        showToast(ok ? 'Tap link copied' : 'Copy tap link manually');
                       }}
                     >
                       {copiedTap ? <Check size={13} /> : <Copy size={13} />} {copiedTap ? 'Copied' : 'Copy Link'}
@@ -1130,6 +1273,68 @@ export default function App() {
                   {checkingUpdate ? 'Checking…' : 'Check'}
                 </button>
               )}
+            </div>
+          )}
+        </div>
+      </NativeDialog>
+
+      {/* Windows Explorer Right-Click "Send with BlueInk" Dialog */}
+      <NativeDialog
+        open={pendingSendPaths.length > 0}
+        title={`Send ${pendingSendPaths.length} item${pendingSendPaths.length === 1 ? '' : 's'}`}
+        onClose={() => setPendingSendPaths([])}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+            Choose a paired device to receive{' '}
+            <strong style={{ color: 'var(--text-primary)' }}>
+              {pendingSendPaths.length === 1
+                ? pendingSendPaths[0].split(/[\\/]/).pop()
+                : `${pendingSendPaths.length} selected files`}
+            </strong>
+            .
+          </div>
+          {status.devices.length === 0 ? (
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => {
+                handleOpenPair(pairMode);
+              }}
+            >
+              <Plus size={15} /> Pair a Device First
+            </button>
+          ) : (
+            <div className="quick-send-list">
+              {status.devices.map((dev) => (
+                <button
+                  key={dev.id}
+                  type="button"
+                  className="quick-send-device"
+                  onClick={async () => {
+                    const paths = pendingSendPaths;
+                    setPendingSendPaths([]);
+                    const r = await api.sendPathsToDevice(dev.id, paths);
+                    if (r.data.ok) {
+                      refreshStatus();
+                      showToast(`Queued ${paths.length} item${paths.length === 1 ? '' : 's'} for ${dev.name}`);
+                    } else {
+                      showToast(r.data.error || 'Could not queue files');
+                    }
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    {/mobile|ios|android/i.test(dev.osLabel) ? <Smartphone size={18} /> : <Laptop size={18} />}
+                    <div>
+                      <div style={{ fontWeight: 700, fontSize: '0.88rem' }}>{dev.name}</div>
+                      <div style={{ fontSize: '0.73rem', color: 'var(--text-secondary)' }}>
+                        {dev.online ? 'Connected' : 'Waiting to reconnect'}
+                      </div>
+                    </div>
+                  </div>
+                  <Send size={15} />
+                </button>
+              ))}
             </div>
           )}
         </div>

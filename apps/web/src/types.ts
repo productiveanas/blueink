@@ -13,6 +13,7 @@ export interface PairedDevice {
   name: string;
   osLabel: string;
   transport: 'lan' | 'relay' | string;
+  verificationCode?: string | null;
   allowClipboard: boolean;
   allowedFolderIds: string[];
   pairedUnix: number;
@@ -92,12 +93,18 @@ export interface PendingConsentRequest {
   summary: string;
   totalBytes: number;
   fileCount: number;
+  verificationCode?: string | null;
   createdUnix: number;
 }
 
 export interface ClipboardEntry {
   id: string;
+  kind?: 'text' | 'image';
   text: string;
+  image_id?: string | null;
+  mime?: string | null;
+  size_bytes?: number | null;
+  file_name?: string | null;
   sender_name: string;
   created_unix: number;
 }
