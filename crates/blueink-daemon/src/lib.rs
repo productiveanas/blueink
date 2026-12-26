@@ -1735,16 +1735,18 @@ fn handle_client<S: Read + Write>(
                 entry.status = "accepted".into();
                 entry.issued_session_token = Some(tok);
                 st.session_hashes.insert(tok_hash.clone());
-                let dev_json = if let Some(existing) = st.paired_devices.iter_mut().find(|d| {
+                let lan_match_idx = st.paired_devices.iter().position(|d| {
                     d.name.trim().eq_ignore_ascii_case(dev_name.trim())
                         && d.os_label.trim().eq_ignore_ascii_case(os_label.trim())
                         && d.transport.eq_ignore_ascii_case("lan")
-                }) {
-                    if let Some(old_h) = existing.session_token_hash.replace(tok_hash.clone()) {
+                });
+                let dev_json = if let Some(idx) = lan_match_idx {
+                    let old_hash_opt = st.paired_devices[idx].session_token_hash.replace(tok_hash.clone());
+                    if let Some(old_h) = old_hash_opt {
                         st.session_hashes.remove(&old_h);
                     }
-                    existing.last_seen_unix = now;
-                    existing.public_json(now)
+                    st.paired_devices[idx].last_seen_unix = now;
+                    st.paired_devices[idx].public_json(now)
                 } else {
                     let dev = PairedDevice {
                         id: format!("dev_{}", random_short_code(8)),
