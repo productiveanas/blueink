@@ -95,21 +95,6 @@ pub struct PairedDevice {
     pub last_seen_unix: u64,
 }
 
-fn device_dedupe_key(d: &PairedDevice) -> String {
-    if let Some(ref pk) = d.guest_pub_hex {
-        let trimmed = pk.trim().to_ascii_lowercase();
-        if trimmed.len() >= 16 {
-            return format!("pub:{}", trimmed);
-        }
-    }
-    format!(
-        "name:{}:{}:{}",
-        d.name.trim().to_ascii_lowercase(),
-        d.os_label.trim().to_ascii_lowercase(),
-        d.transport.trim().to_ascii_lowercase()
-    )
-}
-
 pub fn dedupe_paired_devices(devices: &mut Vec<PairedDevice>) {
     let mut merged: Vec<PairedDevice> = Vec::with_capacity(devices.len());
     for incoming in devices.drain(..) {
@@ -165,6 +150,9 @@ pub fn dedupe_paired_devices(devices: &mut Vec<PairedDevice>) {
             merged.push(incoming);
         }
     }
+    *devices = merged;
+}
+
 fn push_clipboard_entry(st: &mut DaemonState, text: &str, sender_name: &str) {
     let trimmed = text.trim();
     st.clipboard = text.to_string();
