@@ -3663,6 +3663,18 @@ mod tests {
         let state = Arc::new(Mutex::new(build_initial_state_with_store(
             0, false, base.clone(), None, false, None,
         )));
+        {
+            let mut st = state.lock().unwrap();
+            st.mount.root_dir = base.clone();
+            st.received_dir = base.clone();
+            st.spaces.push(SharedSpace {
+                id: "test_sp".into(),
+                name: "Test".into(),
+                root_path: base.to_string_lossy().to_string(),
+                permission: "drop_two_way".into(),
+                created_unix: unix_now(),
+            });
+        }
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
 
