@@ -59,10 +59,71 @@ const DEFAULT_MAX_UPLOAD_MB: u64 = 4096; // 4 GiB streaming limit
 const DEFAULT_DISCOVERY_PORT: u16 = 4311;
 const DEFAULT_RELAY_URL: &str = "https://api.redlineseal.com";
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024 * 1024;
-const ANYWHERE_CHUNK_BYTES: usize = 128 * 1024; // 128 KiB keeps base64 safely under 256 KB DynamoDB cap
+const ANYWHERE_CHUNK_BYTES: usize = 128 * 1024; // 128 KiB keeps base64 safely under 256 KB relay item cap
+const STATE_SCHEMA_VERSION: u32 = 2;
+const DEVICE_ONLINE_TTL_SECS: u64 = 35;
 
 fn default_lan_source() -> String {
     "lan".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairedDevice {
+    pub id: String,
+    pub name: String,
+    pub os_label: String,
+    pub transport: String, // "lan" | "relay"
+    #[serde(default)]
+    pub session_token_hash: Option<String>,
+    #[serde(default)]
+    pub relay_session_id: Option<String>,
+    #[serde(default)]
+    pub allow_clipboard: bool,
+    #[serde(default)]
+    pub allowed_folder_ids: Vec<String>,
+    pub paired_unix: u64,
+    pub last_seen_unix: u64,
+}
+
+impl PairedDevice {
+    pub fn public_json(&self, now: u64) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id,
+            "name": self.name,
+            "osLabel": self.os_label,
+            "transport": self.transport,
+            "allowClipboard": self.allow_clipboard,
+            "allowedFolderIds": self.allowed_folder_ids,
+            "pairedUnix": self.paired_unix,
+            "lastSeenUnix": self.last_seen_unix,
+            "online": now.saturating_sub(self.last_seen_unix) <= DEVICE_ONLINE_TTL_SECS,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferRecord {
+    pub id: String,
+    pub direction: String, // "sent" | "received"
+    pub device_id: String,
+    pub device_name: String,
+    pub file_name: String,
+    pub saved_path: String,
+    pub size_bytes: u64,
+    pub status: String, // "pending" | "completed"
+    pub created_unix: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct OutboundOffer {
+    pub offer_id: String,
+    pub device_id: String,
+    pub file_name: String,
+    pub file_path: PathBuf,
+    pub size_bytes: u64,
+    pub mime: String,
+    pub created_unix: u64,
+    pub status: String, // "pending" | "delivered"
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,6 +183,12 @@ struct PersistedState {
     spaces: Vec<SharedSpace>,
     #[serde(default)]
     share_links: Vec<ScopedShareLink>,
+    #[serde(default)]
+    state_schema_version: u32,
+    #[serde(default)]
+    paired_devices: Vec<PairedDevice>,
+    #[serde(default)]
+    transfer_history: Vec<TransferRecord>,
 }
 
 pub struct DaemonState {
@@ -154,6 +221,12 @@ pub struct DaemonState {
     pub pending_requests: Vec<PendingConsentRequest>,
     pub anywhere: AnywhereState,
     pub cached_firewall: FirewallStatus,
+    pub received_dir: PathBuf,
+    pub paired_devices: Vec<PairedDevice>,
+    pub outbound_offers: Vec<OutboundOffer>,
+    pub transfer_history: Vec<TransferRecord>,
+    pub notification_seq: u64,
+    pub last_notification: Option<(String, String)>,
     pub clipboard: String,
     pub timeline: Vec<String>,
 }
@@ -340,7 +413,25 @@ pub fn user_home_dir() -> PathBuf {
         .unwrap_or_else(|_| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
-/// Safe default Shared Space folder — NEVER dumps raw `Documents` by default!
+/// Safe default folder for incoming files sent from connected devices.
+/// Kept completely separate from user folders like Downloads or Documents.
+pub fn default_received_dir() -> PathBuf {
+    if let Ok(custom) = env::var("BLUEINK_RECEIVED_DIR") {
+        let p = PathBuf::from(custom);
+        let _ = fs::create_dir_all(&p);
+        if p.is_dir() {
+            return p;
+        }
+    }
+    let dir = user_home_dir().join("BlueInk Received");
+    let _ = fs::create_dir_all(&dir);
+    if dir.is_dir() {
+        return dir;
+    }
+    env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Safe default internal folder when no custom directory is supplied.
 pub fn default_shared_dir() -> PathBuf {
     if let Ok(custom) = env::var("BLUEINK_DIR") {
         let p = PathBuf::from(custom);
@@ -348,12 +439,7 @@ pub fn default_shared_dir() -> PathBuf {
             return p;
         }
     }
-    let dedicated = user_home_dir().join("BlueInk Shared");
-    let _ = fs::create_dir_all(&dedicated);
-    if dedicated.is_dir() {
-        return dedicated;
-    }
-    env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    default_received_dir()
 }
 
 pub fn default_state_dir() -> PathBuf {
@@ -399,6 +485,9 @@ fn persist_state(st: &DaemonState) {
         selected_adapter_ip: st.selected_adapter_ip.clone(),
         spaces: st.spaces.clone(),
         share_links: st.share_links.clone(),
+        state_schema_version: STATE_SCHEMA_VERSION,
+        paired_devices: st.paired_devices.clone(),
+        transfer_history: st.transfer_history.iter().take(120).cloned().collect(),
     };
     crypto_store::write_encrypted_state(path, &data, key);
 }
@@ -644,18 +733,14 @@ fn build_initial_state_with_store(
         selected_adapter_ip,
         mut spaces,
         share_links,
+        paired_devices,
+        transfer_history,
         restored,
     ) = match loaded {
         Some(p) => {
             let id = hex_to_32_bytes(&p.identity_secret_hex)
                 .map(|secret| DeviceIdentity::from_secret_bytes(&host_name, secret))
                 .unwrap_or_else(|| DeviceIdentity::generate(&host_name));
-            let saved_dir = PathBuf::from(&p.shared_dir);
-            let dir = if env::var("BLUEINK_DIR").is_err() && saved_dir.is_dir() {
-                saved_dir
-            } else {
-                fallback_root_dir
-            };
             let lp = if p.local_phrase.is_empty() {
                 random_local_phrase()
             } else {
@@ -671,19 +756,41 @@ fn build_initial_state_with_store(
             } else {
                 p.relay_url
             };
-            (
-                id,
-                p.session_hashes,
-                dir,
-                p.clipboard,
-                lp,
-                ap,
-                ru,
-                p.selected_adapter_ip,
-                p.spaces,
-                p.share_links,
-                true,
-            )
+            // Schema v2 migration: clear any legacy auto-exposed Downloads / Documents / default folders
+            // and anonymous session hashes so NOTHING is ever shared until explicitly chosen.
+            if p.state_schema_version < STATE_SCHEMA_VERSION {
+                (
+                    id,
+                    HashSet::new(),
+                    fallback_root_dir,
+                    String::new(),
+                    lp,
+                    ap,
+                    ru,
+                    p.selected_adapter_ip,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    true,
+                )
+            } else {
+                (
+                    id,
+                    p.session_hashes,
+                    fallback_root_dir,
+                    p.clipboard,
+                    lp,
+                    ap,
+                    ru,
+                    p.selected_adapter_ip,
+                    p.spaces,
+                    p.share_links,
+                    p.paired_devices,
+                    p.transfer_history,
+                    true,
+                )
+            }
         }
         None => {
             let lp = env::var("BLUEINK_PHRASE")
@@ -701,29 +808,21 @@ fn build_initial_state_with_store(
                 None,
                 Vec::new(),
                 Vec::new(),
+                Vec::new(),
+                Vec::new(),
                 false,
             )
         }
     };
 
-    // Ensure at least ONE safe Named Shared Space exists (never expose raw Documents automatically!)
+    // Keep only folders that still exist on disk — ZERO folders are auto-exposed by default!
     spaces.retain(|s| Path::new(&s.root_path).is_dir());
-    if spaces.is_empty() {
+    let received_dir = if env::var("BLUEINK_DIR").is_ok() {
         let _ = fs::create_dir_all(&root_dir);
-        let default_name = root_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("BlueInk Shared")
-            .to_string();
-        spaces.push(SharedSpace {
-            id: "space_main".into(),
-            name: default_name,
-            root_path: root_dir.to_string_lossy().to_string(),
-            permission: "drop_two_way".into(),
-            created_unix: unix_now(),
-        });
-    }
+        root_dir.clone()
+    } else {
+        default_received_dir()
+    };
 
     let lan_ip = pick_best_lan_ip(selected_adapter_ip.as_deref());
     let final_clip = if initial_clip.is_empty() {
@@ -744,7 +843,7 @@ fn build_initial_state_with_store(
 
     let mount = GhostDriveMount::new(
         format!("BlueInk — {}", host_name),
-        PathBuf::from(&spaces[0].root_path),
+        received_dir.clone(),
         format!("{}://127.0.0.1:{}/dav/", scheme, port),
     );
 
@@ -818,6 +917,12 @@ fn build_initial_state_with_store(
         pending_requests: Vec::new(),
         anywhere: AnywhereState::new(anywhere_phrase, relay_url),
         cached_firewall,
+        received_dir,
+        paired_devices,
+        outbound_offers: Vec::new(),
+        transfer_history,
+        notification_seq: 0,
+        last_notification: None,
         clipboard: final_clip,
         timeline: vec![start_msg],
     };
@@ -1256,7 +1361,7 @@ fn handle_client<S: Read + Write>(
         return;
     }
 
-    // Host-only QR Code SVG (supports ?mode=anywhere for cross-network relay connect)
+    // Host-only QR Code SVG (default encodes unified 6-digit pairing link; ?mode=lan encodes direct Wi-Fi link)
     if head.method == "GET" && path_only == "/api/qr.svg" {
         let mode = query_param(&head.full_path, "mode").unwrap_or_default();
         let st = state.lock().unwrap();
@@ -1264,10 +1369,10 @@ fn handle_client<S: Read + Write>(
             write_http_bytes(&mut stream, "403 Forbidden", "text/plain", b"QR code is only shown on the host PC", &cors);
             return;
         }
-        let pair_url = if mode == "anywhere" {
-            st.anywhere.connect_url()
-        } else {
+        let pair_url = if mode == "lan" {
             format!("{}?pair={}", lan_origin(&st), st.pair_token)
+        } else {
+            format!("{}?code={}", relay::DEFAULT_GUEST_CONNECT_URL, st.pair_pin)
         };
         let code = QrCode::new(pair_url.as_bytes()).unwrap();
         let svg_xml = code
@@ -1429,6 +1534,7 @@ fn handle_client<S: Read + Write>(
                     entry.status = if accept { "accepted".into() } else { "declined".into() };
                 }
                 if accept {
+                    let now = unix_now();
                     if let Some(guest_hex) = guest_pub_opt {
                         if let Some(guest_pub) = parse_public_key_hex(&guest_hex) {
                             let key = st.anywhere.keypair.derive_session_key(&guest_pub, &phrase);
@@ -1438,18 +1544,37 @@ fn handle_client<S: Read + Write>(
                                     key,
                                     last_guest_seq: 0,
                                     device_name: dev_name.clone(),
-                                    os_label,
+                                    os_label: os_label.clone(),
                                 },
                             );
                         }
                     }
-                    st.timeline.insert(0, format!("Accepted Anywhere connection from {}", dev_name));
+                    let dev = PairedDevice {
+                        id: format!("dev_{}", random_short_code(8)),
+                        name: dev_name.clone(),
+                        os_label,
+                        transport: "relay".into(),
+                        session_token_hash: None,
+                        relay_session_id: Some(req_id.clone()),
+                        allow_clipboard: false,
+                        allowed_folder_ids: Vec::new(),
+                        paired_unix: now,
+                        last_seen_unix: now,
+                    };
+                    let dev_json = dev.public_json(now);
+                    st.paired_devices.retain(|d| d.relay_session_id.as_deref() != Some(req_id.as_str()));
+                    st.paired_devices.push(dev);
+                    st.timeline.insert(0, format!("Connected to {}", dev_name));
+                    st.timeline.truncate(20);
+                    persist_state(&st);
+                    write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "status": "accepted", "device": dev_json }), &cors);
+                    return;
                 } else {
-                    st.timeline.insert(0, format!("Declined Anywhere connection from {}", dev_name));
+                    st.timeline.insert(0, format!("Declined connection from {}", dev_name));
+                    st.timeline.truncate(20);
+                    write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "status": "declined" }), &cors);
+                    return;
                 }
-                st.timeline.truncate(20);
-                write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "status": if accept { "accepted" } else { "declined" } }), &cors);
-                return;
             }
 
             let mut st = state.lock().unwrap();
@@ -1458,20 +1583,415 @@ fn handle_client<S: Read + Write>(
                 return;
             };
             let dev_name = entry.device_name.clone();
+            let os_label = entry.os_label.clone();
             if accept {
+                let now = unix_now();
                 let tok = random_hex(24);
+                let tok_hash = hash_session_token(&tok);
                 entry.status = "accepted".into();
-                entry.issued_session_token = Some(tok.clone());
-                st.session_hashes.insert(hash_session_token(&tok));
-                st.timeline.insert(0, format!("Accepted connection from {}", dev_name));
+                entry.issued_session_token = Some(tok);
+                st.session_hashes.insert(tok_hash.clone());
+                let dev = PairedDevice {
+                    id: format!("dev_{}", random_short_code(8)),
+                    name: dev_name.clone(),
+                    os_label,
+                    transport: "lan".into(),
+                    session_token_hash: Some(tok_hash),
+                    relay_session_id: None,
+                    allow_clipboard: false,
+                    allowed_folder_ids: Vec::new(),
+                    paired_unix: now,
+                    last_seen_unix: now,
+                };
+                let dev_json = dev.public_json(now);
+                st.paired_devices.push(dev);
+                st.timeline.insert(0, format!("Connected to {}", dev_name));
                 st.timeline.truncate(20);
                 persist_state(&st);
+                write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "status": "accepted", "device": dev_json }), &cors);
             } else {
                 entry.status = "declined".into();
                 st.timeline.insert(0, format!("Declined connection from {}", dev_name));
                 st.timeline.truncate(20);
+                write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "status": "declined" }), &cors);
             }
-            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "status": if accept { "accepted" } else { "declined" } }), &cors);
+        }
+        ("POST", "/api/pair/session/start") if is_local => {
+            let (pin, relay_url, pub_hex, dev_name, os_lbl, lan_url) = {
+                let mut st = state.lock().unwrap();
+                let pin = random_6_digit_pin();
+                let phrase = format!("pair-{}", pin);
+                st.pair_pin = pin.clone();
+                st.anywhere.phrase = phrase;
+                st.anywhere.enabled = true;
+                (
+                    pin,
+                    st.anywhere.relay_url.clone(),
+                    st.anywhere.keypair.public_hex(),
+                    st.identity.device_name.clone(),
+                    current_os_label().to_string(),
+                    lan_origin(&st),
+                )
+            };
+            let phrase = format!("pair-{}", pin);
+            let reg_res = relay_register_room(&relay_url, &phrase, &pub_hex, &dev_name, &os_lbl);
+            let mut st = state.lock().unwrap();
+            let (connected, last_error) = match reg_res {
+                Ok(secret) => {
+                    st.anywhere.host_secret = Some(secret);
+                    st.anywhere.connected = true;
+                    st.anywhere.last_error = None;
+                    (true, serde_json::Value::Null)
+                }
+                Err(err) => {
+                    st.anywhere.host_secret = None;
+                    st.anywhere.connected = false;
+                    st.anywhere.last_error = Some(err.clone());
+                    (false, serde_json::Value::String(err))
+                }
+            };
+            let connect_url = format!("{}?code={}", relay::DEFAULT_GUEST_CONNECT_URL, pin);
+            write_json(
+                &mut stream,
+                "200 OK",
+                &serde_json::json!({
+                    "ok": true,
+                    "code": pin,
+                    "connectUrl": connect_url,
+                    "lanUrl": lan_url,
+                    "connected": connected,
+                    "lastError": last_error,
+                }),
+                &cors,
+            );
+        }
+        ("GET", "/api/devices") if is_local => {
+            let st = state.lock().unwrap();
+            let now = unix_now();
+            let list: Vec<_> = st.paired_devices.iter().map(|d| d.public_json(now)).collect();
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "devices": list }), &cors);
+        }
+        ("PATCH", p) if is_local && p.starts_with("/api/devices/") => {
+            let dev_id = p.trim_start_matches("/api/devices/").to_string();
+            let body = read_small_body(&mut stream, &head, 8192);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let mut st = state.lock().unwrap();
+            let valid_space_ids: HashSet<String> = st.spaces.iter().map(|s| s.id.clone()).collect();
+            let Some(dev) = st.paired_devices.iter_mut().find(|d| d.id == dev_id) else {
+                write_json(&mut stream, "404 Not Found", &serde_json::json!({ "ok": false, "error": "Device not found" }), &cors);
+                return;
+            };
+            if let Some(name) = v["name"].as_str().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                dev.name = name.chars().take(64).collect();
+            }
+            if let Some(clip) = v["allowClipboard"].as_bool() {
+                dev.allow_clipboard = clip;
+            }
+            if let Some(arr) = v["allowedFolderIds"].as_array() {
+                dev.allowed_folder_ids = arr
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .filter(|id| valid_space_ids.contains(*id))
+                    .map(|s| s.to_string())
+                    .collect();
+            }
+            let out = dev.public_json(unix_now());
+            persist_state(&st);
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "device": out }), &cors);
+        }
+        ("DELETE", p) if is_local && p.starts_with("/api/devices/") => {
+            let dev_id = p.trim_start_matches("/api/devices/").to_string();
+            let mut st = state.lock().unwrap();
+            let Some(pos) = st.paired_devices.iter().position(|d| d.id == dev_id) else {
+                write_json(&mut stream, "404 Not Found", &serde_json::json!({ "ok": false, "error": "Device not found" }), &cors);
+                return;
+            };
+            let removed = st.paired_devices.remove(pos);
+            if let Some(h) = removed.session_token_hash {
+                st.session_hashes.remove(&h);
+            }
+            if let Some(rsid) = removed.relay_session_id {
+                st.anywhere.active_sessions.remove(&rsid);
+            }
+            st.outbound_offers.retain(|o| o.device_id != dev_id);
+            persist_state(&st);
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true }), &cors);
+        }
+        ("POST", p) if is_local && p.starts_with("/api/devices/") && p.ends_with("/send") => {
+            let dev_id = p
+                .trim_start_matches("/api/devices/")
+                .trim_end_matches("/send")
+                .trim_end_matches('/')
+                .to_string();
+            let name_q = query_param(&head.full_path, "name");
+            let ct_hdr = head.header("content-type").unwrap_or("").to_ascii_lowercase();
+            let (dev_exists, dev_name, max_bytes, staged_dir) = {
+                let st = state.lock().unwrap();
+                let d = st.paired_devices.iter().find(|x| x.id == dev_id);
+                (
+                    d.is_some(),
+                    d.map(|x| x.name.clone()).unwrap_or_default(),
+                    st.max_upload_bytes,
+                    st.received_dir.join(".blueink-outbox"),
+                )
+            };
+            if !dev_exists {
+                write_json(&mut stream, "404 Not Found", &serde_json::json!({ "ok": false, "error": "Device not found" }), &cors);
+                return;
+            }
+            let mut created_offers = Vec::new();
+            if ct_hdr.contains("application/json") && name_q.is_none() {
+                let body = read_small_body(&mut stream, &head, 64 * 1024);
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let paths = v["paths"].as_array().cloned().unwrap_or_default();
+                let now = unix_now();
+                let mut st = state.lock().unwrap();
+                for pv in paths {
+                    let Some(raw) = pv.as_str() else { continue };
+                    let pb = PathBuf::from(raw);
+                    if !pb.is_file() { continue; }
+                    let size_bytes = pb.metadata().map(|m| m.len()).unwrap_or(0);
+                    let fname = pb.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+                    let offer_id = format!("off_{}", random_short_code(10));
+                    let mime = guess_mime(&pb).to_string();
+                    st.outbound_offers.push(OutboundOffer {
+                        offer_id: offer_id.clone(),
+                        device_id: dev_id.clone(),
+                        file_name: fname.clone(),
+                        file_path: pb,
+                        size_bytes,
+                        mime,
+                        created_unix: now,
+                        status: "pending".into(),
+                    });
+                    st.transfer_history.insert(
+                        0,
+                        TransferRecord {
+                            id: offer_id.clone(),
+                            direction: "sent".into(),
+                            device_id: dev_id.clone(),
+                            device_name: dev_name.clone(),
+                            file_name: fname,
+                            saved_path: raw.to_string(),
+                            size_bytes,
+                            status: "pending".into(),
+                            created_unix: now,
+                        },
+                    );
+                    created_offers.push(offer_id);
+                }
+                st.transfer_history.truncate(120);
+                persist_state(&st);
+            } else {
+                let _ = fs::create_dir_all(&staged_dir);
+                let fname = safe_filename(&name_q.unwrap_or_else(|| "shared_file.bin".into()));
+                let offer_id = format!("off_{}", random_short_code(10));
+                let dest = staged_dir.join(format!("{}_{}", offer_id, fname));
+                match stream_body_to_file(&mut stream, &head.initial_body, head.content_length, &dest, max_bytes) {
+                    Ok((written, _)) => {
+                        let now = unix_now();
+                        let mime = guess_mime(&dest).to_string();
+                        let mut st = state.lock().unwrap();
+                        st.outbound_offers.push(OutboundOffer {
+                            offer_id: offer_id.clone(),
+                            device_id: dev_id.clone(),
+                            file_name: fname.clone(),
+                            file_path: dest.clone(),
+                            size_bytes: written,
+                            mime,
+                            created_unix: now,
+                            status: "pending".into(),
+                        });
+                        st.transfer_history.insert(
+                            0,
+                            TransferRecord {
+                                id: offer_id.clone(),
+                                direction: "sent".into(),
+                                device_id: dev_id.clone(),
+                                device_name: dev_name,
+                                file_name: fname,
+                                saved_path: dest.to_string_lossy().to_string(),
+                                size_bytes: written,
+                                status: "pending".into(),
+                                created_unix: now,
+                            },
+                        );
+                        st.transfer_history.truncate(120);
+                        persist_state(&st);
+                        created_offers.push(offer_id);
+                    }
+                    Err(e) => {
+                        write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": e }), &cors);
+                        return;
+                    }
+                }
+            }
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "offers": created_offers }), &cors);
+        }
+        ("POST", "/api/open-received") if is_local => {
+            let body = read_small_body(&mut stream, &head, 4096);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let dir = state.lock().unwrap().received_dir.clone();
+            let _ = fs::create_dir_all(&dir);
+            let target = if let Some(rel) = v["path"].as_str().filter(|s| !s.trim().is_empty()) {
+                resolve_jailed_path(&dir, rel).unwrap_or(dir.clone())
+            } else {
+                dir.clone()
+            };
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("explorer.exe")
+                    .creation_flags(0x0800_0000)
+                    .arg(&target)
+                    .spawn();
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = std::process::Command::new("open").arg(&target).spawn();
+            }
+            #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+            {
+                let _ = std::process::Command::new("xdg-open").arg(&target).spawn();
+            }
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "path": target.to_string_lossy() }), &cors);
+        }
+        ("POST", "/api/device/heartbeat") if !is_local && !scoped_only => {
+            if let Some(tok) = extract_cookie(&cookie_hdr, "blueink_session") {
+                let h = hash_session_token(&tok);
+                let now = unix_now();
+                let mut st = state.lock().unwrap();
+                if let Some(d) = st.paired_devices.iter_mut().find(|x| x.session_token_hash.as_deref() == Some(h.as_str())) {
+                    d.last_seen_unix = now;
+                }
+            }
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true }), &cors);
+        }
+        ("GET", "/api/device/inbox") if !is_local && !scoped_only => {
+            let tok = extract_cookie(&cookie_hdr, "blueink_session").unwrap_or_default();
+            let h = hash_session_token(&tok);
+            let now = unix_now();
+            let mut st = state.lock().unwrap();
+            let dev_id = st
+                .paired_devices
+                .iter_mut()
+                .find(|x| x.session_token_hash.as_deref() == Some(h.as_str()))
+                .map(|d| {
+                    d.last_seen_unix = now;
+                    d.id.clone()
+                });
+            let offers: Vec<_> = match dev_id {
+                Some(ref id) => st
+                    .outbound_offers
+                    .iter()
+                    .filter(|o| o.device_id == *id && o.status == "pending")
+                    .map(|o| serde_json::json!({
+                        "offerId": o.offer_id,
+                        "fileName": o.file_name,
+                        "sizeBytes": o.size_bytes,
+                        "mime": o.mime,
+                    }))
+                    .collect(),
+                None => Vec::new(),
+            };
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "offers": offers }), &cors);
+        }
+        ("GET", p) if !is_local && !scoped_only && p.starts_with("/api/device/offer/") => {
+            let offer_id = p.trim_start_matches("/api/device/offer/");
+            let tok = extract_cookie(&cookie_hdr, "blueink_session").unwrap_or_default();
+            let h = hash_session_token(&tok);
+            let found = {
+                let mut st = state.lock().unwrap();
+                let dev_id = st
+                    .paired_devices
+                    .iter()
+                    .find(|x| x.session_token_hash.as_deref() == Some(h.as_str()))
+                    .map(|x| x.id.clone());
+                let Some(did) = dev_id else {
+                    write_json(&mut stream, "403 Forbidden", &serde_json::json!({ "ok": false, "error": "Device not recognized" }), &cors);
+                    return;
+                };
+                if let Some(off) = st.outbound_offers.iter_mut().find(|o| o.offer_id == offer_id && o.device_id == did) {
+                    off.status = "delivered".into();
+                    let res = (off.file_path.clone(), off.file_name.clone(), off.mime.clone());
+                    if let Some(tr) = st.transfer_history.iter_mut().find(|t| t.id == offer_id) {
+                        tr.status = "completed".into();
+                    }
+                    persist_state(&st);
+                    Some(res)
+                } else {
+                    None
+                }
+            };
+            let Some((fpath, fname, mime)) = found else {
+                write_http_bytes(&mut stream, "404 Not Found", "text/plain", b"File offer not found", &cors);
+                return;
+            };
+            let extra = format!("Content-Disposition: attachment; filename=\"{}\"\r\n{}", fname.replace('"', ""), cors);
+            let _ = stream_file_response(&mut stream, &fpath, &mime, range_hdr.as_deref(), &extra);
+        }
+        ("POST", "/api/device/upload") if !scoped_only => {
+            let name_q = query_param(&head.full_path, "name");
+            let rel_q = query_param(&head.full_path, "relPath");
+            let tok = extract_cookie(&cookie_hdr, "blueink_session").unwrap_or_default();
+            let h = hash_session_token(&tok);
+            let (rec_dir, max_bytes, dev_id, dev_name) = {
+                let st = state.lock().unwrap();
+                let d = st.paired_devices.iter().find(|x| x.session_token_hash.as_deref() == Some(h.as_str()));
+                (
+                    st.received_dir.clone(),
+                    st.max_upload_bytes,
+                    d.map(|x| x.id.clone()).unwrap_or_else(|| "local".into()),
+                    d.map(|x| x.name.clone()).unwrap_or_else(|| "Connected Device".into()),
+                )
+            };
+            let _ = fs::create_dir_all(&rec_dir);
+            let target_rel = if let Some(r) = rel_q.filter(|s| !s.trim().is_empty()) {
+                match safe_relative_path(&r) {
+                    Some(p) => p,
+                    None => {
+                        write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Invalid file path" }), &cors);
+                        return;
+                    }
+                }
+            } else {
+                PathBuf::from(safe_filename(&name_q.unwrap_or_else(|| "file.bin".into())))
+            };
+            let display_rel = target_rel.to_string_lossy().replace('\\', "/");
+            if let Some(parent) = rec_dir.join(&target_rel).parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let Some(safe_dest) = resolve_jailed_write_target(&rec_dir, &display_rel) else {
+                write_json(&mut stream, "403 Forbidden", &serde_json::json!({ "ok": false, "error": "Invalid destination" }), &cors);
+                return;
+            };
+            match stream_body_to_file(&mut stream, &head.initial_body, head.content_length, &safe_dest, max_bytes) {
+                Ok((written, _)) => {
+                    let now = unix_now();
+                    let fname = safe_dest.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+                    let mut st = state.lock().unwrap();
+                    st.transfer_history.insert(
+                        0,
+                        TransferRecord {
+                            id: format!("rx_{}", random_short_code(8)),
+                            direction: "received".into(),
+                            device_id: dev_id,
+                            device_name: dev_name.clone(),
+                            file_name: fname.clone(),
+                            saved_path: display_rel.clone(),
+                            size_bytes: written,
+                            status: "completed".into(),
+                            created_unix: now,
+                        },
+                    );
+                    st.transfer_history.truncate(120);
+                    st.notification_seq = st.notification_seq.wrapping_add(1);
+                    st.last_notification = Some(("File received".into(), format!("{} from {}", fname, dev_name)));
+                    persist_state(&st);
+                    write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "fileName": fname, "bytes": written }), &cors);
+                }
+                Err(e) => write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": e }), &cors),
+            }
         }
         ("GET", "/api/network") => {
             let port = state.lock().unwrap().port;
@@ -1781,7 +2301,20 @@ fn handle_client<S: Read + Write>(
         }
         ("GET", "/api/spaces") if !scoped_only => {
             let st = state.lock().unwrap();
-            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "spaces": st.spaces }), &cors);
+            if is_local {
+                write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "spaces": st.spaces }), &cors);
+            } else {
+                let tok = extract_cookie(&cookie_hdr, "blueink_session").unwrap_or_default();
+                let h = hash_session_token(&tok);
+                let allowed = st
+                    .paired_devices
+                    .iter()
+                    .find(|d| d.session_token_hash.as_deref() == Some(h.as_str()))
+                    .map(|d| d.allowed_folder_ids.clone())
+                    .unwrap_or_default();
+                let filtered: Vec<_> = st.spaces.iter().filter(|s| allowed.contains(&s.id)).cloned().collect();
+                write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "spaces": filtered }), &cors);
+            }
         }
         ("POST", "/api/spaces") if is_local => {
             let body = read_small_body(&mut stream, &head, 8192);
@@ -1846,12 +2379,11 @@ fn handle_client<S: Read + Write>(
         ("DELETE", p) if is_local && p.starts_with("/api/spaces/") => {
             let id = p.trim_start_matches("/api/spaces/");
             let mut st = state.lock().unwrap();
-            if st.spaces.len() <= 1 {
-                write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Keep at least one Shared Space." }), &cors);
-                return;
-            }
             st.spaces.retain(|s| s.id != id);
             st.share_links.retain(|l| l.space_id != id);
+            for dev in st.paired_devices.iter_mut() {
+                dev.allowed_folder_ids.retain(|fid| fid != id);
+            }
             persist_state(&st);
             write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "spaces": st.spaces }), &cors);
         }
@@ -1926,10 +2458,33 @@ fn handle_client<S: Read + Write>(
         ("GET", "/api/status") if !scoped_only => {
             let space_q = query_param(&head.full_path, "space");
             let sub = query_param(&head.full_path, "sub").unwrap_or_default();
-            let st = state.lock().unwrap();
-            let (root, perm, active_space_id) = space_root_for(&st, space_q.as_deref());
-            let files = list_dir_entries(&root, &sub);
             let now = unix_now();
+            let st = state.lock().unwrap();
+            let visible_spaces: Vec<SharedSpace> = if is_local {
+                st.spaces.clone()
+            } else {
+                let tok = extract_cookie(&cookie_hdr, "blueink_session").unwrap_or_default();
+                let h = hash_session_token(&tok);
+                let allowed = st
+                    .paired_devices
+                    .iter()
+                    .find(|d| d.session_token_hash.as_deref() == Some(h.as_str()))
+                    .map(|d| d.allowed_folder_ids.clone())
+                    .unwrap_or_default();
+                st.spaces.iter().filter(|s| allowed.contains(&s.id)).cloned().collect()
+            };
+            let active_space_opt = space_q
+                .as_deref()
+                .and_then(|id| visible_spaces.iter().find(|s| s.id == id))
+                .or_else(|| visible_spaces.first());
+            let (files, active_space_id, perm) = match active_space_opt {
+                Some(sp) => (
+                    list_dir_entries(Path::new(&sp.root_path), &sub),
+                    sp.id.clone(),
+                    sp.permission.clone(),
+                ),
+                None => (Vec::new(), String::new(), "view_only".to_string()),
+            };
             let peers_list = {
                 let mut map = st.peers.lock().unwrap();
                 prune_expired_peers(&mut map, now);
@@ -1940,6 +2495,11 @@ fn handle_client<S: Read + Write>(
                 .iter()
                 .filter(|r| r.status == "pending")
                 .count();
+            let devices_json: Vec<_> = if is_local {
+                st.paired_devices.iter().map(|d| d.public_json(now)).collect()
+            } else {
+                Vec::new()
+            };
             let payload = serde_json::json!({
                 "ok": true,
                 "paired": true,
@@ -1958,15 +2518,18 @@ fn handle_client<S: Read + Write>(
                 "port": st.port,
                 "isDefaultHttpPort": st.is_default_http_port,
                 "pairPin": if is_local { Some(&st.pair_pin) } else { None },
-                "pairedCount": st.session_hashes.len(),
+                "pairedCount": st.paired_devices.len(),
                 "pendingCount": pending_count,
+                "devices": devices_json,
+                "transfers": if is_local { serde_json::to_value(&st.transfer_history).unwrap_or_default() } else { serde_json::json!([]) },
+                "receivedDir": if is_local { Some(st.received_dir.to_string_lossy().to_string()) } else { None },
                 "peers": peers_list,
-                "spaces": st.spaces,
+                "spaces": visible_spaces,
                 "activeSpaceId": active_space_id,
                 "activeSpacePermission": perm,
                 "currentSub": sub,
                 "files": files,
-                "clipboard": st.clipboard,
+                "clipboard": if is_local { st.clipboard.clone() } else { String::new() },
                 "anywhere": if is_local { Some(st.anywhere.public_status()) } else { None },
                 "firewall": if is_local { Some(st.cached_firewall.clone()) } else { None },
                 "webdavUrl": st.mount.webdav_endpoint,
@@ -1985,8 +2548,33 @@ fn handle_client<S: Read + Write>(
                 } else {
                     space_root_for(&st, space_q.as_deref())
                 }
+            } else if !is_local {
+                let tok = extract_cookie(&cookie_hdr, "blueink_session").unwrap_or_default();
+                let h = hash_session_token(&tok);
+                let allowed = st
+                    .paired_devices
+                    .iter()
+                    .find(|d| d.session_token_hash.as_deref() == Some(h.as_str()))
+                    .map(|d| d.allowed_folder_ids.clone())
+                    .unwrap_or_default();
+                let wanted = space_q.as_deref().unwrap_or("");
+                if !wanted.is_empty() && !allowed.contains(&wanted.to_string()) {
+                    write_json(&mut stream, "403 Forbidden", &serde_json::json!({ "ok": false, "error": "This folder is not shared with your device." }), &cors);
+                    return;
+                }
+                let Some(sp) = st.spaces.iter().find(|s| allowed.contains(&s.id) && (wanted.is_empty() || s.id == wanted)) else {
+                    write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "spaceId": "", "permission": "view_only", "currentSub": "", "files": [] }), &cors);
+                    return;
+                };
+                (PathBuf::from(&sp.root_path), sp.permission.clone(), sp.id.clone())
             } else {
-                space_root_for(&st, space_q.as_deref())
+                match space_q.as_deref().and_then(|id| st.spaces.iter().find(|s| s.id == id)).or_else(|| st.spaces.first()) {
+                    Some(sp) => (PathBuf::from(&sp.root_path), sp.permission.clone(), sp.id.clone()),
+                    None => {
+                        write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "spaceId": "", "permission": "view_only", "currentSub": "", "files": [] }), &cors);
+                        return;
+                    }
+                }
             };
             let files = list_dir_entries(&root, &sub);
             write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "spaceId": sid, "permission": perm, "currentSub": sub, "files": files }), &cors);
@@ -2060,17 +2648,32 @@ fn handle_client<S: Read + Write>(
             let inline = query_param(&head.full_path, "inline").as_deref() == Some("1");
             let (root, perm) = {
                 let st = state.lock().unwrap();
-                let (r, p, _) = if scoped_only {
+                if scoped_only {
                     let link = scoped_link.as_ref().unwrap();
                     let (sr, _, _) = space_root_for(&st, Some(&link.space_id));
-                    (sr, link.permission.clone(), link.space_id.clone())
+                    (sr, link.permission.clone())
+                } else if !is_local {
+                    let tok = extract_cookie(&cookie_hdr, "blueink_session").unwrap_or_default();
+                    let h = hash_session_token(&tok);
+                    let allowed = st
+                        .paired_devices
+                        .iter()
+                        .find(|d| d.session_token_hash.as_deref() == Some(h.as_str()))
+                        .map(|d| d.allowed_folder_ids.clone())
+                        .unwrap_or_default();
+                    let wanted = space_q.as_deref().unwrap_or("");
+                    let Some(sp) = st.spaces.iter().find(|s| allowed.contains(&s.id) && (wanted.is_empty() || s.id == wanted)) else {
+                        write_json(&mut stream, "403 Forbidden", &serde_json::json!({ "ok": false, "error": "This folder is not shared with your device." }), &cors);
+                        return;
+                    };
+                    (PathBuf::from(&sp.root_path), sp.permission.clone())
                 } else {
-                    space_root_for(&st, space_q.as_deref())
-                };
-                (r, p)
+                    let (r, p, _) = space_root_for(&st, space_q.as_deref());
+                    (r, p)
+                }
             };
             if !is_local && !inline && perm == "view_only" {
-                write_json(&mut stream, "403 Forbidden", &serde_json::json!({ "ok": false, "error": "This space is View-Only (RAM preview only)." }), &cors);
+                write_json(&mut stream, "403 Forbidden", &serde_json::json!({ "ok": false, "error": "This folder is View Only." }), &cors);
                 return;
             }
             let Some(target) = resolve_jailed_path(&root, &rel) else {
@@ -2181,17 +2784,17 @@ fn handle_client<S: Read + Write>(
             }
         }
         ("DELETE", "/api/files") => {
-            let space_q = query_param(&head.full_path, "space");
-            let rel = query_param(&head.full_path, "path").unwrap_or_default();
-            let (root, perm) = {
-                let st = state.lock().unwrap();
-                let (r, p, _) = space_root_for(&st, space_q.as_deref());
-                (r, p)
-            };
-            if !is_local && perm != "drop_two_way" {
-                write_json(&mut stream, "403 Forbidden", &serde_json::json!({ "ok": false, "error": "Delete is disabled on this space." }), &cors);
+            if !is_local {
+                write_json(&mut stream, "403 Forbidden", &serde_json::json!({ "ok": false, "error": "Only the host device can delete files." }), &cors);
                 return;
             }
+            let space_q = query_param(&head.full_path, "space");
+            let rel = query_param(&head.full_path, "path").unwrap_or_default();
+            let root = {
+                let st = state.lock().unwrap();
+                let (r, _, _) = space_root_for(&st, space_q.as_deref());
+                r
+            };
             let Some(target) = resolve_jailed_path(&root, &rel) else {
                 write_json(&mut stream, "404 Not Found", &serde_json::json!({ "ok": false, "error": "File not found" }), &cors);
                 return;
@@ -2212,6 +2815,20 @@ fn handle_client<S: Read + Write>(
             let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
             let text = v["text"].as_str().unwrap_or("").to_string();
             let mut st = state.lock().unwrap();
+            if !is_local {
+                let tok = extract_cookie(&cookie_hdr, "blueink_session").unwrap_or_default();
+                let h = hash_session_token(&tok);
+                let allowed = st
+                    .paired_devices
+                    .iter()
+                    .find(|d| d.session_token_hash.as_deref() == Some(h.as_str()))
+                    .map(|d| d.allow_clipboard)
+                    .unwrap_or(false);
+                if !allowed {
+                    write_json(&mut stream, "403 Forbidden", &serde_json::json!({ "ok": false, "error": "Clipboard sync is disabled for this device." }), &cors);
+                    return;
+                }
+            }
             let dev = st.identity.device_name.clone();
             st.clipboard = text.clone();
             st.crdt.set("clipboard", &text, unix_now() * 1000, &dev);
@@ -2407,19 +3024,133 @@ fn serve_tcp_connection(
 
 fn handle_anywhere_rpc(
     state: &Arc<Mutex<DaemonState>>,
+    session_id: &str,
     req: &serde_json::Value,
 ) -> serde_json::Value {
     let op = req["op"].as_str().unwrap_or("");
     let id = req["id"].clone();
+    let now = unix_now();
+
+    // Update heartbeat on every RPC from this relay device
+    let (dev_id, dev_name, allow_clip, allowed_ids) = {
+        let mut st = state.lock().unwrap();
+        if let Some(d) = st
+            .paired_devices
+            .iter_mut()
+            .find(|x| x.relay_session_id.as_deref() == Some(session_id))
+        {
+            d.last_seen_unix = now;
+            (d.id.clone(), d.name.clone(), d.allow_clipboard, d.allowed_folder_ids.clone())
+        } else {
+            (String::new(), "Connected Device".into(), false, Vec::new())
+        }
+    };
+
     match op {
+        "ping" => {
+            let st = state.lock().unwrap();
+            let pending_offers: Vec<_> = st
+                .outbound_offers
+                .iter()
+                .filter(|o| !dev_id.is_empty() && o.device_id == dev_id && o.status == "pending")
+                .map(|o| {
+                    serde_json::json!({
+                        "offerId": o.offer_id,
+                        "fileName": o.file_name,
+                        "sizeBytes": o.size_bytes,
+                        "mime": o.mime,
+                    })
+                })
+                .collect();
+            let shared_count = st.spaces.iter().filter(|s| allowed_ids.contains(&s.id)).count();
+            serde_json::json!({
+                "op": "pong",
+                "ok": true,
+                "id": id,
+                "deviceName": st.identity.device_name,
+                "allowClipboard": allow_clip,
+                "sharedFoldersCount": shared_count,
+                "pendingOffers": pending_offers,
+            })
+        }
+        "inbox" => {
+            let st = state.lock().unwrap();
+            let pending_offers: Vec<_> = st
+                .outbound_offers
+                .iter()
+                .filter(|o| !dev_id.is_empty() && o.device_id == dev_id && o.status == "pending")
+                .map(|o| {
+                    serde_json::json!({
+                        "offerId": o.offer_id,
+                        "fileName": o.file_name,
+                        "sizeBytes": o.size_bytes,
+                        "mime": o.mime,
+                    })
+                })
+                .collect();
+            serde_json::json!({ "op": "inbox_ok", "ok": true, "id": id, "offers": pending_offers })
+        }
+        "download_offer" => {
+            let offer_id = req["offerId"].as_str().unwrap_or("");
+            let offset = req["offset"].as_u64().unwrap_or(0);
+            let want_len = (req["length"].as_u64().unwrap_or(ANYWHERE_CHUNK_BYTES as u64) as usize)
+                .clamp(1, ANYWHERE_CHUNK_BYTES);
+            let found = {
+                let st = state.lock().unwrap();
+                st.outbound_offers
+                    .iter()
+                    .find(|o| o.offer_id == offer_id && !dev_id.is_empty() && o.device_id == dev_id)
+                    .map(|o| (o.file_path.clone(), o.file_name.clone(), o.mime.clone()))
+            };
+            let Some((fpath, fname, mime)) = found else {
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "File is no longer available." });
+            };
+            let Ok(mut f) = File::open(&fpath) else {
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Could not read file." });
+            };
+            let total_size = f.metadata().map(|m| m.len()).unwrap_or(0);
+            if offset > total_size {
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Offset past end of file." });
+            }
+            let _ = f.seek(SeekFrom::Start(offset));
+            let mut buf = vec![0u8; want_len];
+            let read_n = f.read(&mut buf).unwrap_or(0);
+            buf.truncate(read_n);
+            let eof = offset + (read_n as u64) >= total_size;
+            if eof {
+                let mut st = state.lock().unwrap();
+                if let Some(off) = st.outbound_offers.iter_mut().find(|o| o.offer_id == offer_id) {
+                    off.status = "delivered".into();
+                }
+                if let Some(tr) = st.transfer_history.iter_mut().find(|t| t.id == offer_id) {
+                    tr.status = "completed".into();
+                }
+                persist_state(&st);
+            }
+            serde_json::json!({
+                "op": "download_chunk",
+                "ok": true,
+                "id": id,
+                "offerId": offer_id,
+                "offset": offset,
+                "readBytes": read_n,
+                "totalSize": total_size,
+                "eof": eof,
+                "name": fname,
+                "mime": mime,
+                "dataB64": B64.encode(&buf),
+            })
+        }
         "list" => {
             let space_q = req["spaceId"].as_str().filter(|s| !s.is_empty());
             let sub = req["sub"].as_str().unwrap_or("");
             let st = state.lock().unwrap();
-            let (root, perm, active_space_id) = space_root_for(&st, space_q);
-            let files = list_dir_entries(&root, sub);
-            let spaces: Vec<_> = st
+            let visible: Vec<&SharedSpace> = st
                 .spaces
+                .iter()
+                .filter(|s| allowed_ids.contains(&s.id))
+                .collect();
+            let spaces_json: Vec<_> = visible
                 .iter()
                 .map(|s| {
                     serde_json::json!({
@@ -2429,12 +3160,25 @@ fn handle_anywhere_rpc(
                     })
                 })
                 .collect();
+            let active = match space_q {
+                Some(q) => visible.iter().copied().find(|s| s.id == q),
+                None => visible.first().copied(),
+            };
+            let (files, active_space_id, perm) = match active {
+                Some(sp) => (
+                    list_dir_entries(Path::new(&sp.root_path), sub),
+                    sp.id.clone(),
+                    sp.permission.clone(),
+                ),
+                None => (Vec::new(), String::new(), "view_only".into()),
+            };
             serde_json::json!({
                 "op": "list_ok",
                 "ok": true,
                 "id": id,
                 "deviceName": st.identity.device_name,
-                "spaces": spaces,
+                "allowClipboard": allow_clip,
+                "spaces": spaces_json,
                 "activeSpaceId": active_space_id,
                 "permission": perm,
                 "currentSub": sub,
@@ -2442,7 +3186,7 @@ fn handle_anywhere_rpc(
             })
         }
         "download" => {
-            let space_q = req["spaceId"].as_str().filter(|s| !s.is_empty());
+            let space_q = req["spaceId"].as_str().unwrap_or("");
             let rel = req["path"].as_str().unwrap_or("");
             let inline = req["inline"].as_bool().unwrap_or(false);
             let offset = req["offset"].as_u64().unwrap_or(0);
@@ -2450,15 +3194,22 @@ fn handle_anywhere_rpc(
                 .clamp(1, ANYWHERE_CHUNK_BYTES);
             let (root, perm) = {
                 let st = state.lock().unwrap();
-                let (r, p, _) = space_root_for(&st, space_q);
-                (r, p)
+                let Some(sp) = st.spaces.iter().find(|s| allowed_ids.contains(&s.id) && (space_q.is_empty() || s.id == space_q)) else {
+                    return serde_json::json!({
+                        "op": "error",
+                        "ok": false,
+                        "id": id,
+                        "error": "This folder is not shared with your device.",
+                    });
+                };
+                (PathBuf::from(&sp.root_path), sp.permission.clone())
             };
             if !inline && perm == "view_only" {
                 return serde_json::json!({
                     "op": "error",
                     "ok": false,
                     "id": id,
-                    "error": "This Shared Space is View-Only.",
+                    "error": "This folder is View Only.",
                 });
             }
             let Some(target) = resolve_jailed_path(&root, rel) else {
@@ -2472,7 +3223,7 @@ fn handle_anywhere_rpc(
             };
             let total_size = f.metadata().map(|m| m.len()).unwrap_or(0);
             if offset > total_size {
-                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Offset past EOF." });
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Offset past end of file." });
             }
             let _ = f.seek(SeekFrom::Start(offset));
             let mut buf = vec![0u8; want_len];
@@ -2498,24 +3249,38 @@ fn handle_anywhere_rpc(
             })
         }
         "upload_chunk" => {
-            let space_q = req["spaceId"].as_str().filter(|s| !s.is_empty());
+            let to_inbox = req["inbox"].as_bool().unwrap_or(false)
+                || req["spaceId"].as_str().map(|s| s.trim().is_empty()).unwrap_or(true);
+            let space_q = req["spaceId"].as_str().unwrap_or("");
             let raw_rel = req["relPath"].as_str().unwrap_or("").trim();
             let offset = req["offset"].as_u64().unwrap_or(0);
             let is_final = req["final"].as_bool().unwrap_or(false);
             let data_b64 = req["dataB64"].as_str().unwrap_or("");
-            let (root, perm, max_bytes) = {
+            let (root, max_bytes) = {
                 let st = state.lock().unwrap();
-                let (r, p, _) = space_root_for(&st, space_q);
-                (r, p, st.max_upload_bytes)
+                if to_inbox {
+                    (st.received_dir.clone(), st.max_upload_bytes)
+                } else {
+                    let Some(sp) = st.spaces.iter().find(|s| allowed_ids.contains(&s.id) && s.id == space_q) else {
+                        return serde_json::json!({
+                            "op": "error",
+                            "ok": false,
+                            "id": id,
+                            "error": "This folder is not shared with your device.",
+                        });
+                    };
+                    if sp.permission != "drop_two_way" {
+                        return serde_json::json!({
+                            "op": "error",
+                            "ok": false,
+                            "id": id,
+                            "error": "Uploads are disabled for this folder.",
+                        });
+                    }
+                    (PathBuf::from(&sp.root_path), st.max_upload_bytes)
+                }
             };
-            if perm != "drop_two_way" {
-                return serde_json::json!({
-                    "op": "error",
-                    "ok": false,
-                    "id": id,
-                    "error": "This Shared Space does not allow uploads.",
-                });
-            }
+            let _ = fs::create_dir_all(&root);
             let Some(safe_rel) = safe_relative_path(raw_rel) else {
                 return serde_json::json!({
                     "op": "error",
@@ -2529,7 +3294,7 @@ fn handle_anywhere_rpc(
                     "op": "error",
                     "ok": false,
                     "id": id,
-                    "error": "Invalid base64 upload chunk.",
+                    "error": "Invalid upload data.",
                 });
             };
             if offset.saturating_add(bytes.len() as u64) > max_bytes {
@@ -2537,7 +3302,7 @@ fn handle_anywhere_rpc(
                     "op": "error",
                     "ok": false,
                     "id": id,
-                    "error": "Upload exceeds host size limit.",
+                    "error": "File exceeds host size limit.",
                 });
             }
             let display_rel = safe_rel.to_string_lossy().replace('\\', "/");
@@ -2550,7 +3315,7 @@ fn handle_anywhere_rpc(
                     "op": "error",
                     "ok": false,
                     "id": id,
-                    "error": "Path escapes Shared Space boundary.",
+                    "error": "Invalid destination path.",
                 });
             };
             let open_res = if offset == 0 {
@@ -2579,15 +3344,36 @@ fn handle_anywhere_rpc(
                     "op": "error",
                     "ok": false,
                     "id": id,
-                    "error": "Failed to persist upload chunk.",
+                    "error": "Failed to save uploaded chunk.",
                 });
             }
             let written = offset + bytes.len() as u64;
             if is_final {
+                let fname = safe_dest
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_string();
                 let mut st = state.lock().unwrap();
                 record_file_access(&mut st, &display_rel, written);
-                st.timeline.insert(0, format!("Received {} via Anywhere Mode ({} B)", display_rel, written));
-                st.timeline.truncate(20);
+                st.transfer_history.insert(
+                    0,
+                    TransferRecord {
+                        id: format!("rx_{}", random_short_code(8)),
+                        direction: "received".into(),
+                        device_id: if dev_id.is_empty() { session_id.to_string() } else { dev_id },
+                        device_name: dev_name.clone(),
+                        file_name: fname.clone(),
+                        saved_path: display_rel.clone(),
+                        size_bytes: written,
+                        status: "completed".into(),
+                        created_unix: now,
+                    },
+                );
+                st.transfer_history.truncate(120);
+                st.notification_seq = st.notification_seq.wrapping_add(1);
+                st.last_notification = Some(("File received".into(), format!("{} from {}", fname, dev_name)));
+                persist_state(&st);
             }
             serde_json::json!({
                 "op": "upload_ok",
@@ -2599,10 +3385,16 @@ fn handle_anywhere_rpc(
             })
         }
         "clipboard_get" => {
+            if !allow_clip {
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Clipboard sync is off for this device." });
+            }
             let clip = state.lock().unwrap().clipboard.clone();
             serde_json::json!({ "op": "clipboard_ok", "ok": true, "id": id, "text": clip })
         }
         "clipboard_set" => {
+            if !allow_clip {
+                return serde_json::json!({ "op": "error", "ok": false, "id": id, "error": "Clipboard sync is off for this device." });
+            }
             let text = req["text"].as_str().unwrap_or("").chars().take(64 * 1024).collect::<String>();
             let mut st = state.lock().unwrap();
             let now_ms = unix_now() * 1000;
@@ -2616,7 +3408,7 @@ fn handle_anywhere_rpc(
             "op": "error",
             "ok": false,
             "id": id,
-            "error": format!("Unsupported Anywhere RPC op: {}", op),
+            "error": format!("Unsupported request: {}", op),
         }),
     }
 }
@@ -2657,7 +3449,7 @@ fn anywhere_worker_tick(state: &Arc<Mutex<DaemonState>>, poll_pending_now: bool)
                             device_name: req.device_name.clone(),
                             os_label: req.os_label,
                             mode: "anywhere".into(),
-                            summary: "Via Anywhere encrypted relay (X25519 + ChaCha20)".into(),
+                            summary: "Wants to connect and share files".into(),
                             total_bytes: 0,
                             file_count: 0,
                             status: "pending".into(),
@@ -2666,7 +3458,9 @@ fn anywhere_worker_tick(state: &Arc<Mutex<DaemonState>>, poll_pending_now: bool)
                             guest_pub_hex: Some(req.guest_pub_hex),
                             created_unix: now,
                         });
-                        st.timeline.insert(0, format!("{} wants to connect via Anywhere Mode", req.device_name));
+                        st.notification_seq = st.notification_seq.wrapping_add(1);
+                        st.last_notification = Some(("Connection request".into(), format!("{} wants to connect", req.device_name)));
+                        st.timeline.insert(0, format!("{} wants to connect", req.device_name));
                         st.timeline.truncate(20);
                         did_activity = true;
                     }
@@ -2701,7 +3495,7 @@ fn anywhere_worker_tick(state: &Arc<Mutex<DaemonState>>, poll_pending_now: bool)
             let Ok(rpc_req) = serde_json::from_slice::<serde_json::Value>(&plain) else {
                 continue;
             };
-            let rpc_resp = handle_anywhere_rpc(state, &rpc_req);
+            let rpc_resp = handle_anywhere_rpc(state, &session_id, &rpc_req);
             if let Ok(resp_bytes) = serde_json::to_vec(&rpc_resp) {
                 if let Ok(sealed) = seal_frame(&key, &resp_bytes) {
                     let _ = relay_send_frame(&relay_url, &phrase, &session_id, &B64.encode(&sealed));
@@ -2723,7 +3517,10 @@ pub fn spawn_anywhere_worker(state: Arc<Mutex<DaemonState>>) {
     thread::spawn(move || {
         let mut tick: u64 = 0;
         loop {
-            let enabled = state.lock().unwrap().anywhere.enabled;
+            let (enabled, has_sessions) = {
+                let st = state.lock().unwrap();
+                (st.anywhere.enabled, !st.anywhere.active_sessions.is_empty())
+            };
             if !enabled {
                 thread::sleep(Duration::from_millis(1200));
                 continue;
@@ -2732,9 +3529,11 @@ pub fn spawn_anywhere_worker(state: Arc<Mutex<DaemonState>>) {
             let active = anywhere_worker_tick(&state, poll_pending);
             tick = tick.wrapping_add(1);
             if active {
-                thread::sleep(Duration::from_millis(350));
+                thread::sleep(Duration::from_millis(150));
+            } else if has_sessions {
+                thread::sleep(Duration::from_millis(1200));
             } else {
-                thread::sleep(Duration::from_millis(1500));
+                thread::sleep(Duration::from_millis(2200));
             }
         }
     });
@@ -2956,21 +3755,28 @@ mod tests {
     }
 
     #[test]
-    fn anywhere_worker_handles_encrypted_list_upload_and_download() {
+    fn anywhere_worker_enforces_zero_exposure_and_two_way_push() {
         let relay_port = relay::spawn_relay_server_for_tests();
         let relay_url = format!("http://127.0.0.1:{}", relay_port);
-        let phrase = "catchthis-meadow";
+        let phrase = "pair-482910";
 
         let base = env::temp_dir().join(format!("blueink_aw_{}", random_hex(4)));
+        let shared = env::temp_dir().join(format!("blueink_sh_{}", random_hex(4)));
         fs::create_dir_all(&base).unwrap();
-        fs::write(base.join("hello.txt"), b"hello over anywhere relay!").unwrap();
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(shared.join("hello.txt"), b"shared folder file!").unwrap();
+        fs::write(base.join("outbound.txt"), b"pushed from pc to phone!").unwrap();
 
         let state = Arc::new(Mutex::new(build_initial_state_with_store(
             0, false, base.clone(), None, false, None,
         )));
 
+        // Zero folders exposed by default!
+        assert!(state.lock().unwrap().spaces.is_empty());
+
         let host_pub_hex = {
             let mut st = state.lock().unwrap();
+            st.received_dir = base.clone();
             st.anywhere.phrase = phrase.into();
             st.anywhere.relay_url = relay_url.clone();
             st.anywhere.enabled = true;
@@ -2980,7 +3786,6 @@ mod tests {
         let host_secret = relay_register_room(&relay_url, phrase, &host_pub_hex, "Test-PC", "windows").unwrap();
         state.lock().unwrap().anywhere.host_secret = Some(host_secret.clone());
 
-        // Guest joins relay with ephemeral X25519 keypair
         let guest = blueink_core::RelayKeypair::generate();
         let (_, join_resp) = relay::http_json_request(
             "POST",
@@ -2988,7 +3793,7 @@ mod tests {
             None,
             Some(&serde_json::json!({
                 "guestPubKeyHex": guest.public_hex(),
-                "deviceName": "Phone-4G",
+                "deviceName": "Galaxy S23",
                 "osLabel": "mobile",
             })),
         )
@@ -2997,11 +3802,10 @@ mod tests {
         let host_pub_bytes = parse_public_key_hex(join_resp["hostPubKeyHex"].as_str().unwrap()).unwrap();
         let guest_key = guest.derive_session_key(&host_pub_bytes, phrase);
 
-        // Worker discovers pending request
         assert!(anywhere_worker_tick(&state, true));
         assert_eq!(state.lock().unwrap().pending_requests.len(), 1);
+        assert_eq!(state.lock().unwrap().pending_requests[0].device_name, "Galaxy S23");
 
-        // Host approves via relay & stores session key
         let guest_hex_ack = relay_approve_request(&relay_url, phrase, &host_secret, &req_id, true)
             .unwrap()
             .unwrap();
@@ -3012,15 +3816,32 @@ mod tests {
             .keypair
             .derive_session_key(&parse_public_key_hex(&guest_hex_ack).unwrap(), phrase);
         assert_eq!(host_key, guest_key);
-        state.lock().unwrap().anywhere.active_sessions.insert(
-            req_id.clone(),
-            AnywhereSession {
-                key: host_key,
-                last_guest_seq: 0,
-                device_name: "Phone-4G".into(),
+
+        let dev_id = "dev_test1".to_string();
+        {
+            let mut st = state.lock().unwrap();
+            st.anywhere.active_sessions.insert(
+                req_id.clone(),
+                AnywhereSession {
+                    key: host_key,
+                    last_guest_seq: 0,
+                    device_name: "Galaxy S23".into(),
+                    os_label: "mobile".into(),
+                },
+            );
+            st.paired_devices.push(PairedDevice {
+                id: dev_id.clone(),
+                name: "Galaxy S23".into(),
                 os_label: "mobile".into(),
-            },
-        );
+                transport: "relay".into(),
+                session_token_hash: None,
+                relay_session_id: Some(req_id.clone()),
+                allow_clipboard: false,
+                allowed_folder_ids: Vec::new(),
+                paired_unix: unix_now(),
+                last_seen_unix: unix_now(),
+            });
+        }
 
         let send_guest = |payload: serde_json::Value| {
             let ct = seal_frame(&guest_key, &serde_json::to_vec(&payload).unwrap()).unwrap();
@@ -3055,34 +3876,109 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&plain).unwrap()
         };
 
-        // 1. Encrypted LIST
+        // 1. Default guest LIST sees ZERO folders
         send_guest(serde_json::json!({ "op": "list", "id": 1 }));
         assert!(anywhere_worker_tick(&state, false));
-        let list_res = poll_host();
-        assert_eq!(list_res["ok"], true);
-        assert_eq!(list_res["files"][0]["name"], "hello.txt");
+        let empty_list = poll_host();
+        assert_eq!(empty_list["spaces"].as_array().unwrap().len(), 0);
+        assert_eq!(empty_list["files"].as_array().unwrap().len(), 0);
 
-        // 2. Encrypted DOWNLOAD
-        send_guest(serde_json::json!({ "op": "download", "id": 2, "path": "hello.txt", "offset": 0, "length": 1024 }));
-        assert!(anywhere_worker_tick(&state, false));
-        let dl_res = poll_host();
-        assert_eq!(dl_res["ok"], true);
-        assert_eq!(B64.decode(dl_res["dataB64"].as_str().unwrap()).unwrap(), b"hello over anywhere relay!");
-
-        // 3. Encrypted UPLOAD
+        // 2. Guest inbox upload writes to received_dir without needing any shared folder
         send_guest(serde_json::json!({
             "op": "upload_chunk",
-            "id": 3,
-            "relPath": "Received/note.txt",
+            "id": 2,
+            "inbox": true,
+            "relPath": "note.txt",
             "offset": 0,
-            "dataB64": B64.encode(b"uploaded from 4G phone"),
+            "dataB64": B64.encode(b"uploaded from phone"),
             "final": true
         }));
         assert!(anywhere_worker_tick(&state, false));
         let up_res = poll_host();
         assert_eq!(up_res["ok"], true);
-        assert_eq!(fs::read(base.join("Received/note.txt")).unwrap(), b"uploaded from 4G phone");
+        assert_eq!(fs::read(base.join("note.txt")).unwrap(), b"uploaded from phone");
+        assert_eq!(state.lock().unwrap().transfer_history[0].direction, "received");
+
+        // 3. Host pushes file to device -> guest ping sees offer -> download_offer retrieves bytes
+        state.lock().unwrap().outbound_offers.push(OutboundOffer {
+            offer_id: "off_1".into(),
+            device_id: dev_id.clone(),
+            file_name: "outbound.txt".into(),
+            file_path: base.join("outbound.txt"),
+            size_bytes: 24,
+            mime: "text/plain".into(),
+            created_unix: unix_now(),
+            status: "pending".into(),
+        });
+        send_guest(serde_json::json!({ "op": "ping", "id": 3 }));
+        assert!(anywhere_worker_tick(&state, false));
+        let pong = poll_host();
+        assert_eq!(pong["pendingOffers"][0]["offerId"], "off_1");
+        send_guest(serde_json::json!({ "op": "download_offer", "id": 4, "offerId": "off_1", "offset": 0, "length": 1024 }));
+        assert!(anywhere_worker_tick(&state, false));
+        let off_dl = poll_host();
+        assert_eq!(B64.decode(off_dl["dataB64"].as_str().unwrap()).unwrap(), b"pushed from pc to phone!");
+
+        // 4. Grant one folder explicitly -> guest sees ONLY that folder & can download
+        {
+            let mut st = state.lock().unwrap();
+            st.spaces.push(SharedSpace {
+                id: "sp_docs".into(),
+                name: "Project Files".into(),
+                root_path: shared.to_string_lossy().to_string(),
+                permission: "read_download".into(),
+                created_unix: unix_now(),
+            });
+            st.paired_devices[0].allowed_folder_ids.push("sp_docs".into());
+        }
+        send_guest(serde_json::json!({ "op": "list", "id": 5 }));
+        assert!(anywhere_worker_tick(&state, false));
+        let granted_list = poll_host();
+        assert_eq!(granted_list["spaces"].as_array().unwrap().len(), 1);
+        assert_eq!(granted_list["files"][0]["name"], "hello.txt");
+
+        send_guest(serde_json::json!({ "op": "download", "id": 6, "spaceId": "sp_docs", "path": "hello.txt", "offset": 0, "length": 1024 }));
+        assert!(anywhere_worker_tick(&state, false));
+        let dl_res = poll_host();
+        assert_eq!(B64.decode(dl_res["dataB64"].as_str().unwrap()).unwrap(), b"shared folder file!");
 
         let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&shared);
+    }
+
+    #[test]
+    fn schema_v1_downloads_migration_clears_exposed_folders() {
+        let state_dir = env::temp_dir().join(format!("blueink_mig_{}", random_hex(4)));
+        let rec_dir = env::temp_dir().join(format!("blueink_rec_{}", random_hex(4)));
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&rec_dir).unwrap();
+        let key = crypto_store::load_or_create_master_key(&state_dir);
+        let legacy = PersistedState {
+            identity_secret_hex: bytes_to_hex(&[0x42; 32]),
+            session_hashes: ["abc".to_string()].into_iter().collect(),
+            shared_dir: rec_dir.to_string_lossy().to_string(),
+            clipboard: "old".into(),
+            local_phrase: "oldphrase".into(),
+            anywhere_phrase: "old-room".into(),
+            relay_url: DEFAULT_RELAY_URL.into(),
+            selected_adapter_ip: None,
+            spaces: vec![SharedSpace {
+                id: "space_main".into(),
+                name: "Downloads".into(),
+                root_path: rec_dir.to_string_lossy().to_string(),
+                permission: "drop_two_way".into(),
+                created_unix: 1,
+            }],
+            share_links: vec![],
+            state_schema_version: 0,
+            paired_devices: vec![],
+            transfer_history: vec![],
+        };
+        crypto_store::write_encrypted_state(&state_dir.join("state.enc"), &legacy, &key);
+        let migrated = build_initial_state_with_store(0, false, rec_dir.clone(), Some(state_dir.clone()), false, None);
+        assert!(migrated.spaces.is_empty());
+        assert!(migrated.session_hashes.is_empty());
+        let _ = fs::remove_dir_all(&state_dir);
+        let _ = fs::remove_dir_all(&rec_dir);
     }
 }

@@ -8,6 +8,30 @@ export interface SharedSpace {
   created_unix: number;
 }
 
+export interface PairedDevice {
+  id: string;
+  name: string;
+  osLabel: string;
+  transport: 'lan' | 'relay' | string;
+  allowClipboard: boolean;
+  allowedFolderIds: string[];
+  pairedUnix: number;
+  lastSeenUnix: number;
+  online: boolean;
+}
+
+export interface TransferRecord {
+  id: string;
+  direction: 'sent' | 'received';
+  device_id: string;
+  device_name: string;
+  file_name: string;
+  saved_path: string;
+  size_bytes: number;
+  status: 'pending' | 'completed';
+  created_unix: number;
+}
+
 export interface FileEntry {
   name: string;
   relativePath: string;
@@ -18,20 +42,6 @@ export interface FileEntry {
   ext: string;
   mimeType: string;
   hasThumb: boolean;
-}
-
-export interface DiscoveredPeer {
-  device_name: string;
-  fingerprint: string;
-  public_key_hex: string;
-  lan_url: string;
-  mdns_url: string;
-  local_phrase: string;
-  os_label: string;
-  tls: boolean;
-  port: number;
-  version: string;
-  last_seen_unix: number;
 }
 
 export interface NetworkAdapter {
@@ -78,7 +88,7 @@ export interface PendingConsentRequest {
   reqId: string;
   deviceName: string;
   osLabel: string;
-  mode: 'pair' | 'transfer';
+  mode: 'pair' | 'transfer' | 'anywhere';
   summary: string;
   totalBytes: number;
   fileCount: number;
@@ -105,7 +115,9 @@ export interface DaemonStatus {
   pairPin: string | null;
   pairedCount: number;
   pendingCount: number;
-  peers: DiscoveredPeer[];
+  devices: PairedDevice[];
+  transfers: TransferRecord[];
+  receivedDir: string | null;
   spaces: SharedSpace[];
   activeSpaceId: string;
   activeSpacePermission: SpacePermission;
@@ -125,7 +137,6 @@ export interface TransferFileItem {
   sizeBytes: number;
   uploadedBytes: number;
   status: 'queued' | 'uploading' | 'paused' | 'done' | 'error' | 'cancelled';
-  blake3?: string;
   error?: string;
   speedBps?: number;
 }
@@ -141,5 +152,12 @@ export interface TransferBatch {
   items: TransferFileItem[];
 }
 
-export type ActiveTab = 'spaces' | 'devices' | 'transfers' | 'clipboard';
+export interface UpdateInfo {
+  available: boolean;
+  version?: string;
+  notes?: string;
+  error?: string;
+}
+
+export type ActiveTab = 'devices' | 'transfers' | 'folders';
 export type ViewMode = 'grid' | 'list';

@@ -6,6 +6,10 @@
   "permissions": [
     "core:default",
     "dialog:default",
-    "dialog:allow-open"
+    "dialog:allow-open",
+    "updater:default",
+    "process:default",
+    "autostart:default",
+    "notification:default"
   ]
 }

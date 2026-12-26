@@ -1,351 +1,153 @@
-import { useState } from 'react';
+import { useRef } from 'react';
 import {
-  ArrowRight,
-  Globe,
+  Clipboard,
   Laptop,
-  QrCode,
-  RefreshCw,
-  Search,
-  ShieldCheck,
+  Plus,
+  Send,
+  Settings2,
   Smartphone,
-  Copy,
-  Check,
+  Trash2,
+  Wifi,
 } from 'lucide-react';
-import type { AnywhereStatus, DiscoveredPeer } from '../types';
-import { api, apiUrl } from '../api';
-import { stripHostDecorations } from '../utils/format';
+import type { PairedDevice, SharedSpace } from '../types';
+import { formatRelativeTime } from '../utils/format';
 
 interface DevicesViewProps {
-  peers: DiscoveredPeer[];
-  anywhere: AnywhereStatus | null;
+  devices: PairedDevice[];
+  spaces: SharedSpace[];
   isHostPc: boolean;
-  onOpenPairPhone: () => void;
-  onToast: (msg: string) => void;
-  onRefresh: () => void;
+  onPairDevice: () => void;
+  onSendFiles: (device: PairedDevice, files?: FileList | null) => void;
+  onOpenPermissions: (device: PairedDevice) => void;
+  onOpenClipboard: (device: PairedDevice) => void;
+  onRemoveDevice: (device: PairedDevice) => void;
 }
 
 export function DevicesView({
-  peers,
-  anywhere,
+  devices,
+  spaces,
   isHostPc,
-  onOpenPairPhone,
-  onToast,
-  onRefresh,
+  onPairDevice,
+  onSendFiles,
+  onOpenPermissions,
+  onOpenClipboard,
+  onRemoveDevice,
 }: DevicesViewProps) {
-  const [word, setWord] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [found, setFound] = useState<{ url: string; deviceName: string; mdnsUrl?: string } | null>(null);
-  const [copiedAw, setCopiedAw] = useState(false);
-  const [copiedUrl, setCopiedUrl] = useState(false);
-  const [togglingAw, setTogglingAw] = useState(false);
+  const fileRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
-  const handleWordConnect = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!word.trim()) return;
-    setBusy(true);
-    setFound(null);
-    const res = await api.connectByWord(word.trim());
-    setBusy(false);
-    if (res.data.ok && res.data.url) {
-      setFound({
-        url: res.data.url,
-        mdnsUrl: res.data.mdnsUrl,
-        deviceName: res.data.deviceName || word.trim(),
-      });
-      onToast(
-        res.data.method === 'anywhere'
-          ? `Ready to connect via Anywhere Mode (${res.data.deviceName || word.trim()})`
-          : `Found ${res.data.deviceName || word.trim()} on local Wi-Fi`
-      );
-    } else {
-      onToast(res.data.error || 'No nearby device found for that word.');
-    }
-  };
+  if (devices.length === 0) {
+    return (
+      <div className="empty-state device-empty">
+        <div className="empty-icon-ring">
+          <Smartphone size={28} color="var(--accent-text)" />
+        </div>
+        <h3>No devices connected yet</h3>
+        <p>
+          Pair a phone or computer to send files, photos, and clipboard text straight between your devices. No folders are shared until you choose them.
+        </p>
+        {isHostPc && (
+          <button type="button" className="btn primary lg" onClick={onPairDevice}>
+            <Plus size={16} /> Pair Device
+          </button>
+        )}
+      </div>
+    );
+  }
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-      {/* Connect by Word — zero http://, zero .local, zero :4310 */}
-      <div className="panel-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          <div>
-            <h3 style={{ margin: 0, fontSize: '0.98rem', fontWeight: 800 }}>Connect by Word</h3>
-            <p style={{ margin: '2px 0 0', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
-              Type a 1-word local name (like <span className="mono">imonline</span>) for Wi-Fi, or a 2-word Anywhere code (like <span className="mono">catchthis-meadow</span>) over the internet.
-            </p>
-          </div>
-          {isHostPc && (
-            <button type="button" className="btn" onClick={onOpenPairPhone}>
-              <QrCode size={15} /> Pair Phone (QR / PIN)
-            </button>
-          )}
+    <div className="devices-stack">
+      <div className="section-bar">
+        <div>
+          <h2 className="section-title">Your Devices</h2>
+          <p className="section-sub">{devices.filter((d) => d.online).length} online now · {devices.length} paired</p>
         </div>
-
-        <form onSubmit={handleWordConnect} style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <div className="search-box" style={{ flex: 1, minWidth: 200, height: 38 }}>
-            <Search size={15} color="var(--text-muted)" />
-            <input
-              placeholder="e.g. imonline or catchthis-meadow"
-              value={word}
-              onChange={(e) => setWord(e.target.value)}
-              aria-label="Connect by word"
-            />
-          </div>
-          <button type="submit" className="btn primary" style={{ height: 38 }} disabled={busy}>
-            {busy ? 'Finding…' : 'Connect'} <ArrowRight size={15} />
+        {isHostPc && (
+          <button type="button" className="btn primary" onClick={onPairDevice}>
+            <Plus size={15} /> Pair Device
           </button>
-        </form>
-
-        {found && (
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 10,
-              padding: '10px 12px',
-              borderRadius: 10,
-              background: 'var(--ok-soft)',
-              color: 'var(--ok-text)',
-              fontSize: '0.82rem',
-              fontWeight: 600,
-              flexWrap: 'wrap',
-            }}
-          >
-            <span>Ready: {found.deviceName} ({stripHostDecorations(found.mdnsUrl || found.url)})</span>
-            <a href={found.url} target="_blank" rel="noreferrer" className="btn sm primary" style={{ textDecoration: 'none' }}>
-              Open Device <ArrowRight size={13} />
-            </a>
-          </div>
         )}
       </div>
 
-      {/* Nearby Devices Radar */}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <div style={{ fontSize: '0.84rem', fontWeight: 750 }}>
-            Nearby on Local Wi-Fi ({peers.length})
-          </div>
-          <button type="button" className="btn sm" onClick={onRefresh}>
-            <RefreshCw size={13} /> Scan Again
-          </button>
-        </div>
-
-        {peers.length === 0 ? (
-          <div className="empty-state" style={{ padding: '32px 20px' }}>
-            <Laptop size={30} color="var(--text-muted)" />
-            <h3>Listening for nearby BlueInk devices</h3>
-            <p>
-              Open BlueInk on another laptop or phone on the same Wi-Fi. It will appear here automatically — no QR scan needed between computers.
-            </p>
-          </div>
-        ) : (
-          <div className="devices-grid">
-            {peers.map((peer) => {
-              const isMobile = peer.os_label === 'mobile' || peer.os_label === 'ios' || peer.os_label === 'android';
-              return (
-                <div key={peer.fingerprint} className="device-card">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                    <div
-                      style={{
-                        width: 40,
-                        height: 40,
-                        borderRadius: 12,
-                        background: 'var(--accent-soft)',
-                        color: 'var(--accent-text)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        flexShrink: 0,
-                      }}
-                    >
-                      {isMobile ? <Smartphone size={20} /> : <Laptop size={20} />}
-                    </div>
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <div style={{ fontWeight: 750, fontSize: '0.92rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {peer.device_name}
-                      </div>
-                      <div className="mono" style={{ fontSize: '0.73rem', color: 'var(--accent-text)' }}>
-                        {peer.local_phrase ? `${peer.local_phrase}.local` : stripHostDecorations(peer.lan_url)}
-                      </div>
-                    </div>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                    <span className="tag ok">
-                      <ShieldCheck size={12} /> Verified
-                    </span>
-                    <a
-                      href={peer.lan_url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="btn sm primary"
-                      style={{ textDecoration: 'none' }}
-                    >
-                      Open & Share
-                    </a>
+      <div className="devices-grid">
+        {devices.map((dev) => {
+          const isMobile = /mobile|ios|android/i.test(dev.osLabel);
+          const sharedCount = dev.allowedFolderIds.filter((fid) => spaces.some((s) => s.id === fid)).length;
+          return (
+            <div key={dev.id} className="device-hero-card">
+              <div className="device-card-head">
+                <div className={`device-avatar ${dev.online ? 'online' : ''}`}>
+                  {isMobile ? <Smartphone size={22} /> : <Laptop size={22} />}
+                </div>
+                <div className="device-meta">
+                  <div className="device-name">{dev.name}</div>
+                  <div className="device-status-line">
+                    <span className={`status-dot ${dev.online ? 'ok' : 'off'}`} />
+                    <span>{dev.online ? 'Connected' : `Last seen ${formatRelativeTime(dev.lastSeenUnix) || 'recently'}`}</span>
+                    <span className="dot-sep">·</span>
+                    <Wifi size={12} />
+                    <span>{dev.transport === 'lan' ? 'Same Wi-Fi' : 'Direct Link'}</span>
                   </div>
                 </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
+              </div>
 
-      {/* Opt-In Anywhere Mode (E2E Encrypted Blind Relay) */}
-      {isHostPc && anywhere && (
-        <div className="panel-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <Globe size={19} color={anywhere.enabled ? 'var(--accent-text)' : 'var(--text-muted)'} />
-              <div>
-                <div style={{ fontWeight: 750, fontSize: '0.92rem' }}>Anywhere / Public Wi-Fi Mode</div>
-                <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
-                  Off by default. Turn on for campus/hotel Wi-Fi or mobile data via an encrypted zero-disk blind relay.
-                </div>
+              <div className="device-perm-summary">
+                <span className={`status-pill ${sharedCount > 0 ? 'accent' : ''}`}>
+                  {sharedCount === 0 ? 'No folders shared' : `${sharedCount} folder${sharedCount === 1 ? '' : 's'} shared`}
+                </span>
+                {dev.allowClipboard && <span className="status-pill ok">Clipboard on</span>}
+              </div>
+
+              <div className="device-actions">
+                <input
+                  ref={(el) => { fileRefs.current[dev.id] = el; }}
+                  type="file"
+                  multiple
+                  hidden
+                  onChange={(e) => {
+                    onSendFiles(dev, e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn primary"
+                  style={{ flex: 1 }}
+                  onClick={() => onSendFiles(dev, null)}
+                >
+                  <Send size={14} /> Send Files
+                </button>
+                {dev.allowClipboard && (
+                  <button
+                    type="button"
+                    className="btn"
+                    title="Shared clipboard"
+                    onClick={() => onOpenClipboard(dev)}
+                  >
+                    <Clipboard size={14} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn"
+                  title="Permissions"
+                  onClick={() => onOpenPermissions(dev)}
+                >
+                  <Settings2 size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="btn danger-ghost"
+                  title="Disconnect device"
+                  aria-label={`Disconnect ${dev.name}`}
+                  onClick={() => onRemoveDevice(dev)}
+                >
+                  <Trash2 size={14} />
+                </button>
               </div>
             </div>
-            <button
-              type="button"
-              role="switch"
-              className="toggle-switch"
-              aria-checked={anywhere.enabled}
-              aria-label="Toggle Anywhere Mode"
-              disabled={togglingAw}
-              onClick={async () => {
-                setTogglingAw(true);
-                const r = await api.toggleAnywhere(!anywhere.enabled);
-                setTogglingAw(false);
-                onRefresh();
-                if (!anywhere.enabled) {
-                  if (r.data.anywhere?.connected) {
-                    onToast('Anywhere Mode is live on encrypted relay');
-                  } else {
-                    onToast(r.data.anywhere?.lastError || 'Could not reach relay server');
-                  }
-                } else {
-                  onToast('Anywhere Mode off (Local Wi-Fi only)');
-                }
-              }}
-            />
-          </div>
-
-          {anywhere.enabled && (() => {
-            const connectUrl = anywhere.connectUrl || `https://redlineseal.com/blueink?code=${anywhere.phrase}`;
-            return (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 12, paddingTop: 8 }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                  <div className="phrase-pill" style={{ flex: 1, minWidth: 200 }}>
-                    <span className="phrase-text">{anywhere.phrase}</span>
-                    <div className="phrase-actions">
-                      <button
-                        type="button"
-                        className="phrase-mini-btn"
-                        title="Copy 2-word code"
-                        onClick={() => {
-                          navigator.clipboard?.writeText(anywhere.phrase).catch(() => {});
-                          setCopiedAw(true);
-                          setTimeout(() => setCopiedAw(false), 1400);
-                          onToast(`Copied ${anywhere.phrase}`);
-                        }}
-                      >
-                        {copiedAw ? <Check size={14} /> : <Copy size={14} />}
-                      </button>
-                      <button
-                        type="button"
-                        className="phrase-mini-btn"
-                        title="Shuffle 2-word code"
-                        onClick={async () => {
-                          setTogglingAw(true);
-                          await api.shuffleAnywhere();
-                          setTogglingAw(false);
-                          onRefresh();
-                        }}
-                      >
-                        <RefreshCw size={13} />
-                      </button>
-                    </div>
-                  </div>
-                  {anywhere.connected ? (
-                    <span className="tag ok">
-                      <ShieldCheck size={12} /> Live on Relay · E2E Encrypted
-                    </span>
-                  ) : (
-                    <button
-                      type="button"
-                      className="btn sm"
-                      disabled={togglingAw}
-                      onClick={async () => {
-                        setTogglingAw(true);
-                        const r = await api.toggleAnywhere(true);
-                        setTogglingAw(false);
-                        onRefresh();
-                        if (r.data.anywhere?.connected) onToast('Connected to encrypted relay');
-                      }}
-                    >
-                      <RefreshCw size={12} /> Retry Relay
-                    </button>
-                  )}
-                </div>
-
-                {anywhere.lastError && !anywhere.connected && (
-                  <div style={{ fontSize: '0.78rem', color: 'var(--danger-text)', fontWeight: 600 }}>
-                    Relay offline: {anywhere.lastError}
-                  </div>
-                )}
-
-                {anywhere.connected && (
-                  <div
-                    style={{
-                      display: 'flex',
-                      gap: 14,
-                      alignItems: 'center',
-                      flexWrap: 'wrap',
-                      padding: 12,
-                      borderRadius: 12,
-                      border: '1px solid var(--border)',
-                      background: 'var(--surface-soft)',
-                    }}
-                  >
-                    <img
-                      src={apiUrl(`/api/qr.svg?mode=anywhere&c=${encodeURIComponent(anywhere.phrase)}`)}
-                      alt={`Scan to open ${connectUrl}`}
-                      width={108}
-                      height={108}
-                      style={{ borderRadius: 10, background: '#fff', padding: 4, border: '1px solid var(--border)', flexShrink: 0 }}
-                    />
-                    <div style={{ flex: 1, minWidth: 200, display: 'flex', flexDirection: 'column', gap: 6 }}>
-                      <div style={{ fontSize: '0.82rem', fontWeight: 700 }}>
-                        Open on any phone or computer (4G, 5G, or public Wi-Fi):
-                      </div>
-                      <div className="mono" style={{ fontSize: '0.76rem', color: 'var(--accent-text)', wordBreak: 'break-all' }}>
-                        {connectUrl}
-                      </div>
-                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 2 }}>
-                        <button
-                          type="button"
-                          className="btn sm primary"
-                          onClick={() => {
-                            navigator.clipboard?.writeText(connectUrl).catch(() => {});
-                            setCopiedUrl(true);
-                            setTimeout(() => setCopiedUrl(false), 1400);
-                            onToast('Copied share link');
-                          }}
-                        >
-                          {copiedUrl ? <Check size={13} /> : <Copy size={13} />} {copiedUrl ? 'Copied' : 'Copy Link'}
-                        </button>
-                        <span style={{ fontSize: '0.73rem', color: 'var(--text-muted)', alignSelf: 'center' }}>
-                          {anywhere.activeSessions > 0
-                            ? `${anywhere.activeSessions} device(s) connected`
-                            : 'You will get an Accept/Decline prompt when someone connects.'}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-            );
-          })()}
-        </div>
-      )}
+          );
+        })}
+      </div>
     </div>
   );
 }

@@ -51,11 +51,13 @@ jobs:
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         with:
           projectPath: apps/desktop
           tagName: ${{ github.ref_name }}
           releaseName: "BlueInk ${{ github.ref_name }}"
-          releaseBody: "Primary Desktop Installers (Windows NSIS/MSI, macOS DMG, Linux AppImage/DEB) plus optional headless CLI & blind relay server downloads below."
+          releaseBody: "Desktop installers (Windows, macOS, Linux) with signed automatic updates, plus optional CLI binaries below."
           releaseDraft: false
           prerelease: false
 

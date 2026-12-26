@@ -1,12 +1,13 @@
 import type {
-  AnywhereStatus,
   DaemonStatus,
   FileEntry,
   NetworkAdapter,
+  PairedDevice,
   PendingConsentRequest,
   SharedSpace,
   ShareLinkItem,
   SpacePermission,
+  UpdateInfo,
 } from './types';
 
 declare global {
@@ -40,10 +41,6 @@ export async function initApiBase(): Promise<void> {
   }
 }
 
-export function getApiBase(): string {
-  return apiBase;
-}
-
 export function apiUrl(path: string): string {
   return `${apiBase}${path}`;
 }
@@ -55,6 +52,54 @@ export async function pickNativeFolder(): Promise<string | null> {
     return typeof res === 'string' && res.trim() ? res : null;
   } catch {
     return null;
+  }
+}
+
+export async function pickNativeFiles(): Promise<string[]> {
+  if (!isTauriDesktop()) return [];
+  try {
+    const res = await window.__TAURI_INTERNALS__!.invoke('pick_files');
+    return Array.isArray(res) ? res.filter((x): x is string => typeof x === 'string' && x.length > 0) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function getAutostart(): Promise<boolean> {
+  if (!isTauriDesktop()) return false;
+  try {
+    return Boolean(await window.__TAURI_INTERNALS__!.invoke('get_autostart'));
+  } catch {
+    return false;
+  }
+}
+
+export async function setAutostart(enabled: boolean): Promise<boolean> {
+  if (!isTauriDesktop()) return false;
+  try {
+    return Boolean(await window.__TAURI_INTERNALS__!.invoke('set_autostart', { enabled }));
+  } catch {
+    return false;
+  }
+}
+
+export async function checkDesktopUpdate(): Promise<UpdateInfo> {
+  if (!isTauriDesktop()) return { available: false };
+  try {
+    const res = (await window.__TAURI_INTERNALS__!.invoke('check_update')) as UpdateInfo;
+    return res || { available: false };
+  } catch (e) {
+    return { available: false, error: String(e) };
+  }
+}
+
+export async function installDesktopUpdate(): Promise<{ ok: boolean; error?: string }> {
+  if (!isTauriDesktop()) return { ok: false, error: 'Updates run inside the desktop app.' };
+  try {
+    await window.__TAURI_INTERNALS__!.invoke('install_update');
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: String(e) };
   }
 }
 
@@ -97,52 +142,65 @@ export const api = {
       ok: boolean;
       activeIp: string;
       port: number;
-      isDefaultHttpPort: boolean;
-      localPhrase: string;
-      mdnsUrl: string;
       lanUrl: string;
       adapters: NetworkAdapter[];
       firewall: { platform: string; status: string; rule_name: string; message: string };
     }>('/api/network'),
   selectAdapter: (ip: string) =>
-    reqJson<{ ok: boolean; activeIp: string; lanUrl: string; mdnsUrl: string }>('/api/network/select', {
+    reqJson<{ ok: boolean; activeIp: string; lanUrl: string }>('/api/network/select', {
       method: 'POST',
       body: JSON.stringify({ ip }),
     }),
   allowFirewall: () =>
     reqJson<{ ok: boolean; message?: string; error?: string }>('/api/network/firewall', { method: 'POST' }),
-  shufflePhrase: () =>
-    reqJson<{ ok: boolean; localPhrase: string; mdnsUrl: string }>('/api/phrase/shuffle', { method: 'POST' }),
-  setPhrase: (phrase: string) =>
-    reqJson<{ ok: boolean; localPhrase: string; mdnsUrl: string }>('/api/phrase/set', {
-      method: 'POST',
-      body: JSON.stringify({ phrase }),
-    }),
-  connectByWord: (word: string) =>
-    reqJson<{ ok: boolean; method?: string; url?: string; mdnsUrl?: string; deviceName?: string; error?: string }>(
-      '/api/connect/word',
-      { method: 'POST', body: JSON.stringify({ word }) }
+  startPairingSession: () =>
+    reqJson<{ ok: boolean; code: string; connectUrl: string; lanUrl: string; connected: boolean; lastError?: string | null }>(
+      '/api/pair/session/start',
+      { method: 'POST' }
     ),
   pairWithPin: (pin: string) =>
     reqJson<{ ok: boolean; error?: string }>('/api/pair', {
       method: 'POST',
       body: JSON.stringify({ pin }),
     }),
-  rotatePin: () => reqJson<{ ok: boolean; pairPin: string }>('/api/pin/rotate', { method: 'POST' }),
-  revokeSessions: () => reqJson<{ ok: boolean; revoked: number }>('/api/sessions/revoke', { method: 'POST' }),
-  requestPair: (deviceName: string, osLabel: string, mode: 'pair' | 'transfer' = 'pair', summary = '') =>
+  requestPair: (deviceName: string, osLabel: string) =>
     reqJson<{ ok: boolean; reqId: string; status: string }>('/api/pair/request', {
       method: 'POST',
-      body: JSON.stringify({ deviceName, osLabel, mode, summary }),
+      body: JSON.stringify({ deviceName, osLabel, mode: 'pair', summary: 'Wants to connect' }),
     }),
   pollPair: (reqId: string) =>
     reqJson<{ ok: boolean; status: 'pending' | 'accepted' | 'declined' | 'expired' }>(`/api/pair/poll/${reqId}`),
   getPendingConsent: () =>
     reqJson<{ ok: boolean; pending: PendingConsentRequest[] }>('/api/pair/pending'),
   respondConsent: (reqId: string, accept: boolean) =>
-    reqJson<{ ok: boolean; status: string }>('/api/pair/respond', {
+    reqJson<{ ok: boolean; status: string; device?: PairedDevice }>('/api/pair/respond', {
       method: 'POST',
       body: JSON.stringify({ reqId, accept }),
+    }),
+  updateDevice: (id: string, patch: { name?: string; allowClipboard?: boolean; allowedFolderIds?: string[] }) =>
+    reqJson<{ ok: boolean; device?: PairedDevice; error?: string }>(`/api/devices/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  removeDevice: (id: string) =>
+    reqJson<{ ok: boolean }>(`/api/devices/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  sendPathsToDevice: (id: string, paths: string[]) =>
+    reqJson<{ ok: boolean; offers?: string[]; error?: string }>(`/api/devices/${encodeURIComponent(id)}/send`, {
+      method: 'POST',
+      body: JSON.stringify({ paths }),
+    }),
+  sendRawFileToDevice: async (id: string, file: File): Promise<{ ok: boolean; error?: string }> => {
+    const res = await fetch(apiUrl(`/api/devices/${encodeURIComponent(id)}/send?name=${encodeURIComponent(file.name)}`), {
+      method: 'POST',
+      credentials: 'include',
+      body: file,
+    });
+    return (await res.json().catch(() => ({ ok: res.ok }))) as { ok: boolean; error?: string };
+  },
+  openReceivedFolder: (relPath?: string) =>
+    reqJson<{ ok: boolean }>('/api/open-received', {
+      method: 'POST',
+      body: JSON.stringify({ path: relPath || '' }),
     }),
   createSpace: (name: string, rootPath: string, permission: SpacePermission) =>
     reqJson<{ ok: boolean; space?: SharedSpace; spaces?: SharedSpace[]; error?: string }>('/api/spaces', {
@@ -159,48 +217,13 @@ export const api = {
       method: 'DELETE',
     }),
   getShareLinks: () => reqJson<{ ok: boolean; links: ShareLinkItem[] }>('/api/share-links'),
-  createShareLink: (payload: {
-    spaceId: string;
-    relPath: string;
-    permission: SpacePermission;
-    pin?: string;
-    expiresIn?: string;
-  }) =>
+  createShareLink: (payload: { spaceId: string; relPath: string; permission: SpacePermission; pin?: string; expiresIn?: string }) =>
     reqJson<{ ok: boolean; code: string; url: string; ipUrl: string; error?: string }>('/api/share-links', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
   deleteShareLink: (code: string) =>
     reqJson<{ ok: boolean }>(`/api/share-links/${encodeURIComponent(code)}`, { method: 'DELETE' }),
-  getShareMeta: (code: string) =>
-    reqJson<{
-      ok: boolean;
-      code: string;
-      spaceName: string;
-      relPath: string;
-      permission: SpacePermission;
-      requiresPin: boolean;
-      expiresUnix: number | null;
-      deviceName: string;
-      error?: string;
-    }>(`/api/share/${encodeURIComponent(code)}/meta`),
-  unlockShare: (code: string, pin: string) =>
-    reqJson<{ ok: boolean; spaceId: string; relPath: string; permission: SpacePermission; error?: string }>(
-      `/api/share/${encodeURIComponent(code)}/unlock`,
-      { method: 'POST', body: JSON.stringify({ pin }) }
-    ),
-  toggleAnywhere: (enabled: boolean) =>
-    reqJson<{ ok: boolean; anywhere: AnywhereStatus }>('/api/anywhere/toggle', {
-      method: 'POST',
-      body: JSON.stringify({ enabled }),
-    }),
-  shuffleAnywhere: () =>
-    reqJson<{ ok: boolean; anywhere: AnywhereStatus }>('/api/anywhere/shuffle', { method: 'POST' }),
-  updateAnywherePhrase: (phrase: string, relayUrl?: string) =>
-    reqJson<{ ok: boolean; anywhere: AnywhereStatus }>('/api/anywhere/phrase', {
-      method: 'POST',
-      body: JSON.stringify({ phrase, relayUrl }),
-    }),
   sendClipboard: (text: string) =>
     reqJson<{ ok: boolean; clipboard: string }>('/api/clipboard', {
       method: 'POST',
@@ -210,7 +233,15 @@ export const api = {
     reqJson<{ root_blake3_hex?: string; total_bytes?: number; blake3?: string; file_blake3?: string }>(
       `/api/manifest?space=${encodeURIComponent(space)}&path=${encodeURIComponent(relPath)}`
     ),
-  logout: () => reqJson<{ ok: boolean }>('/api/logout', { method: 'POST' }),
+  getShareMeta: (code: string) =>
+    reqJson<{ ok: boolean; code: string; spaceName: string; relPath: string; permission: SpacePermission; requiresPin: boolean }>(
+      `/api/share/${encodeURIComponent(code)}/meta`
+    ),
+  unlockShare: (code: string, pin: string) =>
+    reqJson<{ ok: boolean; spaceId: string; relPath: string; permission: SpacePermission; error?: string }>(
+      `/api/share/${encodeURIComponent(code)}/unlock`,
+      { method: 'POST', body: JSON.stringify({ pin }) }
+    ),
 };
 
 export function uploadFileWithProgress(
@@ -219,7 +250,7 @@ export function uploadFileWithProgress(
   relPath: string,
   onProgress: (loaded: number, speedBps: number) => void,
   onXhr: (xhr: XMLHttpRequest) => void
-): Promise<{ ok: boolean; blake3?: string; error?: string }> {
+): Promise<{ ok: boolean; error?: string }> {
   return new Promise((resolve) => {
     const xhr = new XMLHttpRequest();
     onXhr(xhr);
@@ -236,16 +267,12 @@ export function uploadFileWithProgress(
     xhr.onload = () => {
       try {
         const j = JSON.parse(xhr.responseText || '{}');
-        if (xhr.status >= 200 && xhr.status < 300 && j.ok) {
-          resolve({ ok: true, blake3: j.blake3 });
-        } else {
-          resolve({ ok: false, error: j.error || `Upload failed (${xhr.status})` });
-        }
+        resolve(xhr.status >= 200 && xhr.status < 300 && j.ok ? { ok: true } : { ok: false, error: j.error || 'Upload failed' });
       } catch {
-        resolve({ ok: false, error: `Upload failed (${xhr.status})` });
+        resolve({ ok: false, error: 'Upload failed' });
       }
     };
-    xhr.onerror = () => resolve({ ok: false, error: 'Network error during upload' });
+    xhr.onerror = () => resolve({ ok: false, error: 'Network error' });
     xhr.onabort = () => resolve({ ok: false, error: 'Cancelled' });
     xhr.send(file);
   });

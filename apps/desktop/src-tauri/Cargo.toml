@@ -2,7 +2,7 @@
 
 [package]
 name = "blueink-desktop"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 license = "MIT"
 description = "BlueInk native desktop application powered by Tauri v2 and the BlueInk local-first Rust engine."
@@ -19,4 +19,9 @@ blueink-daemon = { path = "../../../crates/blueink-daemon" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-autostart = "2"
 tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-process = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-updater = "2"
