@@ -5409,6 +5409,14 @@ fn handle_anywhere_rpc(
                 "handoff": item,
             })
         }
+        "handoff_dismiss" => {
+            let hid = req["handoffId"].as_str().unwrap_or("").trim();
+            if !hid.is_empty() {
+                let mut st = state.lock().unwrap();
+                st.incoming_handoffs.retain(|h| h.id != hid);
+            }
+            serde_json::json!({ "op": "handoff_dismiss_ok", "ok": true, "id": id })
+        }
         _ => serde_json::json!({
             "op": "error",
             "ok": false,

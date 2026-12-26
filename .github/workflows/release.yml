@@ -107,9 +107,9 @@ jobs:
           workspaces: "apps/desktop/src-tauri -> target"
       - name: Initialize & patch Android project
         run: |
-          npm install --no-save @tauri-apps/cli@2
+          npm install -g @tauri-apps/cli@2
           cd apps/desktop
-          npx tauri android init --ci
+          tauri android init --ci
           cd ../..
           node scripts/patch_android_project.mjs
       - name: Decode keystore & build signed ARM64 APK
@@ -125,7 +125,7 @@ jobs:
           echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/blueink-release.keystore"
           export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/blueink-release.keystore"
           cd apps/desktop
-          npx tauri android build --apk --target aarch64
+          tauri android build --apk --target aarch64
           cd ../..
           mkdir -p dist
           APK_SRC=$(find apps/desktop/src-tauri/gen/android/app/build/outputs/apk -name "*release*.apk" | head -n1)

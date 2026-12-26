@@ -503,6 +503,7 @@ pub fn http_json_request(
     if is_tls {
         let mut root_store = rustls::RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        #[allow(deprecated)] // Pure-Rust `ring` avoids C/cmake cross-compile requirements on Android/ARM64.
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let cfg = Arc::new(
             rustls::ClientConfig::builder_with_provider(provider)

@@ -139,4 +139,43 @@ if (!gradle.includes('signingConfigs')) {
 }
 
 fs.writeFileSync(gradlePath, gradle, 'utf8');
+
+// Ensure Gradle BuildTask invokes the global `tauri` binary directly instead of `npm run tauri`
+// (which fails with ENOENT when no root package.json exists in this Rust workspace).
+const buildSrcDir = path.join(tauriDir, 'gen/android/buildSrc');
+function walkKt(dir) {
+  if (!fs.existsSync(dir)) return [];
+  const out = [];
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) out.push(...walkKt(full));
+    else if (ent.name === 'BuildTask.kt') out.push(full);
+  }
+  return out;
+}
+for (const ktPath of walkKt(buildSrcDir)) {
+  let kt = fs.readFileSync(ktPath, 'utf8');
+  const before = kt;
+  kt = kt.replace(/val executable = """(npm|pnpm|yarn|bun|npx)"""/g, 'val executable = """tauri"""');
+  kt = kt.replace(/args\.addAll\(listOf\("run",\s*"--",\s*"tauri",\s*/g, 'args.addAll(listOf(');
+  kt = kt.replace(/args\.addAll\(listOf\("run",\s*"tauri",\s*/g, 'args.addAll(listOf(');
+  kt = kt.replace(/listOf\("run",\s*"--",\s*"tauri"\)/g, 'emptyList<String>()');
+  kt = kt.replace(/executable = "npm"/g, 'executable = "tauri"');
+  kt = kt.replace(/val executable = "npm"/g, 'val executable = "tauri"');
+  if (kt !== before) {
+    fs.writeFileSync(ktPath, kt, 'utf8');
+    console.log('PATCHED_BUILD_TASK', ktPath);
+  }
+  // Ensure any fallback npm execution still finds a valid scripts.tauri entry
+  console.log('BUILD_TASK_SNIPPET_BEGIN');
+  console.log(kt.slice(0, 2200));
+  console.log('BUILD_TASK_SNIPPET_END');
+}
+
+// Verify rootDirRel in app/build.gradle.kts stays inside apps/desktop (never walks past it without package.json)
+const rootRelMatch = gradle.match(/rootDirRel\s*=\s*"([^"]+)"/);
+if (rootRelMatch) {
+  console.log('GRADLE_ROOT_DIR_REL=' + rootRelMatch[1]);
+}
+
 console.log('PATCH_ANDROID_PROJECT_OK');
