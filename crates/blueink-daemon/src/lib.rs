@@ -1664,11 +1664,11 @@ fn handle_client<S: Read + Write>(
                     }
                     // Deduplicate: update matching device in-place, preserving user rename, clipboard, and folder ACLs
                     let match_idx = st.paired_devices.iter().position(|d| {
-                        if let (Some(ref a), Some(ref b)) = (
+                        if let (Some(a), Some(b)) = (
                             d.guest_pub_hex.as_deref().map(|s| s.trim().to_ascii_lowercase()).filter(|s| s.len() >= 16),
-                            guest_hex_norm.as_ref(),
+                            guest_hex_norm.as_deref(),
                         ) {
-                            if a == b {
+                            if a.as_str() == b {
                                 return true;
                             }
                         }
@@ -4284,7 +4284,7 @@ mod tests {
         assert_eq!(st.paired_devices[0].name, "My Phone");
         assert_eq!(st.paired_devices[0].relay_session_id.as_deref(), Some("new_sess"));
         assert_eq!(st.paired_devices[0].allowed_folder_ids, vec!["sp_1".to_string()]);
-        assert_eq!(st.paired_devices[0].allow_clipboard, false);
+        assert!(!st.paired_devices[0].allow_clipboard);
         drop(st);
 
         // Close second unused listener connection by making a quick GET
