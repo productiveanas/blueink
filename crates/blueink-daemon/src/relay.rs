@@ -618,18 +618,27 @@ pub fn relay_poll_frames(
         session_id,
         since
     );
-    let (code, json) = http_json_request("GET", &url, None, None)?;
-    if code >= 400 || json["ok"].as_bool() != Some(true) {
-        return Err(json["error"].as_str().unwrap_or("Relay poll error").to_string());
-    }
-    let arr = json["frames"].as_array().cloned().unwrap_or_default();
-    let mut out = Vec::new();
-    for item in arr {
-        if let Ok(fr) = serde_json::from_value::<RelayEncryptedFrame>(item) {
-            out.push(fr);
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        let (code, json) = http_json_request("GET", &url, None, None)?;
+        if code == 429 && attempt < 2 {
+            thread::sleep(Duration::from_millis(1500));
+            last_err = json["error"].as_str().unwrap_or("Relay busy").to_string();
+            continue;
         }
+        if code >= 400 || json["ok"].as_bool() != Some(true) {
+            return Err(json["error"].as_str().unwrap_or("Relay poll error").to_string());
+        }
+        let arr = json["frames"].as_array().cloned().unwrap_or_default();
+        let mut out = Vec::new();
+        for item in arr {
+            if let Ok(fr) = serde_json::from_value::<RelayEncryptedFrame>(item) {
+                out.push(fr);
+            }
+        }
+        return Ok(out);
     }
-    Ok(out)
+    Err(if last_err.is_empty() { "Relay poll error".to_string() } else { last_err })
 }
 
 pub fn relay_send_frame(
@@ -644,11 +653,20 @@ pub fn relay_send_frame(
         "fromRole": "host",
         "payloadB64": payload_b64,
     });
-    let (code, json) = http_json_request("POST", &url, None, Some(&body))?;
-    if code >= 400 || json["ok"].as_bool() != Some(true) {
-        return Err(json["error"].as_str().unwrap_or("Relay send error").to_string());
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        let (code, json) = http_json_request("POST", &url, None, Some(&body))?;
+        if code == 429 && attempt < 2 {
+            thread::sleep(Duration::from_millis(1500));
+            last_err = json["error"].as_str().unwrap_or("Relay busy").to_string();
+            continue;
+        }
+        if code >= 400 || json["ok"].as_bool() != Some(true) {
+            return Err(json["error"].as_str().unwrap_or("Relay send error").to_string());
+        }
+        return Ok(json["seq"].as_u64().unwrap_or(0));
     }
-    Ok(json["seq"].as_u64().unwrap_or(0))
+    Err(if last_err.is_empty() { "Relay send error".to_string() } else { last_err })
 }
 
 #[cfg(test)]
