@@ -151,11 +151,16 @@ jobs:
           grep -q "android.permission.RECORD_AUDIO" /tmp/badging.txt
           grep -q "android.permission.REQUEST_INSTALL_PACKAGES" /tmp/badging.txt
           "$BUILD_TOOLS/aapt2" dump xmltree "$APK" --file AndroidManifest.xml > /tmp/manifest.txt
-          grep -q "android.intent.action.SEND" /tmp/manifest.txt
-          grep -q "android.intent.action.SEND_MULTIPLE" /tmp/manifest.txt
-          grep -q "networkSecurityConfig" /tmp/manifest.txt
-          grep -q "androidx.core.content.FileProvider" /tmp/manifest.txt
-          unzip -l "$APK" | grep -q "ic_launcher_foreground"
+          echo "Checking manifest entries..."
+          grep -q "android.intent.action.SEND" /tmp/manifest.txt || { echo "MISSING: android.intent.action.SEND"; exit 1; }
+          grep -q "android.intent.action.SEND_MULTIPLE" /tmp/manifest.txt || { echo "MISSING: android.intent.action.SEND_MULTIPLE"; exit 1; }
+          grep -q "networkSecurityConfig" /tmp/manifest.txt || { echo "MISSING: networkSecurityConfig"; exit 1; }
+          grep -q "androidx.core.content.FileProvider" /tmp/manifest.txt || { echo "MISSING: androidx.core.content.FileProvider"; exit 1; }
+          echo "Checking adaptive BlueInk icon resources..."
+          "$BUILD_TOOLS/aapt2" dump resources "$APK" > /tmp/resources.txt
+          grep -q "ic_launcher_foreground" /tmp/resources.txt || { echo "MISSING: ic_launcher_foreground"; exit 1; }
+          grep -q "ic_launcher_monochrome" /tmp/resources.txt || { echo "MISSING: ic_launcher_monochrome"; exit 1; }
+          grep -q "ic_launcher_background" /tmp/resources.txt || { echo "MISSING: ic_launcher_background"; exit 1; }
           echo "GATE_2_APK_VERIFIED=true"
       - uses: actions/upload-artifact@v4
         with:

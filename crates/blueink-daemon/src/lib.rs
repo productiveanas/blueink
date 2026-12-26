@@ -7875,6 +7875,7 @@ mod tests {
 
         // 3. Active transfers live tracking & cleanup
         let state = Arc::new(Mutex::new(build_initial_state_with_store(0, false, recv_dir.clone(), None, false, None)));
+        state.lock().unwrap().received_dir = recv_dir.clone();
         upsert_active_transfer(&state, "tx_1", "movie.mp4", "incoming", "Phone", 512, 2048, "lan_turbo");
         assert_eq!(state.lock().unwrap().active_transfers.len(), 1);
         assert_eq!(state.lock().unwrap().active_transfers["tx_1"].bytes_done, 512);
