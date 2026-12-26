@@ -1,10 +1,12 @@
 import { useRef, useState } from 'react';
 import {
   Clipboard,
+  FolderUp,
   Laptop,
   Lock,
   Mic,
   MicOff,
+  Pencil,
   Plus,
   Send,
   Settings2,
@@ -29,6 +31,7 @@ interface DevicesViewProps {
   onPairDevice: () => void;
   onConnectPeer: (peer: DiscoveredPeer) => void;
   onSendFiles: (device: PairedDevice, files?: FileList | null) => void;
+  onSendFolder?: (device: PairedDevice) => void;
   onOpenPermissions: (device: PairedDevice) => void;
   onOpenClipboard: (device: PairedDevice) => void;
   onRemoveDevice: (device: PairedDevice) => void;
@@ -48,6 +51,7 @@ export function DevicesView({
   onPairDevice,
   onConnectPeer,
   onSendFiles,
+  onSendFolder,
   onOpenPermissions,
   onOpenClipboard,
   onRemoveDevice,
@@ -163,7 +167,18 @@ export function DevicesView({
                   {isMobile ? <Smartphone size={22} /> : <Laptop size={22} />}
                 </div>
                 <div className="device-meta">
-                  <div className="device-name">{dev.name}</div>
+                  <div className="device-name-row">
+                    <div className="device-name">{dev.name}</div>
+                    <button
+                      type="button"
+                      className="device-rename-btn"
+                      title="Rename device"
+                      aria-label={`Rename ${dev.name}`}
+                      onClick={() => onOpenPermissions(dev)}
+                    >
+                      <Pencil size={12} />
+                    </button>
+                  </div>
                   <div className="device-status-line">
                     <span className={`status-dot ${dev.online ? 'ok' : 'off'}`} />
                     <span className="status-text">
@@ -243,6 +258,17 @@ export function DevicesView({
                 >
                   <Send size={14} /> Send Files
                 </button>
+                {onSendFolder && (
+                  <button
+                    type="button"
+                    className="btn"
+                    title="Send folder (.zip)"
+                    aria-label={`Send folder to ${dev.name}`}
+                    onClick={() => onSendFolder(dev)}
+                  >
+                    <FolderUp size={14} />
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn"

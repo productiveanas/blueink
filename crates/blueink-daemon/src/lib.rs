@@ -1539,6 +1539,61 @@ fn serve_embedded_asset<W: Write>(stream: &mut W, path_only: &str, extra_hdr: &s
     false
 }
 
+fn collect_zip_dir_to_file(
+    zip_w: &mut zip::ZipWriter<File>,
+    root: &Path,
+    current: &Path,
+    opts: SimpleFileOptions,
+    bytes_cap: u64,
+    running: &mut u64,
+) -> Result<(), String> {
+    let entries = fs::read_dir(current).map_err(|e| e.to_string())?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let rel = p
+            .strip_prefix(root)
+            .unwrap_or(&p)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if p.is_dir() {
+            let _ = zip_w.add_directory(format!("{}/", rel), opts);
+            collect_zip_dir_to_file(zip_w, root, &p, opts, bytes_cap, running)?;
+        } else if p.is_file() {
+            let sz = p.metadata().map(|m| m.len()).unwrap_or(0);
+            if *running + sz > bytes_cap {
+                return Err("Folder exceeds streaming ZIP cap (512 MiB)".into());
+            }
+            zip_w.start_file(&rel, opts).map_err(|e| e.to_string())?;
+            let mut f = File::open(&p).map_err(|e| e.to_string())?;
+            std::io::copy(&mut f, zip_w).map_err(|e| e.to_string())?;
+            *running += sz;
+        }
+    }
+    Ok(())
+}
+
+fn create_folder_zip_file(src_dir: &Path, out_zip: &Path) -> Result<u64, String> {
+    if let Some(parent) = out_zip.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let out_file = File::create(out_zip).map_err(|e| e.to_string())?;
+    let mut zip_w = zip::ZipWriter::new(out_file);
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let mut running = 0u64;
+    let res = collect_zip_dir_to_file(&mut zip_w, src_dir, src_dir, opts, 512 * 1024 * 1024, &mut running);
+    if let Err(err) = res {
+        let _ = zip_w.finish();
+        let _ = fs::remove_file(out_zip);
+        return Err(err);
+    }
+    zip_w.finish().map_err(|e| e.to_string())?;
+    Ok(fs::metadata(out_zip).map(|m| m.len()).unwrap_or(0))
+}
+
 fn collect_zip_dir(
     zip_w: &mut zip::ZipWriter<&mut Cursor<Vec<u8>>>,
     root: &Path,
@@ -2422,16 +2477,43 @@ fn handle_client<S: Read + Write>(
                 let body = read_small_body(&mut stream, &head, 64 * 1024);
                 let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
                 let paths = v["paths"].as_array().cloned().unwrap_or_default();
-                let now = unix_now();
-                let mut st = state.lock().unwrap();
+                let mut prepared: Vec<(String, String, PathBuf, u64, String, String)> = Vec::new();
                 for pv in paths {
                     let Some(raw) = pv.as_str() else { continue };
                     let pb = PathBuf::from(raw);
-                    if !pb.is_file() { continue; }
-                    let size_bytes = pb.metadata().map(|m| m.len()).unwrap_or(0);
-                    let fname = pb.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
-                    let offer_id = format!("off_{}", random_short_code(10));
-                    let mime = guess_mime(&pb).to_string();
+                    if pb.is_file() {
+                        let size_bytes = pb.metadata().map(|m| m.len()).unwrap_or(0);
+                        let fname = pb.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+                        let offer_id = format!("off_{}", random_short_code(10));
+                        let mime = guess_mime(&pb).to_string();
+                        prepared.push((offer_id, fname, pb, size_bytes, mime, raw.to_string()));
+                    } else if pb.is_dir() {
+                        let raw_folder = pb.file_name().and_then(|n| n.to_str()).unwrap_or("folder");
+                        let safe_folder = safe_filename(raw_folder);
+                        let offer_id = format!("off_{}", random_short_code(10));
+                        let zip_name = format!("{}.zip", safe_folder);
+                        let zip_path = staged_dir.join(format!("{}_{}", offer_id, zip_name));
+                        match create_folder_zip_file(&pb, &zip_path) {
+                            Ok(size_bytes) => {
+                                prepared.push((
+                                    offer_id,
+                                    zip_name,
+                                    zip_path,
+                                    size_bytes,
+                                    "application/zip".into(),
+                                    raw.to_string(),
+                                ));
+                            }
+                            Err(err) => {
+                                write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": err }), &cors);
+                                return;
+                            }
+                        }
+                    }
+                }
+                let now = unix_now();
+                let mut st = state.lock().unwrap();
+                for (offer_id, fname, pb, size_bytes, mime, saved_path) in prepared {
                     st.outbound_offers.push(OutboundOffer {
                         offer_id: offer_id.clone(),
                         device_id: dev_id.clone(),
@@ -2450,7 +2532,7 @@ fn handle_client<S: Read + Write>(
                             device_id: dev_id.clone(),
                             device_name: dev_name.clone(),
                             file_name: fname,
-                            saved_path: raw.to_string(),
+                            saved_path,
                             size_bytes,
                             status: "pending".into(),
                             created_unix: now,
@@ -4078,6 +4160,98 @@ fn handle_anywhere_rpc(
                 })
                 .collect();
             serde_json::json!({ "op": "inbox_ok", "ok": true, "id": id, "offers": pending_offers })
+        }
+        "prepare_folder_zip" => {
+            let space_q = req["spaceId"].as_str().unwrap_or("");
+            let sub = req["sub"].as_str().unwrap_or("").trim();
+            let (root, folder_label, staged_dir, perm) = {
+                let st = state.lock().unwrap();
+                let Some(sp) = st.spaces.iter().find(|s| allowed_ids.contains(&s.id) && s.id == space_q) else {
+                    return serde_json::json!({
+                        "op": "error",
+                        "ok": false,
+                        "id": id,
+                        "error": "This folder is not shared with your device.",
+                    });
+                };
+                let sdir = st
+                    .state_file
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .map(|d| d.join("staged"))
+                    .unwrap_or_else(|| st.received_dir.join(".blueink-staged"));
+                (PathBuf::from(&sp.root_path), sp.name.clone(), sdir, sp.permission.clone())
+            };
+            if perm == "view_only" {
+                return serde_json::json!({
+                    "op": "error",
+                    "ok": false,
+                    "id": id,
+                    "error": "Downloads are disabled for this folder.",
+                });
+            }
+            let Some(target) = resolve_jailed_path(&root, sub) else {
+                return serde_json::json!({
+                    "op": "error",
+                    "ok": false,
+                    "id": id,
+                    "error": "Folder not found.",
+                });
+            };
+            if !target.is_dir() {
+                return serde_json::json!({
+                    "op": "error",
+                    "ok": false,
+                    "id": id,
+                    "error": "Target is not a folder.",
+                });
+            }
+            let raw_name = if sub.is_empty() {
+                folder_label
+            } else {
+                target
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&folder_label)
+                    .to_string()
+            };
+            let zip_name = format!("{}.zip", safe_filename(&raw_name));
+            let offer_id = format!("off_{}", random_short_code(10));
+            let zip_path = staged_dir.join(format!("{}_{}", offer_id, zip_name));
+            let size_bytes = match create_folder_zip_file(&target, &zip_path) {
+                Ok(sz) => sz,
+                Err(err) => {
+                    return serde_json::json!({
+                        "op": "error",
+                        "ok": false,
+                        "id": id,
+                        "error": err,
+                    });
+                }
+            };
+            {
+                let mut st = state.lock().unwrap();
+                st.outbound_offers.push(OutboundOffer {
+                    offer_id: offer_id.clone(),
+                    device_id: dev_id.clone(),
+                    file_name: zip_name.clone(),
+                    file_path: zip_path,
+                    size_bytes,
+                    mime: "application/zip".into(),
+                    created_unix: now,
+                    status: "pending".into(),
+                });
+                persist_state(&st);
+            }
+            serde_json::json!({
+                "op": "prepare_folder_zip_ok",
+                "ok": true,
+                "id": id,
+                "offerId": offer_id,
+                "fileName": zip_name,
+                "sizeBytes": size_bytes,
+                "mime": "application/zip",
+            })
         }
         "download_offer" => {
             let offer_id = req["offerId"].as_str().unwrap_or("");
@@ -5922,6 +6096,78 @@ mod tests {
         assert!(!part_path_for(&recv_dir.join("big_video.bin")).exists());
         let saved = fs::read(recv_dir.join("big_video.bin")).unwrap();
         assert_eq!(saved, payload);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn folder_zip_offer_and_prepare_folder_zip_enforces_permissions() {
+        let base = env::temp_dir().join(format!("blueink_fzip_test_{}", unix_now()));
+        let _ = fs::remove_dir_all(&base);
+        let shared = base.join("shared");
+        let sub = shared.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(shared.join("alpha.txt"), b"hello-alpha").unwrap();
+        fs::write(sub.join("beta.txt"), b"hello-beta-nested").unwrap();
+
+        let st_init = build_initial_state_with_store(0, false, base.clone(), None, false, None);
+        let state = Arc::new(Mutex::new(st_init));
+        {
+            let mut st = state.lock().unwrap();
+            st.received_dir = base.join("recv");
+            st.spaces.push(SharedSpace {
+                id: "sp_zip".into(),
+                name: "Projects".into(),
+                root_path: shared.to_string_lossy().to_string(),
+                permission: "view_only".into(),
+                created_unix: 1,
+            });
+            st.paired_devices.push(PairedDevice {
+                id: "dev_zip".into(),
+                name: "Phone".into(),
+                os_label: "mobile".into(),
+                transport: "relay".into(),
+                guest_pub_hex: None,
+                session_token_hash: None,
+                relay_session_id: Some("sess_zip".into()),
+                verification_code: None,
+                allow_clipboard: false,
+                allowed_folder_ids: vec!["sp_zip".into()],
+                paired_unix: 1,
+                last_seen_unix: unix_now(),
+            });
+        }
+
+        // view_only must reject folder ZIP download
+        let denied = handle_anywhere_rpc(
+            &state,
+            "sess_zip",
+            &serde_json::json!({ "op": "prepare_folder_zip", "id": 1, "spaceId": "sp_zip", "sub": "" }),
+        );
+        assert_eq!(denied["ok"], false);
+
+        // read_download must produce a valid ZIP containing nested files
+        {
+            let mut st = state.lock().unwrap();
+            st.spaces[0].permission = "read_download".into();
+        }
+        let ok_res = handle_anywhere_rpc(
+            &state,
+            "sess_zip",
+            &serde_json::json!({ "op": "prepare_folder_zip", "id": 2, "spaceId": "sp_zip", "sub": "" }),
+        );
+        assert_eq!(ok_res["ok"], true);
+        let offer_id = ok_res["offerId"].as_str().unwrap().to_string();
+        assert_eq!(ok_res["fileName"].as_str().unwrap(), "Projects.zip");
+
+        let zip_path = {
+            let st = state.lock().unwrap();
+            st.outbound_offers.iter().find(|o| o.offer_id == offer_id).unwrap().file_path.clone()
+        };
+        let mut archive = zip::ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
+        let mut beta = String::new();
+        archive.by_name("sub/beta.txt").unwrap().read_to_string(&mut beta).unwrap();
+        assert_eq!(beta, "hello-beta-nested");
 
         let _ = fs::remove_dir_all(&base);
     }

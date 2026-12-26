@@ -17,7 +17,7 @@
   </a>
   &nbsp;
   <a href="https://github.com/productiveanas/blueink/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.5.0-0F172A?style=for-the-badge" alt="Release v1.5.0" />
+    <img src="https://img.shields.io/badge/Release-v1.6.0-0F172A?style=for-the-badge" alt="Release v1.6.0" />
   </a>
   &nbsp;
   <a href="https://blueink.redlineseal.com">
@@ -33,10 +33,10 @@ Grab the latest build directly from **[BlueInk Releases](https://github.com/prod
 
 | Platform | Download | Notes |
 | :--- | :--- | :--- |
-| **Windows 10 / 11 (x64)** | `BlueInk_1.5.0_x64-setup.exe` or `.msi` | Signed in-app auto-updates, silent login autostart, System Tray mode, Explorer right-click **Send with BlueInk**, opt-in **Auto-sync PC clipboard**, and Wi-Fi firewall setup. |
-| **macOS 14+ (Apple Silicon)** | `BlueInk_1.5.0_aarch64.dmg` | Drag **BlueInk** into **Applications**. Includes signed automatic updates. |
-| **Linux (x64)** | `BlueInk_1.5.0_amd64.AppImage` or `.deb` | Run directly or install via `.deb`. Headless CLI (`blueink`) stays free of desktop dependencies. |
-| **Phone / Tablet / Any Browser** | No install required | Open **[blueink.redlineseal.com](https://blueink.redlineseal.com)** (installable PWA with WebRTC P2P, streaming multi-GB downloads, Snap Photo, and Android Share Sheet). |
+| **Windows 10 / 11 (x64)** | `BlueInk_1.6.0_x64-setup.exe` or `.msi` | Adaptive 3-tier UI (down to `560px` half-screen snap), native Explorer drag-and-drop for files & folders, `Ctrl+K` quick actions, signed auto-updates, silent login autostart, System Tray mode, Explorer right-click **Send with BlueInk**, opt-in **Auto-sync PC clipboard**, and Wi-Fi firewall setup. |
+| **macOS 14+ (Apple Silicon)** | `BlueInk_1.6.0_aarch64.dmg` | Drag **BlueInk** into **Applications**. Includes native drag-and-drop, `Cmd+K` quick actions, and signed automatic updates. |
+| **Linux (x64)** | `BlueInk_1.6.0_amd64.AppImage` or `.deb` | Run directly or install via `.deb`. Headless CLI (`blueink`) stays free of desktop dependencies. |
+| **Phone / Tablet / Any Browser** | No install required | Open **[blueink.redlineseal.com](https://blueink.redlineseal.com)** (installable PWA with **Download Folder (.zip)**, **Upload Here** for shared folders, WebRTC P2P, streaming multi-GB downloads, Snap Photo, and Android Share Sheet). |
 
 *Already running an older `v1.x` build? Open **Settings → Check → Update & Restart** to upgrade inside the app.*
 

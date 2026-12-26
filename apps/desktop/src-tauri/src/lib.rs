@@ -361,10 +361,47 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Minimize cleanly to System Tray when closed so active transfers keep running
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+            match event {
+                // Minimize cleanly to System Tray when closed so active transfers keep running
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+                // Native Tauri v2 OS drag-and-drop (delivers real file & folder paths straight to Rust)
+                WindowEvent::DragDrop(dd) => {
+                    match dd {
+                        tauri::DragDropEvent::Enter { paths, .. } => {
+                            let path_strs: Vec<String> =
+                                paths.iter().map(|p| p.to_string_lossy().to_string()).collect();
+                            let _ = window.emit(
+                                "blueink://drag-drop",
+                                serde_json::json!({ "type": "enter", "paths": path_strs }),
+                            );
+                        }
+                        tauri::DragDropEvent::Over { .. } => {
+                            let _ = window.emit(
+                                "blueink://drag-drop",
+                                serde_json::json!({ "type": "over" }),
+                            );
+                        }
+                        tauri::DragDropEvent::Drop { paths, .. } => {
+                            let path_strs: Vec<String> =
+                                paths.iter().map(|p| p.to_string_lossy().to_string()).collect();
+                            let _ = window.emit(
+                                "blueink://drag-drop",
+                                serde_json::json!({ "type": "drop", "paths": path_strs }),
+                            );
+                        }
+                        tauri::DragDropEvent::Leave => {
+                            let _ = window.emit(
+                                "blueink://drag-drop",
+                                serde_json::json!({ "type": "leave" }),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
             }
         })
         .run(tauri::generate_context!())

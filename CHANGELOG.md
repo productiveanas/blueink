@@ -2,6 +2,13 @@
 
 All notable changes to BlueInk follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.6.0] - 2026-12-26
+### Added
+- **Bulletproof 3-Tier Adaptive Desktop Shell:** Eliminated the `768px`–`820px` CSS Grid collision permanently by moving overlays outside `.app-shell` and adding dedicated Wide (`>= 960px`, `232px` rail), Compact Desktop (`640px–959px`, `68px` icon-only mini rail with tooltips), and Mobile (`<= 639px`, bottom tab bar + fixed drawer) tiers; lowered `minWidth` to `560px` for crisp half-screen snapping.
+- **Native OS Drag-and-Drop & Full Folder Sending:** Wired Tauri v2 `WindowEvent::DragDrop` (`blueink://drag-drop`) delivering real file and folder paths straight to the Rust daemon + HTML5 `webkitGetAsEntry()` recursive folder drops on browsers. Added **Send Folder** button on device cards and streaming disk-backed `.zip` packing inside `POST /api/devices/:id/send`.
+- **Complete 2-Way Folder Sharing:** Added `prepare_folder_zip` encrypted relay RPC (strictly enforcing `view_only` vs `read_download`/`drop_two_way`), enabling **Download Folder (.zip)** and **Upload Here** on both mobile and desktop web companions; added 1-step **Share with paired devices** chip selector (+ **Select all**) inside the **Share a Folder** dialog.
+- **2026 Visual Craft, Live Transfer Metrics & `Ctrl+K` Palette:** Refined translucent borders/surfaces, inline device rename pencil button, live **MB/s speed, ETA, file count, and Pause/Cancel** controls on active transfers, and searchable `Ctrl+K` / `Cmd+K` quick-actions command palette.
+
 ## [1.5.0] - 2026-12-26
 ### Added
 - **Direct WebRTC P2P DataChannels** (encrypted `X25519 + ChaCha20-Poly1305` SDP/ICE signaling, `64 KB` `'BINK'`-framed chunks, backpressure, and automatic 3-second silent fallback to the unthrottled Rust blind relay whenever blocked or hidden in the System Tray).

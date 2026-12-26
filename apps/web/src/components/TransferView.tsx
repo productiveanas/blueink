@@ -1,4 +1,4 @@
-import { ArrowDownLeft, ArrowUpRight, FolderOpen, Inbox, Trash2 } from 'lucide-react';
+import { ArrowDownLeft, ArrowUpRight, FolderOpen, Inbox, Pause, Play, Trash2, X } from 'lucide-react';
 import type { TransferBatch, TransferRecord } from '../types';
 import { formatBytes, formatRelativeTime } from '../utils/format';
 
@@ -7,8 +7,19 @@ interface TransferViewProps {
   history: TransferRecord[];
   receivedDir: string | null;
   onOpenReceived: (relPath?: string) => void;
+  onPauseBatch?: (batchId: string) => void;
+  onCancelBatch?: (batchId: string) => void;
   onClearDone: () => void;
   onClearHistory: () => void;
+}
+
+function formatEta(remainingBytes: number, speedBps: number): string {
+  if (speedBps <= 0 || remainingBytes <= 0) return '';
+  const sec = Math.max(1, Math.round(remainingBytes / speedBps));
+  if (sec < 60) return `~${sec}s left`;
+  const min = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `~${min}m ${rem}s left`;
 }
 
 export function TransferView({
@@ -16,6 +27,8 @@ export function TransferView({
   history,
   receivedDir,
   onOpenReceived,
+  onPauseBatch,
+  onCancelBatch,
   onClearDone,
   onClearHistory,
 }: TransferViewProps) {
@@ -50,12 +63,54 @@ export function TransferView({
       {batches.map((batch) => {
         const total = batch.items.reduce((s, i) => s + i.sizeBytes, 0);
         const done = batch.items.reduce((s, i) => s + (i.status === 'done' ? i.sizeBytes : i.uploadedBytes), 0);
+        const doneFiles = batch.items.filter((i) => i.status === 'done').length;
         const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 100;
+        const activeSpeed = batch.items.reduce((s, i) => s + (i.status === 'uploading' ? Number(i.speedBps || 0) : 0), 0);
+        const elapsedSec = Math.max(0.5, (Date.now() - batch.startedAt) / 1000);
+        const speedBps = activeSpeed > 0 ? activeSpeed : done > 0 && pct < 100 ? done / elapsedSec : 0;
+        const eta = pct < 100 && !batch.paused ? formatEta(total - done, speedBps) : '';
+        const isActive = pct < 100 && !batch.cancelled;
+
         return (
-          <div key={batch.id} className="panel-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <strong style={{ fontSize: '0.9rem' }}>{batch.title}</strong>
-              <span className="status-pill accent tabular">{pct}%</span>
+          <div key={batch.id} className="panel-card transfer-live-card">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+              <div style={{ minWidth: 0 }}>
+                <strong style={{ fontSize: '0.9rem', display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {batch.title}
+                </strong>
+                <div className="transfer-meta tabular">
+                  <span>{formatBytes(done)} / {formatBytes(total)}</span>
+                  <span className="dot-sep">·</span>
+                  <span>{doneFiles} / {batch.items.length} file{batch.items.length === 1 ? '' : 's'}</span>
+                  {speedBps > 0 && isActive && (
+                    <>
+                      <span className="dot-sep">·</span>
+                      <span>{formatBytes(speedBps)}/s</span>
+                    </>
+                  )}
+                  {eta && (
+                    <>
+                      <span className="dot-sep">·</span>
+                      <span>{eta}</span>
+                    </>
+                  )}
+                  {batch.paused && <span className="dot-sep">·</span>}
+                  {batch.paused && <span>Paused</span>}
+                </div>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                <span className={`status-pill tabular ${pct >= 100 ? 'ok' : 'accent'}`}>{pct}%</span>
+                {isActive && onPauseBatch && (
+                  <button type="button" className="icon-btn bordered" title={batch.paused ? 'Resume' : 'Pause'} onClick={() => onPauseBatch(batch.id)}>
+                    {batch.paused ? <Play size={13} /> : <Pause size={13} />}
+                  </button>
+                )}
+                {isActive && onCancelBatch && (
+                  <button type="button" className="icon-btn bordered" title="Cancel" onClick={() => onCancelBatch(batch.id)}>
+                    <X size={13} />
+                  </button>
+                )}
+              </div>
             </div>
             <div className="progress-track">
               <div className={`progress-fill ${pct >= 100 ? 'done' : ''}`} style={{ width: `${pct}%` }} />
@@ -70,7 +125,7 @@ export function TransferView({
             <Inbox size={26} color="var(--text-muted)" />
           </div>
           <h3>No transfers yet</h3>
-          <p>Files you send to paired devices or receive from them will show up right here.</p>
+          <p>Drop files or folders anywhere in this window, or pick a device to send to.</p>
         </div>
       ) : (
         <div className="transfer-list">

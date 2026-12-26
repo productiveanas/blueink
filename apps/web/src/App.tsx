@@ -5,6 +5,7 @@ import {
   Copy,
   Download,
   FolderOpen,
+  FolderUp,
   Laptop,
   Lock,
   Menu,
@@ -12,6 +13,7 @@ import {
   Plus,
   Radio,
   RefreshCw,
+  Search,
   Send,
   Settings,
   ShieldAlert,
@@ -50,6 +52,7 @@ import type {
   UpdateInfo,
 } from './types';
 import { startDesktopRtcBridge } from './utils/blueinkRtc';
+import { extractDroppedFiles, isMobileBrowser } from './utils/dropEntries';
 import {
   startAcousticBroadcast,
   startAcousticListener,
@@ -127,6 +130,13 @@ export default function App() {
   const [newFolderName, setNewFolderName] = useState('');
   const [newFolderPath, setNewFolderPath] = useState('');
   const [newFolderPerm, setNewFolderPerm] = useState<SpacePermission>('read_download');
+  const [newFolderDeviceIds, setNewFolderDeviceIds] = useState<string[]>([]);
+
+  // v1.6.0 Drag-and-Drop & Ctrl+K Command Palette
+  const [dragActive, setDragActive] = useState(false);
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [cmdQuery, setCmdQuery] = useState('');
+  const hiddenFolderRef = useRef<HTMLInputElement | null>(null);
 
   const [permDevice, setPermDevice] = useState<PairedDevice | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
@@ -345,10 +355,74 @@ export default function App() {
     showToast(`Sent ${list.length} file${list.length === 1 ? '' : 's'} to ${device.name}`);
   };
 
+  // Native Tauri v2 OS Drag-and-Drop (real file & folder paths straight to Rust daemon)
+  useEffect(() => {
+    if (!isTauriDesktop()) return undefined;
+    let unlisten: (() => void) | undefined;
+    const listenFn = window.__TAURI__?.event?.listen;
+    if (!listenFn) return undefined;
+    listenFn('blueink://drag-drop', (ev) => {
+      const payload = (ev.payload || {}) as { type?: string; paths?: string[] };
+      if (payload.type === 'enter' || payload.type === 'over') {
+        setDragActive(true);
+      } else if (payload.type === 'leave') {
+        setDragActive(false);
+      } else if (payload.type === 'drop') {
+        setDragActive(false);
+        const dropped = Array.isArray(payload.paths) ? payload.paths.filter(Boolean) : [];
+        if (dropped.length > 0) {
+          setPendingSendPaths((prev) => {
+            const merged = [...prev];
+            for (const p of dropped) if (!merged.includes(p)) merged.push(p);
+            return merged;
+          });
+        }
+      }
+    })
+      .then((fn) => { unlisten = fn; })
+      .catch(() => {});
+    return () => { unlisten?.(); };
+  }, []);
+
+  // Global Ctrl+K / Cmd+K Command Palette shortcut
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdQuery('');
+        setCmdOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  const handleSendFolder = async (device: PairedDevice) => {
+    if (isTauriDesktop()) {
+      const folder = await pickNativeFolder();
+      if (!folder) return;
+      const r = await api.sendPathsToDevice(device.id, [folder]);
+      if (r.data.ok) {
+        refreshStatus();
+        showToast(`Queued folder for ${device.name}`);
+      } else {
+        showToast(r.data.error || 'Could not send folder');
+      }
+      return;
+    }
+    if (isMobileBrowser()) {
+      showToast('On mobile browsers, select multiple files or a .zip archive.');
+      return;
+    }
+    sendTargetRef.current = device;
+    hiddenFolderRef.current?.click();
+  };
+
   const handleAddFolderOpen = async () => {
     setNewFolderName('');
     setNewFolderPath('');
     setNewFolderPerm('read_download');
+    setNewFolderDeviceIds((status?.devices || []).map((d) => d.id));
     if (isTauriDesktop()) {
       const picked = await pickNativeFolder();
       if (picked) {
@@ -364,6 +438,14 @@ export default function App() {
     if (!newFolderPath.trim()) return;
     const res = await api.createSpace(newFolderName.trim(), newFolderPath.trim(), newFolderPerm);
     if (res.data.ok) {
+      const createdId = res.data.space?.id;
+      if (createdId && newFolderDeviceIds.length > 0 && status?.devices) {
+        for (const dev of status.devices) {
+          if (newFolderDeviceIds.includes(dev.id) && !dev.allowedFolderIds.includes(createdId)) {
+            await api.updateDevice(dev.id, { allowedFolderIds: [...dev.allowedFolderIds, createdId] });
+          }
+        }
+      }
       setAddFolderOpen(false);
       await refreshStatus();
       showToast(`Shared "${res.data.space?.name || newFolderName}"`);
@@ -605,10 +687,63 @@ export default function App() {
     badge: ad.ip === status.activeIp ? 'Active' : ad.is_virtual ? 'Virtual' : undefined,
   }));
 
-  return (
-    <div className="app-shell">
-      {railOpen && <div className="rail-backdrop" onClick={() => setRailOpen(false)} />}
+  const cmdActions = [
+    { id: 'pair', label: 'Pair a Device', action: () => handleOpenPair(pairMode) },
+    { id: 'share-folder', label: 'Share a Folder', action: () => handleAddFolderOpen() },
+    { id: 'nav-devices', label: 'Go to Devices', action: () => setTab('devices') },
+    { id: 'nav-transfers', label: 'Go to Transfers', action: () => setTab('transfers') },
+    { id: 'nav-clipboard', label: 'Go to Clipboard', action: () => setTab('clipboard') },
+    { id: 'nav-folders', label: 'Go to Shared Folders', action: () => setTab('folders') },
+    ...(isTauriDesktop()
+      ? [
+          {
+            id: 'toggle-autosync',
+            label: clipAutoSync.enabled ? 'Turn Off Auto-Sync PC Clipboard' : 'Turn On Auto-Sync PC Clipboard',
+            action: async () => {
+              const next = await setClipboardAutoSync(!clipAutoSync.enabled);
+              setClipAutoSync(next);
+              showToast(next.enabled ? 'Auto-sync PC clipboard enabled' : 'Auto-sync PC clipboard off');
+            },
+          },
+        ]
+      : []),
+    { id: 'theme', label: theme === 'dark' ? 'Switch to Light Theme' : 'Switch to Dark Theme', action: () => toggleTheme() },
+    { id: 'settings', label: 'Open Settings', action: () => { refreshNetwork(); setSettingsOpen(true); } },
+  ].filter((a) => !cmdQuery.trim() || a.label.toLowerCase().includes(cmdQuery.trim().toLowerCase()));
 
+  const handleBrowserDragOver = (e: React.DragEvent) => {
+    if (isTauriDesktop()) return;
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    setDragActive(true);
+  };
+
+  const handleBrowserDragLeave = (e: React.DragEvent) => {
+    if (isTauriDesktop()) return;
+    if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+    setDragActive(false);
+  };
+
+  const handleBrowserDrop = async (e: React.DragEvent) => {
+    if (isTauriDesktop()) return;
+    e.preventDefault();
+    setDragActive(false);
+    const items = await extractDroppedFiles(e.dataTransfer);
+    if (items.length === 0) return;
+    const target = status.devices.find((d) => d.online) || status.devices[0];
+    if (!target) {
+      showToast('Pair a device first to send dropped files.');
+      return;
+    }
+    for (const it of items) {
+      await api.sendRawFileToDevice(target.id, it.file);
+    }
+    refreshStatus();
+    showToast(`Sent ${items.length} item${items.length === 1 ? '' : 's'} to ${target.name}`);
+  };
+
+  return (
+    <>
       <input
         ref={hiddenSendRef}
         type="file"
@@ -620,75 +755,127 @@ export default function App() {
           e.target.value = '';
         }}
       />
+      <input
+        ref={hiddenFolderRef}
+        type="file"
+        multiple
+        hidden
+        {...({ webkitdirectory: '' } as Record<string, string>)}
+        onChange={(e) => {
+          const target = sendTargetRef.current;
+          if (target && e.target.files?.length) handleSendFiles(target, e.target.files);
+          e.target.value = '';
+        }}
+      />
 
-      {/* Quiet, Clean Left Sidebar */}
-      <aside className={`rail ${railOpen ? 'open' : ''}`}>
-        <div className="brand-row">
-          <div className="brand-left">
-            <BlueInkLogo size={32} />
-            <div>
-              <div className="brand-title">Blue<span>Ink</span></div>
-              <span className="brand-ver">v{status.version}</span>
+      {railOpen && <div className="rail-backdrop" onClick={() => setRailOpen(false)} />}
+
+      {dragActive && (
+        <div className="global-drop-overlay" aria-live="polite">
+          <FolderUp size={38} color="var(--accent-text)" />
+          <div style={{ fontSize: '1.15rem', fontWeight: 800 }}>Drop files or folders to send</div>
+          <div style={{ fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
+            Folders pack cleanly as streaming .zip archives
+          </div>
+        </div>
+      )}
+
+      <div
+        className="app-shell"
+        onDragOver={handleBrowserDragOver}
+        onDragLeave={handleBrowserDragLeave}
+        onDrop={handleBrowserDrop}
+      >
+        {/* Adaptive Left Rail (232px wide / 68px compact icon rail / fixed drawer < 640px) */}
+        <aside className={`rail ${railOpen ? 'open' : ''}`}>
+          <div className="brand-row">
+            <div className="brand-left">
+              <BlueInkLogo size={30} />
+              <div>
+                <div className="brand-title">Blue<span>Ink</span></div>
+                <span className="brand-ver">v{status.version}</span>
+              </div>
+            </div>
+            <div className="brand-actions">
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={toggleTheme}
+                title={theme === 'dark' ? 'Light theme' : 'Dark theme'}
+                aria-label={theme === 'dark' ? 'Light theme' : 'Dark theme'}
+              >
+                {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => { refreshNetwork(); setSettingsOpen(true); }}
+                title="Settings"
+                aria-label="Settings"
+              >
+                <Settings size={15} />
+              </button>
             </div>
           </div>
-          <div style={{ display: 'flex', gap: 4 }}>
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={toggleTheme}
-              aria-label={theme === 'dark' ? 'Light theme' : 'Dark theme'}
-            >
-              {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+
+          <button
+            type="button"
+            className="cmd-k-trigger"
+            title="Quick actions (Ctrl+K)"
+            onClick={() => { setCmdQuery(''); setCmdOpen(true); }}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <Search size={13} />
+              <span className="cmd-k-label">Quick actions</span>
+            </span>
+            <kbd className="cmd-k-kbd">Ctrl K</kbd>
+          </button>
+
+          <nav className="nav-section" aria-label="Main navigation">
+            <button type="button" title="Devices" className={`nav-btn ${tab === 'devices' ? 'active' : ''}`} onClick={() => { setTab('devices'); setRailOpen(false); }}>
+              <div className="nav-btn-left"><Smartphone size={16} /><span>Devices</span></div>
+              <span className={`count-badge ${onlineCount > 0 ? 'accent' : ''}`}>{status.devices.length}</span>
             </button>
+            <button type="button" title="Transfers" className={`nav-btn ${tab === 'transfers' ? 'active' : ''}`} onClick={() => { setTab('transfers'); setRailOpen(false); }}>
+              <div className="nav-btn-left"><Send size={16} /><span>Transfers</span></div>
+              {status.transfers.length > 0 && <span className="count-badge">{status.transfers.length}</span>}
+            </button>
+            <button type="button" title="Clipboard" className={`nav-btn ${tab === 'clipboard' ? 'active' : ''}`} onClick={() => { setTab('clipboard'); setRailOpen(false); }}>
+              <div className="nav-btn-left"><Clipboard size={16} /><span>Clipboard</span></div>
+              {(status.clipboardHistory?.length || 0) > 0 && <span className="count-badge">{status.clipboardHistory?.length}</span>}
+            </button>
+            <button type="button" title="Shared Folders" className={`nav-btn ${tab === 'folders' ? 'active' : ''}`} onClick={() => { setTab('folders'); setRailOpen(false); }}>
+              <div className="nav-btn-left"><FolderOpen size={16} /><span>Shared Folders</span></div>
+              {status.spaces.length > 0 && <span className="count-badge">{status.spaces.length}</span>}
+            </button>
+          </nav>
+
+          <div className="rail-footer">
+            {fwMissing && (
+              <button
+                type="button"
+                className="firewall-cta"
+                title="Allow BlueInk on Wi-Fi"
+                onClick={async () => {
+                  const r = await api.allowFirewall();
+                  showToast(r.data.ok ? 'Firewall updated' : (r.data.error || 'Cancelled'));
+                  refreshStatus();
+                }}
+              >
+                <ShieldAlert size={13} /> <span className="rail-fw-label">Allow on Wi-Fi</span>
+              </button>
+            )}
             <button
               type="button"
-              className="icon-btn"
-              onClick={() => { refreshNetwork(); setSettingsOpen(true); }}
-              aria-label="Settings"
+              title="Pair Device"
+              className="btn primary rail-pair-btn"
+              style={{ width: '100%', height: 40 }}
+              onClick={() => handleOpenPair(pairMode)}
             >
-              <Settings size={15} />
+              <Plus size={16} /> <span className="rail-pair-label">Pair Device</span>
             </button>
           </div>
-        </div>
-
-        <nav className="nav-section" aria-label="Main navigation">
-          <button type="button" className={`nav-btn ${tab === 'devices' ? 'active' : ''}`} onClick={() => { setTab('devices'); setRailOpen(false); }}>
-            <div className="nav-btn-left"><Smartphone size={16} /><span>Devices</span></div>
-            <span className={`count-badge ${onlineCount > 0 ? 'accent' : ''}`}>{status.devices.length}</span>
-          </button>
-          <button type="button" className={`nav-btn ${tab === 'transfers' ? 'active' : ''}`} onClick={() => { setTab('transfers'); setRailOpen(false); }}>
-            <div className="nav-btn-left"><Send size={16} /><span>Transfers</span></div>
-            {status.transfers.length > 0 && <span className="count-badge">{status.transfers.length}</span>}
-          </button>
-          <button type="button" className={`nav-btn ${tab === 'clipboard' ? 'active' : ''}`} onClick={() => { setTab('clipboard'); setRailOpen(false); }}>
-            <div className="nav-btn-left"><Clipboard size={16} /><span>Clipboard</span></div>
-            {(status.clipboardHistory?.length || 0) > 0 && <span className="count-badge">{status.clipboardHistory?.length}</span>}
-          </button>
-          <button type="button" className={`nav-btn ${tab === 'folders' ? 'active' : ''}`} onClick={() => { setTab('folders'); setRailOpen(false); }}>
-            <div className="nav-btn-left"><FolderOpen size={16} /><span>Shared Folders</span></div>
-            {status.spaces.length > 0 && <span className="count-badge">{status.spaces.length}</span>}
-          </button>
-        </nav>
-
-        <div style={{ marginTop: 'auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
-          {fwMissing && (
-            <button
-              type="button"
-              className="firewall-cta"
-              onClick={async () => {
-                const r = await api.allowFirewall();
-                showToast(r.data.ok ? 'Firewall updated' : (r.data.error || 'Cancelled'));
-                refreshStatus();
-              }}
-            >
-              <ShieldAlert size={13} /> Allow on Wi-Fi
-            </button>
-          )}
-          <button type="button" className="btn primary" style={{ width: '100%', height: 40 }} onClick={() => handleOpenPair(pairMode)}>
-            <Plus size={16} /> Pair Device
-          </button>
-        </div>
-      </aside>
+        </aside>
 
       {/* Main Content */}
       <main className="workspace">
@@ -732,6 +919,7 @@ export default function App() {
               onPairDevice={() => handleOpenPair(pairMode)}
               onConnectPeer={handleConnectLanPeer}
               onSendFiles={handleSendFiles}
+              onSendFolder={handleSendFolder}
               onOpenPermissions={(d) => { setRenameDraft(d.name); setPermDevice(d); }}
               onOpenClipboard={async (d) => {
                 if (!d.allowClipboard) {
@@ -873,6 +1061,7 @@ export default function App() {
           )}
         </div>
       </main>
+      </div>
 
       {/* Unified 1-Step Pair Device Dialog */}
       <NativeDialog open={pairOpen} title="Pair a Device" onClose={() => setPairOpen(false)}>
@@ -1195,6 +1384,40 @@ export default function App() {
             options={FOLDER_PERM_OPTIONS}
             onChange={setNewFolderPerm}
           />
+          {status.devices.length > 0 && (
+            <div className="form-field">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <label>Share with paired devices</label>
+                <button
+                  type="button"
+                  style={{ background: 'none', border: 'none', color: 'var(--accent-text)', fontSize: '0.74rem', fontWeight: 700, padding: 0 }}
+                  onClick={() => setNewFolderDeviceIds(
+                    newFolderDeviceIds.length === status.devices.length ? [] : status.devices.map((d) => d.id)
+                  )}
+                >
+                  {newFolderDeviceIds.length === status.devices.length ? 'Clear all' : 'Select all'}
+                </button>
+              </div>
+              <div className="folder-device-chips">
+                {status.devices.map((dev) => {
+                  const checked = newFolderDeviceIds.includes(dev.id);
+                  return (
+                    <button
+                      key={dev.id}
+                      type="button"
+                      className={`chip-toggle ${checked ? 'active' : ''}`}
+                      aria-pressed={checked}
+                      onClick={() => setNewFolderDeviceIds((prev) =>
+                        prev.includes(dev.id) ? prev.filter((id) => id !== dev.id) : [...prev, dev.id]
+                      )}
+                    >
+                      {dev.name}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
           <button type="submit" className="btn primary" style={{ height: 42 }}>Add Folder</button>
         </form>
       </NativeDialog>
@@ -1417,7 +1640,48 @@ export default function App() {
         </div>
       </NativeDialog>
 
+      {/* Ctrl+K Command Palette */}
+      <NativeDialog open={cmdOpen} title="Quick Actions" onClose={() => setCmdOpen(false)}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <input
+            className="text-input"
+            autoFocus
+            placeholder="Type a command…"
+            value={cmdQuery}
+            onChange={(e) => setCmdQuery(e.target.value)}
+          />
+          <div className="cmd-palette-list">
+            {cmdActions.map((act) => (
+              <button
+                key={act.id}
+                type="button"
+                className="cmd-palette-item"
+                onClick={() => { setCmdOpen(false); act.action(); }}
+              >
+                <span>{act.label}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      </NativeDialog>
+
+      {/* Mobile Bottom Navigation (<= 639px only) */}
+      <nav className="mobile-nav" aria-label="Mobile navigation">
+        <button type="button" className={tab === 'devices' ? 'active' : ''} onClick={() => setTab('devices')}>
+          <Smartphone size={18} /><span>Devices</span>
+        </button>
+        <button type="button" className={tab === 'transfers' ? 'active' : ''} onClick={() => setTab('transfers')}>
+          <Send size={18} /><span>Transfers</span>
+        </button>
+        <button type="button" className={tab === 'clipboard' ? 'active' : ''} onClick={() => setTab('clipboard')}>
+          <Clipboard size={18} /><span>Clipboard</span>
+        </button>
+        <button type="button" className={tab === 'folders' ? 'active' : ''} onClick={() => setTab('folders')}>
+          <FolderOpen size={18} /><span>Folders</span>
+        </button>
+      </nav>
+
       {toast && <div className="toast-bar" role="status">{toast}</div>}
-    </div>
+    </>
   );
 }
