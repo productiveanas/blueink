@@ -487,8 +487,10 @@ struct PooledConn {
     leftover: Vec<u8>,
 }
 
-fn relay_conn_pool() -> &'static Mutex<HashMap<(String, u16, bool), Vec<PooledConn>>> {
-    static POOL: OnceLock<Mutex<HashMap<(String, u16, bool), Vec<PooledConn>>>> = OnceLock::new();
+type RelayConnPoolMap = Mutex<HashMap<(String, u16, bool), Vec<PooledConn>>>;
+
+fn relay_conn_pool() -> &'static RelayConnPoolMap {
+    static POOL: OnceLock<RelayConnPoolMap> = OnceLock::new();
     POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -652,7 +654,7 @@ fn perform_http_json_once(
 
 /// Persistent HTTP/1.1 Keep-Alive JSON client using cached pure-Rust `rustls` (`ring`)
 /// + `webpki-roots` so RSA/ECDSA cloud certs verify cleanly across Windows, macOS, Linux,
-/// and Android with zero OpenSSL dependency and zero repeated TCP+TLS handshakes.
+///   and Android with zero OpenSSL dependency and zero repeated TCP+TLS handshakes.
 pub fn http_json_request(
     method: &str,
     url: &str,

@@ -3759,7 +3759,7 @@ fn handle_client<S: Read + Write>(
                 let _ = fs::create_dir_all(parent);
             }
             let part = part_path_for(&safe_dest);
-            let mut f = match fs::OpenOptions::new().create(true).write(true).open(&part) {
+            let mut f = match fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part) {
                 Ok(fh) => fh,
                 Err(_) => {
                     write_json(&mut stream, "500 Internal Server Error", &serde_json::json!({ "ok": false, "error": "Open part failed" }), &cors);
@@ -5145,7 +5145,7 @@ fn handle_anywhere_rpc(
             drop(f);
             let tx_id = format!("relay_off_{}", offer_id);
             if eof {
-                finish_active_transfer(&state, &tx_id);
+                finish_active_transfer(state, &tx_id);
                 let mut st = state.lock().unwrap();
                 if let Some(off) = st.outbound_offers.iter_mut().find(|o| o.offer_id == offer_id) {
                     off.status = if burn_after_read { "burned".into() } else { "delivered".into() };
@@ -5158,7 +5158,7 @@ fn handle_anywhere_rpc(
                     let _ = fs::remove_file(&fpath);
                 }
             } else {
-                upsert_active_transfer(&state, &tx_id, &fname, "outgoing", &dev_name, offset + read_n as u64, total_size, "relay");
+                upsert_active_transfer(state, &tx_id, &fname, "outgoing", &dev_name, offset + read_n as u64, total_size, "relay");
             }
             serde_json::json!({
                 "op": "download_chunk",
@@ -5270,9 +5270,9 @@ fn handle_anywhere_rpc(
                 .to_string();
             let dl_tx_id = format!("relay_dl_{}", name);
             if eof {
-                finish_active_transfer(&state, &dl_tx_id);
+                finish_active_transfer(state, &dl_tx_id);
             } else {
-                upsert_active_transfer(&state, &dl_tx_id, &name, "outgoing", &dev_name, offset + read_n as u64, total_size, "relay");
+                upsert_active_transfer(state, &dl_tx_id, &name, "outgoing", &dev_name, offset + read_n as u64, total_size, "relay");
             }
             serde_json::json!({
                 "op": "download_chunk",
@@ -5440,7 +5440,7 @@ fn handle_anywhere_rpc(
             let tx_id = format!("relay_up_{}_{}", session_id, display_rel);
             let tx_fname = safe_dest.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
             if is_final {
-                finish_active_transfer(&state, &tx_id);
+                finish_active_transfer(state, &tx_id);
                 if let Some(expected) = req["expectedBlake3"].as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| s.len() == 64) {
                     match blake3_hex_of_file(&part_dest) {
                         Ok(actual) if actual == expected => {}
@@ -5490,7 +5490,7 @@ fn handle_anywhere_rpc(
                 st.last_notification = Some(("File received".into(), format!("{} from {}", fname, dev_name)));
                 persist_state(&st);
             } else {
-                upsert_active_transfer(&state, &tx_id, &tx_fname, "incoming", &dev_name, written, total_req, "relay");
+                upsert_active_transfer(state, &tx_id, &tx_fname, "incoming", &dev_name, written, total_req, "relay");
             }
             serde_json::json!({
                 "op": "upload_ok",
@@ -5946,7 +5946,7 @@ fn handle_drop_box_rpc(
             let drop_tx_id = format!("drop_up_{}_{}", code, display_rel);
             let drop_fname = safe_dest.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
             if is_final {
-                finish_active_transfer(&state, &drop_tx_id);
+                finish_active_transfer(state, &drop_tx_id);
                 if let Some(expected) = req["expectedBlake3"].as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| s.len() == 64) {
                     match blake3_hex_of_file(&part_dest) {
                         Ok(actual) if actual == expected => {}
@@ -5985,7 +5985,7 @@ fn handle_drop_box_rpc(
                 st.last_notification = Some(("Drop Box file received".into(), format!("{} → {}", fname, space_name)));
                 persist_state(&st);
             } else {
-                upsert_active_transfer(&state, &drop_tx_id, &drop_fname, "incoming", &format!("Drop Box ({})", space_name), written, total_req, "drop_box");
+                upsert_active_transfer(state, &drop_tx_id, &drop_fname, "incoming", &format!("Drop Box ({})", space_name), written, total_req, "drop_box");
             }
             serde_json::json!({
                 "op": "upload_ok",
