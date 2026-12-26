@@ -3781,6 +3781,7 @@ fn handle_client<S: Read + Write>(
                     } else {
                         match fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part) {
                             Ok(f) => {
+                                mark_file_sparse_windows(&f);
                                 let arc = Arc::new(Mutex::new(f));
                                 st.turbo_handles.insert(part_key.clone(), (Arc::clone(&arc), now_ts));
                                 arc
@@ -4946,6 +4947,56 @@ fn handle_webdav<S: Read + Write>(
         }
         _ => write_http_bytes(stream, "405 Method Not Allowed", "text/plain", b"Method not allowed", ""),
     }
+}
+
+#[cfg(target_os = "windows")]
+fn mark_file_sparse_windows(file: &File) {
+    use std::os::windows::io::AsRawHandle;
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn DeviceIoControl(
+            h_device: *mut std::ffi::c_void,
+            dw_io_control_code: u32,
+            lp_in_buffer: *mut std::ffi::c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut std::ffi::c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    let mut returned: u32 = 0;
+    unsafe {
+        let _ = DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_SPARSE,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn mark_file_sparse_windows(_file: &File) {}
+
+fn connect_turbo_tcp(addr: &SocketAddr) -> Result<TcpStream, String> {
+    let sock = socket2::Socket::new(
+        socket2::Domain::for_address(*addr),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )
+    .map_err(|e| format!("Socket init failed: {}", e))?;
+    let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
+    let _ = sock.set_send_buffer_size(2 * 1024 * 1024);
+    let _ = sock.set_nodelay(true);
+    sock.connect_timeout(&(*addr).into(), Duration::from_secs(6))
+        .map_err(|e| format!("Connect failed: {}", e))?;
+    Ok(sock.into())
 }
 
 fn tune_turbo_socket(tcp: &TcpStream) {
@@ -6498,9 +6549,7 @@ pub fn push_file_lan_turbo(
             .map_err(|e| format!("DNS error: {}", e))?
             .next()
             .ok_or_else(|| "Peer unreachable".to_string())?;
-        let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(6))
-            .map_err(|e| format!("Connect failed: {}", e))?;
-        tune_turbo_socket(&tcp);
+        let mut tcp = connect_turbo_tcp(&addr)?;
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
 
@@ -6578,9 +6627,7 @@ pub fn push_file_lan_turbo(
                 .map_err(|e| e.to_string())?
                 .next()
                 .ok_or_else(|| "Peer unreachable".to_string())?;
-            let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(6))
-                .map_err(|e| e.to_string())?;
-            tune_turbo_socket(&tcp);
+            let mut tcp = connect_turbo_tcp(&addr)?;
             let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
             let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
             let path_q = format!(

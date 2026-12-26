@@ -215,23 +215,40 @@ pub fn format_origin(scheme: &str, host: &str, port: u16) -> String {
 /// Binds the HTTP listener: when no explicit port is passed, attempts clean port `80` first
 /// (so guest browsers type just `imonline.local`), silently falling back to `:4310` if occupied
 /// or restricted by the OS.
+fn bind_tuned_listener(port: u16) -> std::io::Result<TcpListener> {
+    let sock = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    #[cfg(not(target_os = "windows"))]
+    let _ = sock.set_reuse_address(true);
+    // Set 2 MiB buffers BEFORE bind/listen so RFC 7323 window scale is negotiated in SYN-ACK.
+    let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
+    let _ = sock.set_send_buffer_size(2 * 1024 * 1024);
+    let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
+    sock.bind(&addr.into())?;
+    sock.listen(128)?;
+    Ok(sock.into())
+}
+
 pub fn bind_http_listener(preferred_port: Option<u16>) -> Result<(TcpListener, u16, bool), String> {
     if let Some(p) = preferred_port {
-        let listener = TcpListener::bind(("0.0.0.0", p))
+        let listener = bind_tuned_listener(p)
             .map_err(|e| format!("Could not bind port {}: {}", p, e))?;
         let bound = listener.local_addr().map(|a| a.port()).unwrap_or(p);
         return Ok((listener, bound, bound == 80));
     }
 
     if !cfg!(any(target_os = "android", target_os = "ios")) {
-        if let Ok(listener) = TcpListener::bind(("0.0.0.0", 80)) {
+        if let Ok(listener) = bind_tuned_listener(80) {
             return Ok((listener, 80, true));
         }
     }
-    if let Ok(listener) = TcpListener::bind(("0.0.0.0", 4310)) {
+    if let Ok(listener) = bind_tuned_listener(4310) {
         return Ok((listener, 4310, false));
     }
-    let listener = TcpListener::bind(("0.0.0.0", 0))
+    let listener = bind_tuned_listener(0)
         .map_err(|e| format!("Could not bind any local port: {}", e))?;
     let bound = listener.local_addr().map(|a| a.port()).unwrap_or(4310);
     Ok((listener, bound, bound == 80))

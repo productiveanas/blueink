@@ -84,6 +84,18 @@ fn main() {
         zip_bytes as f64 / (1024.0 * 1024.0)
     );
 
+    if lan_mbs < 80.0 {
+        let td = Instant::now();
+        let copy_dst = base.join("seq_copy_100m.bin");
+        let copied = fs::copy(&src_100m, &copy_dst).unwrap_or(0);
+        let copy_secs = td.elapsed().as_secs_f64();
+        let copy_mbs = (copied as f64 / (1024.0 * 1024.0)) / copy_secs.max(0.0001);
+        println!(
+            "BENCH_LAN_TURBO_DIAG seq_copy_secs={:.3} seq_copy_mbs={:.2} copied_bytes={}",
+            copy_secs, copy_mbs, copied
+        );
+    }
+
     let _ = fs::remove_dir_all(&base);
     assert!(
         lan_mbs >= 80.0,
