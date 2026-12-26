@@ -761,8 +761,11 @@ pub struct DaemonState {
     pub drop_relay_secrets: HashMap<String, String>,
     pub drop_sessions: HashMap<String, DropBoxSession>,
     pub active_transfers: HashMap<String, ActiveTransfer>,
+    pub turbo_handles: HashMap<String, TurboFileHandle>,
     pub timeline: Vec<String>,
 }
+
+type TurboFileHandle = (Arc<Mutex<File>>, u64);
 
 fn tap_link_json(st: &DaemonState) -> serde_json::Value {
     serde_json::json!({
@@ -1618,6 +1621,7 @@ fn build_initial_state_with_store(
         drop_relay_secrets: HashMap::new(),
         drop_sessions: HashMap::new(),
         active_transfers: HashMap::new(),
+        turbo_handles: HashMap::new(),
         timeline: vec![start_msg],
     };
     persist_state(&st);
@@ -3759,62 +3763,112 @@ fn handle_client<S: Read + Write>(
                 let _ = fs::create_dir_all(parent);
             }
             let part = part_path_for(&safe_dest);
-            let mut f = match fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part) {
-                Ok(fh) => fh,
-                Err(_) => {
-                    write_json(&mut stream, "500 Internal Server Error", &serde_json::json!({ "ok": false, "error": "Open part failed" }), &cors);
-                    return;
-                }
-            };
-            if f.seek(SeekFrom::Start(offset)).is_err() {
-                write_json(&mut stream, "500 Internal Server Error", &serde_json::json!({ "ok": false, "error": "Seek failed" }), &cors);
-                return;
-            }
+            let part_key = part.to_string_lossy().to_string();
             let content_len = head.content_length;
             if offset.saturating_add(content_len) > max_bytes {
                 write_json(&mut stream, "413 Payload Too Large", &serde_json::json!({ "ok": false, "error": "Exceeds upload limit" }), &cors);
                 return;
             }
             let mut written_chunk: u64 = 0;
-            let first = (head.initial_body.len() as u64).min(content_len) as usize;
-            if first > 0 {
-                if f.write_all(&head.initial_body[..first]).is_err() {
-                    write_json(&mut stream, "500 Internal Server Error", &serde_json::json!({ "ok": false, "error": "Write failed" }), &cors);
-                    return;
-                }
-                written_chunk += first as u64;
-            }
-            let mut buf = vec![0u8; 1024 * 1024];
-            while written_chunk < content_len {
-                let want = (content_len - written_chunk).min(buf.len() as u64) as usize;
-                match stream.read(&mut buf[..want]) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if f.write_all(&buf[..n]).is_err() {
+            if content_len > 0 {
+                let fh = {
+                    let now_ts = unix_now();
+                    let mut st = state.lock().unwrap();
+                    st.turbo_handles.retain(|_, (_, ts)| now_ts.saturating_sub(*ts) < 300);
+                    if let Some((existing, ts)) = st.turbo_handles.get_mut(&part_key) {
+                        *ts = now_ts;
+                        Arc::clone(existing)
+                    } else {
+                        match fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part) {
+                            Ok(f) => {
+                                let arc = Arc::new(Mutex::new(f));
+                                st.turbo_handles.insert(part_key.clone(), (Arc::clone(&arc), now_ts));
+                                arc
+                            }
+                            Err(_) => {
+                                write_json(&mut stream, "500 Internal Server Error", &serde_json::json!({ "ok": false, "error": "Open part failed" }), &cors);
+                                return;
+                            }
+                        }
+                    }
+                };
+                let mut buf = vec![0u8; 1024 * 1024];
+                let mut filled: usize = 0;
+                let mut write_pos: u64 = offset;
+                let first = (head.initial_body.len() as u64).min(content_len) as usize;
+                let mut init_rem = &head.initial_body[..first];
+                while !init_rem.is_empty() {
+                    let take = init_rem.len().min(buf.len() - filled);
+                    buf[filled..filled + take].copy_from_slice(&init_rem[..take]);
+                    filled += take;
+                    init_rem = &init_rem[take..];
+                    if filled == buf.len() {
+                        let mut f = fh.lock().unwrap();
+                        if f.seek(SeekFrom::Start(write_pos)).is_err() || f.write_all(&buf[..filled]).is_err() {
                             write_json(&mut stream, "500 Internal Server Error", &serde_json::json!({ "ok": false, "error": "Write failed" }), &cors);
                             return;
                         }
-                        written_chunk += n as u64;
-                    }
-                    Err(_) => {
-                        write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Read error" }), &cors);
-                        return;
+                        drop(f);
+                        write_pos += filled as u64;
+                        written_chunk += filled as u64;
+                        filled = 0;
                     }
                 }
+                while written_chunk + (filled as u64) < content_len {
+                    let remain_total = content_len - (written_chunk + filled as u64);
+                    let want = remain_total.min((buf.len() - filled) as u64) as usize;
+                    match stream.read(&mut buf[filled..filled + want]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            filled += n;
+                            if filled == buf.len() || written_chunk + (filled as u64) == content_len {
+                                let mut f = fh.lock().unwrap();
+                                if f.seek(SeekFrom::Start(write_pos)).is_err() || f.write_all(&buf[..filled]).is_err() {
+                                    write_json(&mut stream, "500 Internal Server Error", &serde_json::json!({ "ok": false, "error": "Write failed" }), &cors);
+                                    return;
+                                }
+                                drop(f);
+                                write_pos += filled as u64;
+                                written_chunk += filled as u64;
+                                filled = 0;
+                            }
+                        }
+                        Err(_) => {
+                            write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Read error" }), &cors);
+                            return;
+                        }
+                    }
+                }
+                if filled > 0 {
+                    let mut f = fh.lock().unwrap();
+                    if f.seek(SeekFrom::Start(write_pos)).is_err() || f.write_all(&buf[..filled]).is_err() {
+                        write_json(&mut stream, "500 Internal Server Error", &serde_json::json!({ "ok": false, "error": "Write failed" }), &cors);
+                        return;
+                    }
+                    drop(f);
+                    written_chunk += filled as u64;
+                }
             }
-            let _ = f.flush();
-            let file_size = f.metadata().map(|m| m.len()).unwrap_or(offset + written_chunk);
-            drop(f);
             let tx_id = format!("turbo_rx_{}", transfer_id);
             let fname = safe_dest.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
             if is_final {
                 finish_active_transfer(&state, &tx_id);
+                let cached = state.lock().unwrap().turbo_handles.remove(&part_key);
+                if let Some((fh, _)) = cached {
+                    if let Ok(mut f) = fh.lock() {
+                        let _ = f.flush();
+                    }
+                    drop(fh);
+                }
+                if !part.exists() {
+                    let _ = fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part);
+                }
                 let _ = fs::remove_file(&safe_dest);
                 if fs::rename(&part, &safe_dest).is_err() {
                     write_json(&mut stream, "500 Internal Server Error", &serde_json::json!({ "ok": false, "error": "Rename failed" }), &cors);
                     return;
                 }
-                let final_size = fs::metadata(&safe_dest).map(|m| m.len()).unwrap_or(file_size);
+                let final_size = fs::metadata(&safe_dest).map(|m| m.len()).unwrap_or(total_bytes);
                 let mut st = state.lock().unwrap();
                 record_file_access(&mut st, &display_rel, final_size);
                 st.transfer_history.insert(
@@ -3837,7 +3891,7 @@ fn handle_client<S: Read + Write>(
                 persist_state(&st);
                 write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "done": true, "sizeBytes": final_size, "savedPath": display_rel }), &cors);
             } else {
-                upsert_active_transfer(&state, &tx_id, &fname, "incoming", &sender_q, file_size, total_bytes, "lan_turbo");
+                upsert_active_transfer(&state, &tx_id, &fname, "incoming", &sender_q, offset.saturating_add(written_chunk), total_bytes, "lan_turbo");
                 write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "done": false, "writtenBytes": offset + written_chunk }), &cors);
             }
         }
@@ -4894,13 +4948,20 @@ fn handle_webdav<S: Read + Write>(
     }
 }
 
+fn tune_turbo_socket(tcp: &TcpStream) {
+    let _ = tcp.set_nodelay(true);
+    let sock = socket2::SockRef::from(tcp);
+    let _ = sock.set_send_buffer_size(2 * 1024 * 1024);
+    let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
+}
+
 fn serve_tcp_connection(
     stream: TcpStream,
     peer: Option<SocketAddr>,
     state: Arc<Mutex<DaemonState>>,
     tls_config: Option<Arc<rustls::ServerConfig>>,
 ) {
-    let _ = stream.set_nodelay(true);
+    tune_turbo_socket(&stream);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(SOCKET_TIMEOUT_SECS)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(SOCKET_TIMEOUT_SECS)));
     match tls_config {
@@ -6439,7 +6500,7 @@ pub fn push_file_lan_turbo(
             .ok_or_else(|| "Peer unreachable".to_string())?;
         let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(6))
             .map_err(|e| format!("Connect failed: {}", e))?;
-        let _ = tcp.set_nodelay(true);
+        tune_turbo_socket(&tcp);
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
 
@@ -6519,7 +6580,7 @@ pub fn push_file_lan_turbo(
                 .ok_or_else(|| "Peer unreachable".to_string())?;
             let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(6))
                 .map_err(|e| e.to_string())?;
-            let _ = tcp.set_nodelay(true);
+            tune_turbo_socket(&tcp);
             let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
             let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
             let path_q = format!(
