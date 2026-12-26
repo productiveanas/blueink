@@ -34,8 +34,14 @@ jobs:
       matrix:
         include:
           - os: windows-latest
+            bin: blueink.exe
+            asset: blueink-cli-windows-x64.exe
           - os: macos-15
+            bin: blueink
+            asset: blueink-cli-macos-arm64
           - os: ubuntu-latest
+            bin: blueink
+            asset: blueink-cli-linux-x64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -47,11 +53,13 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y pkg-config libssl-dev libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "apps/desktop/src-tauri -> target"
+          workspaces: |
+            apps/desktop/src-tauri -> target
+            . -> target
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -64,37 +72,6 @@ jobs:
           releaseBody: "Desktop installers (Windows, macOS, Linux) with signed automatic updates, plus optional CLI binaries below."
           releaseDraft: false
           prerelease: false
-
-  cli-and-relay:
-    needs: build-web
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            bin: blueink.exe
-            asset: blueink-cli-windows-x64.exe
-          - os: ubuntu-latest
-            bin: blueink
-            asset: blueink-cli-linux-x64
-          - os: macos-15
-            bin: blueink
-            asset: blueink-cli-macos-arm64
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: blueink-web-dist
-          path: apps/web/dist
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install Linux TLS headers
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libssl-dev
       - run: cargo build --release --bin blueink
       - shell: bash
         run: |
@@ -106,8 +83,8 @@ jobs:
           path: dist/${{ matrix.asset }}
 
   publish-cli:
-    needs: [cli-and-relay, desktop-installers]
-    if: always() && (needs.desktop-installers.result == 'success' || needs.cli-and-relay.result == 'success' || needs.cli-and-relay.result == 'failure' || needs.cli-and-relay.result == 'cancelled')
+    needs: [build-web, desktop-installers]
+    if: always() && needs.build-web.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -127,6 +104,7 @@ jobs:
       - uses: softprops/action-gh-release@v2
         if: hashFiles('dist/blueink-*') != ''
         with:
+          tag_name: ${{ github.ref_name }}
           files: |
             dist/blueink-*
             dist/SHA256SUMS.txt
