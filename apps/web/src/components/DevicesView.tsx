@@ -9,15 +9,18 @@ import {
   Trash2,
   Wifi,
 } from 'lucide-react';
-import type { PairedDevice, SharedSpace } from '../types';
+import type { DiscoveredPeer, PairedDevice, SharedSpace } from '../types';
 import { formatRelativeTime } from '../utils/format';
 
 interface DevicesViewProps {
   devices: PairedDevice[];
+  peers?: DiscoveredPeer[];
+  connectingPeerFp?: string | null;
   spaces: SharedSpace[];
   pendingOfferCounts?: Record<string, number>;
   isHostPc: boolean;
   onPairDevice: () => void;
+  onConnectPeer: (peer: DiscoveredPeer) => void;
   onSendFiles: (device: PairedDevice, files?: FileList | null) => void;
   onOpenPermissions: (device: PairedDevice) => void;
   onOpenClipboard: (device: PairedDevice) => void;
@@ -26,10 +29,13 @@ interface DevicesViewProps {
 
 export function DevicesView({
   devices,
+  peers = [],
+  connectingPeerFp = null,
   spaces,
   pendingOfferCounts = {},
   isHostPc,
   onPairDevice,
+  onConnectPeer,
   onSendFiles,
   onOpenPermissions,
   onOpenClipboard,
@@ -37,21 +43,63 @@ export function DevicesView({
 }: DevicesViewProps) {
   const fileRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
+  const nearbySection = isHostPc && peers.length > 0 && (
+    <div className="nearby-section">
+      <div className="nearby-head">
+        <Wifi size={14} color="var(--accent-text)" />
+        <span>Nearby on this Wi-Fi</span>
+        <span className="count-badge accent">{peers.length}</span>
+      </div>
+      <div className="nearby-grid">
+        {peers.map((peer) => {
+          const busy = connectingPeerFp === peer.fingerprint;
+          return (
+            <div key={peer.fingerprint} className="nearby-peer-card">
+              <div className="device-avatar online" style={{ width: 40, height: 40 }}>
+                <Laptop size={19} />
+              </div>
+              <div className="device-meta">
+                <div className="device-name">{peer.device_name}</div>
+                <div className="device-status-line">
+                  <span className="status-dot ok" />
+                  <span className="status-text">Ready to pair</span>
+                  <span className="dot-sep">·</span>
+                  <span className="status-text">{peer.os_label}</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn sm primary"
+                disabled={busy}
+                onClick={() => onConnectPeer(peer)}
+              >
+                {busy ? 'Waiting…' : 'Connect'}
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+
   if (devices.length === 0) {
     return (
-      <div className="empty-state device-empty">
-        <div className="empty-icon-ring">
-          <Smartphone size={28} color="var(--accent-text)" />
+      <div className="devices-stack">
+        {nearbySection}
+        <div className="empty-state device-empty" style={peers.length > 0 ? { minHeight: '38vh' } : undefined}>
+          <div className="empty-icon-ring">
+            <Smartphone size={28} color="var(--accent-text)" />
+          </div>
+          <h3>No devices connected yet</h3>
+          <p>
+            Pair a phone or computer to send files, photos, and clipboard text straight between your devices. No folders are shared until you choose them.
+          </p>
+          {isHostPc && (
+            <button type="button" className="btn primary lg" onClick={onPairDevice}>
+              <Plus size={16} /> Pair Device
+            </button>
+          )}
         </div>
-        <h3>No devices connected yet</h3>
-        <p>
-          Pair a phone or computer to send files, photos, and clipboard text straight between your devices. No folders are shared until you choose them.
-        </p>
-        {isHostPc && (
-          <button type="button" className="btn primary lg" onClick={onPairDevice}>
-            <Plus size={16} /> Pair Device
-          </button>
-        )}
       </div>
     );
   }
@@ -69,6 +117,8 @@ export function DevicesView({
           </button>
         )}
       </div>
+
+      {nearbySection}
 
       <div className="devices-grid">
         {devices.map((dev) => {

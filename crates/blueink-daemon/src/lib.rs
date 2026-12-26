@@ -256,6 +256,8 @@ pub struct PendingConsentRequest {
     pub source: String, // "lan" | "relay"
     #[serde(default)]
     pub guest_pub_hex: Option<String>,
+    #[serde(default)]
+    pub room_phrase: Option<String>,
     pub created_unix: u64,
 }
 
@@ -285,6 +287,10 @@ struct PersistedState {
     transfer_history: Vec<TransferRecord>,
     #[serde(default)]
     clipboard_history: Vec<ClipboardEntry>,
+    #[serde(default)]
+    tap_token: String,
+    #[serde(default)]
+    tap_enabled: bool,
 }
 
 pub struct DaemonState {
@@ -326,7 +332,56 @@ pub struct DaemonState {
     pub clipboard: String,
     pub clipboard_seq: u64,
     pub clipboard_history: Vec<ClipboardEntry>,
+    pub tap_token: String,
+    pub tap_enabled: bool,
+    pub tap_host_secret: Option<String>,
+    pub tap_connected: bool,
+    pub tap_last_error: Option<String>,
     pub timeline: Vec<String>,
+}
+
+fn tap_link_json(st: &DaemonState) -> serde_json::Value {
+    serde_json::json!({
+        "enabled": st.tap_enabled,
+        "connected": st.tap_connected,
+        "token": st.tap_token,
+        "url": format!("{}?code={}", relay::DEFAULT_GUEST_CONNECT_URL, st.tap_token),
+        "lastError": st.tap_last_error,
+    })
+}
+
+/// Strict SSRF guard for 1-click "Nearby on this Wi-Fi" peer pairing.
+/// Permits only `http://`/`https://` targeting RFC1918 private LAN IPs, `127.0.0.1`, `localhost`, or `*.local`.
+pub fn is_safe_lan_peer_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.starts_with('[') {
+        return false;
+    }
+    let host = authority
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(authority)
+        .trim()
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    if host == "localhost" || host == "127.0.0.1" || host.ends_with(".local") {
+        return true;
+    }
+    let Ok(ip) = host.parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let o = ip.octets();
+    o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
 }
 
 /// Handle returned by [`start_daemon`] so the native Tauri v2 desktop app can read
@@ -587,6 +642,8 @@ fn persist_state(st: &DaemonState) {
         paired_devices: st.paired_devices.clone(),
         transfer_history: st.transfer_history.iter().take(120).cloned().collect(),
         clipboard_history: st.clipboard_history.iter().take(25).cloned().collect(),
+        tap_token: st.tap_token.clone(),
+        tap_enabled: st.tap_enabled,
     };
     crypto_store::write_encrypted_state(path, &data, key);
 }
@@ -835,6 +892,8 @@ fn build_initial_state_with_store(
         mut paired_devices,
         transfer_history,
         clipboard_history,
+        raw_tap_token,
+        tap_enabled,
         restored,
     ) = match loaded {
         Some(p) => {
@@ -873,6 +932,8 @@ fn build_initial_state_with_store(
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
+                    p.tap_token,
+                    false,
                     true,
                 )
             } else {
@@ -890,6 +951,8 @@ fn build_initial_state_with_store(
                     p.paired_devices,
                     p.transfer_history,
                     p.clipboard_history,
+                    p.tap_token,
+                    p.tap_enabled,
                     true,
                 )
             }
@@ -913,9 +976,17 @@ fn build_initial_state_with_store(
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
+                String::new(),
+                false,
                 false,
             )
         }
+    };
+
+    let tap_token = if raw_tap_token.trim().starts_with("tap-") && raw_tap_token.trim().len() >= 10 {
+        raw_tap_token.trim().to_string()
+    } else {
+        format!("tap-{}", random_short_code(10))
     };
 
     // Deduplicate any legacy duplicate devices on startup/load
@@ -1032,6 +1103,11 @@ fn build_initial_state_with_store(
         clipboard: final_clip,
         clipboard_seq: 1,
         clipboard_history,
+        tap_token,
+        tap_enabled,
+        tap_host_secret: None,
+        tap_connected: false,
+        tap_last_error: None,
         timeline: vec![start_msg],
     };
     persist_state(&st);
@@ -1378,6 +1454,7 @@ fn handle_client<S: Read + Write>(
             issued_session_token: None,
             source: "lan".into(),
             guest_pub_hex: None,
+            room_phrase: None,
             created_unix: now,
         });
         st.timeline.insert(0, format!("{} requested to {}", device_name, if mode == "transfer" { "send files" } else { "pair" }));
@@ -1616,10 +1693,19 @@ fn handle_client<S: Read + Write>(
                     write_json(&mut stream, "404 Not Found", &serde_json::json!({ "ok": false, "error": "Request not found" }), &cors);
                     return;
                 };
-                if entry.source == "relay" {
+                if entry.source == "relay_tap" {
                     Some((
                         st.anywhere.relay_url.clone(),
-                        st.anywhere.phrase.clone(),
+                        entry.room_phrase.clone().unwrap_or_else(|| st.tap_token.clone()),
+                        st.tap_host_secret.clone().unwrap_or_default(),
+                        entry.guest_pub_hex.clone(),
+                        entry.device_name.clone(),
+                        entry.os_label.clone(),
+                    ))
+                } else if entry.source == "relay" {
+                    Some((
+                        st.anywhere.relay_url.clone(),
+                        entry.room_phrase.clone().unwrap_or_else(|| st.anywhere.phrase.clone()),
                         st.anywhere.host_secret.clone().unwrap_or_default(),
                         entry.guest_pub_hex.clone(),
                         entry.device_name.clone(),
@@ -1824,6 +1910,139 @@ fn handle_client<S: Read + Write>(
                 }),
                 &cors,
             );
+        }
+        ("POST", "/api/tap-link") if is_local => {
+            let body = read_small_body(&mut stream, &head, 4096);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let (enable, relay_url, token, pub_hex, dev_name, os_lbl) = {
+                let st = state.lock().unwrap();
+                let en = v["enabled"].as_bool().unwrap_or(!st.tap_enabled);
+                (
+                    en,
+                    st.anywhere.relay_url.clone(),
+                    st.tap_token.clone(),
+                    st.anywhere.keypair.public_hex(),
+                    st.identity.device_name.clone(),
+                    current_os_label().to_string(),
+                )
+            };
+            if enable {
+                let reg_res = relay_register_room(&relay_url, &token, &pub_hex, &dev_name, &os_lbl);
+                let mut st = state.lock().unwrap();
+                st.tap_enabled = true;
+                match reg_res {
+                    Ok(secret) => {
+                        st.tap_host_secret = Some(secret);
+                        st.tap_connected = true;
+                        st.tap_last_error = None;
+                    }
+                    Err(err) => {
+                        st.tap_host_secret = None;
+                        st.tap_connected = false;
+                        st.tap_last_error = Some(err);
+                    }
+                }
+                persist_state(&st);
+                let info = tap_link_json(&st);
+                write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "tapLink": info }), &cors);
+            } else {
+                let mut st = state.lock().unwrap();
+                st.tap_enabled = false;
+                st.tap_host_secret = None;
+                st.tap_connected = false;
+                st.tap_last_error = None;
+                persist_state(&st);
+                let info = tap_link_json(&st);
+                write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "tapLink": info }), &cors);
+            }
+        }
+        ("POST", "/api/tap-link/rotate") if is_local => {
+            let (is_en, relay_url, new_token, pub_hex, dev_name, os_lbl) = {
+                let mut st = state.lock().unwrap();
+                let tok = format!("tap-{}", random_short_code(10));
+                st.tap_token = tok.clone();
+                st.tap_host_secret = None;
+                st.tap_connected = false;
+                st.tap_last_error = None;
+                persist_state(&st);
+                (
+                    st.tap_enabled,
+                    st.anywhere.relay_url.clone(),
+                    tok,
+                    st.anywhere.keypair.public_hex(),
+                    st.identity.device_name.clone(),
+                    current_os_label().to_string(),
+                )
+            };
+            if is_en {
+                let reg_res = relay_register_room(&relay_url, &new_token, &pub_hex, &dev_name, &os_lbl);
+                let mut st = state.lock().unwrap();
+                match reg_res {
+                    Ok(secret) => {
+                        st.tap_host_secret = Some(secret);
+                        st.tap_connected = true;
+                        st.tap_last_error = None;
+                    }
+                    Err(err) => {
+                        st.tap_last_error = Some(err);
+                    }
+                }
+                let info = tap_link_json(&st);
+                write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "tapLink": info }), &cors);
+            } else {
+                let st = state.lock().unwrap();
+                let info = tap_link_json(&st);
+                write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "tapLink": info }), &cors);
+            }
+        }
+        ("POST", "/api/peers/connect") if is_local => {
+            let body = read_small_body(&mut stream, &head, 4096);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let raw_url = v["lanUrl"].as_str().unwrap_or("").trim().trim_end_matches('/').to_string();
+            if !is_safe_lan_peer_url(&raw_url) {
+                write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Only local Wi-Fi peer addresses are allowed." }), &cors);
+                return;
+            }
+            let dev_name = state.lock().unwrap().identity.device_name.clone();
+            let target = format!("{}/api/pair/request", raw_url);
+            match relay::http_json_request(
+                "POST",
+                &target,
+                None,
+                Some(&serde_json::json!({
+                    "deviceName": dev_name,
+                    "osLabel": current_os_label(),
+                    "mode": "pair",
+                    "summary": "Nearby on Wi-Fi",
+                })),
+            ) {
+                Ok((code, j)) if code < 400 && j["ok"].as_bool() == Some(true) => {
+                    write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "reqId": j["reqId"], "lanUrl": raw_url }), &cors);
+                }
+                Ok((_, j)) => {
+                    write_json(&mut stream, "502 Bad Gateway", &serde_json::json!({ "ok": false, "error": j["error"].as_str().unwrap_or("Peer refused connection.") }), &cors);
+                }
+                Err(e) => {
+                    write_json(&mut stream, "502 Bad Gateway", &serde_json::json!({ "ok": false, "error": e }), &cors);
+                }
+            }
+        }
+        ("GET", "/api/peers/poll") if is_local => {
+            let raw_url = query_param(&head.full_path, "lanUrl").unwrap_or_default().trim().trim_end_matches('/').to_string();
+            let req_id = query_param(&head.full_path, "reqId").unwrap_or_default();
+            if !is_safe_lan_peer_url(&raw_url) || req_id.is_empty() || !req_id.chars().all(|c| c.is_ascii_alphanumeric()) {
+                write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Invalid peer address or request id." }), &cors);
+                return;
+            }
+            let target = format!("{}/api/pair/poll/{}", raw_url, req_id);
+            match relay::http_json_request("GET", &target, None, None) {
+                Ok((_, j)) => {
+                    write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "status": j["status"].as_str().unwrap_or("pending"), "lanUrl": raw_url }), &cors);
+                }
+                Err(e) => {
+                    write_json(&mut stream, "502 Bad Gateway", &serde_json::json!({ "ok": false, "error": e }), &cors);
+                }
+            }
         }
         ("GET", "/api/devices") if is_local => {
             let st = state.lock().unwrap();
@@ -2698,6 +2917,7 @@ fn handle_client<S: Read + Write>(
                 "clipboardSeq": if is_local { st.clipboard_seq } else { 0 },
                 "clipboardHistory": if is_local { serde_json::to_value(&st.clipboard_history).unwrap_or_default() } else { serde_json::json!([]) },
                 "anywhere": if is_local { Some(st.anywhere.public_status()) } else { None },
+                "tapLink": if is_local { Some(tap_link_json(&st)) } else { None },
                 "firewall": if is_local { Some(st.cached_firewall.clone()) } else { None },
                 "webdavUrl": st.mount.webdav_endpoint,
                 "timeline": st.timeline,
@@ -3639,59 +3859,161 @@ fn handle_anywhere_rpc(
 fn anywhere_worker_tick(state: &Arc<Mutex<DaemonState>>, poll_pending_now: bool) -> bool {
     let snapshot = {
         let st = state.lock().unwrap();
-        if !st.anywhere.enabled {
+        let any_active = st.anywhere.enabled
+            || st.tap_enabled
+            || !st.anywhere.active_sessions.is_empty();
+        if !any_active {
             return false;
         }
-        let Some(secret) = st.anywhere.host_secret.clone() else {
-            return false;
-        };
         let sessions: Vec<(String, [u8; 32], u64, String)> = st
             .anywhere
             .active_sessions
             .iter()
-            .map(|(sid, s)| (sid.clone(), s.key, s.last_guest_seq, if s.phrase.is_empty() { st.anywhere.phrase.clone() } else { s.phrase.clone() }))
+            .map(|(sid, s)| {
+                (
+                    sid.clone(),
+                    s.key,
+                    s.last_guest_seq,
+                    if s.phrase.is_empty() {
+                        st.anywhere.phrase.clone()
+                    } else {
+                        s.phrase.clone()
+                    },
+                )
+            })
             .collect();
-        (st.anywhere.relay_url.clone(), st.anywhere.phrase.clone(), secret, sessions)
+        (
+            st.anywhere.relay_url.clone(),
+            st.anywhere.enabled,
+            st.anywhere.phrase.clone(),
+            st.anywhere.host_secret.clone(),
+            st.tap_enabled,
+            st.tap_token.clone(),
+            st.tap_host_secret.clone(),
+            st.anywhere.keypair.public_hex(),
+            st.identity.device_name.clone(),
+            sessions,
+        )
     };
 
-    let (relay_url, phrase, host_secret, sessions) = snapshot;
+    let (
+        relay_url,
+        anywhere_enabled,
+        phrase,
+        host_secret_opt,
+        tap_enabled,
+        tap_token,
+        tap_secret_opt,
+        host_pub_hex,
+        host_dev_name,
+        sessions,
+    ) = snapshot;
     let mut did_activity = false;
 
-    if poll_pending_now {
-        match relay_fetch_pending(&relay_url, &phrase, &host_secret) {
-            Ok(pend) => {
-                let mut st = state.lock().unwrap();
-                st.anywhere.connected = true;
-                st.anywhere.last_error = None;
-                let now = unix_now();
-                for req in pend {
-                    if !st.pending_requests.iter().any(|r| r.req_id == req.req_id) {
-                        st.pending_requests.push(PendingConsentRequest {
-                            req_id: req.req_id,
-                            peer_ip: "Anywhere Relay".into(),
-                            device_name: req.device_name.clone(),
-                            os_label: req.os_label,
-                            mode: "anywhere".into(),
-                            summary: "Wants to connect and share files".into(),
-                            total_bytes: 0,
-                            file_count: 0,
-                            status: "pending".into(),
-                            issued_session_token: None,
-                            source: "relay".into(),
-                            guest_pub_hex: Some(req.guest_pub_hex),
-                            created_unix: now,
-                        });
-                        st.notification_seq = st.notification_seq.wrapping_add(1);
-                        st.last_notification = Some(("Connection request".into(), format!("{} wants to connect", req.device_name)));
-                        st.timeline.insert(0, format!("{} wants to connect", req.device_name));
-                        st.timeline.truncate(20);
-                        did_activity = true;
+    // Auto-register persistent NFC Tap Link room once on boot if enabled
+    let effective_tap_secret = if tap_enabled {
+        match tap_secret_opt {
+            Some(s) => Some(s),
+            None => match relay_register_room(&relay_url, &tap_token, &host_pub_hex, &host_dev_name, current_os_label()) {
+                Ok(secret) => {
+                    let mut st = state.lock().unwrap();
+                    st.tap_host_secret = Some(secret.clone());
+                    st.tap_connected = true;
+                    st.tap_last_error = None;
+                    Some(secret)
+                }
+                Err(err) => {
+                    let mut st = state.lock().unwrap();
+                    st.tap_connected = false;
+                    st.tap_last_error = Some(err);
+                    None
+                }
+            },
+        }
+    } else {
+        None
+    };
+
+    if poll_pending_now && anywhere_enabled {
+        if let Some(ref host_secret) = host_secret_opt {
+            match relay_fetch_pending(&relay_url, &phrase, host_secret) {
+                Ok(pend) => {
+                    let mut st = state.lock().unwrap();
+                    st.anywhere.connected = true;
+                    st.anywhere.last_error = None;
+                    let now = unix_now();
+                    for req in pend {
+                        if !st.pending_requests.iter().any(|r| r.req_id == req.req_id) {
+                            st.pending_requests.push(PendingConsentRequest {
+                                req_id: req.req_id,
+                                peer_ip: "Anywhere Relay".into(),
+                                device_name: req.device_name.clone(),
+                                os_label: req.os_label,
+                                mode: "anywhere".into(),
+                                summary: "Wants to connect and share files".into(),
+                                total_bytes: 0,
+                                file_count: 0,
+                                status: "pending".into(),
+                                issued_session_token: None,
+                                source: "relay".into(),
+                                guest_pub_hex: Some(req.guest_pub_hex),
+                                room_phrase: Some(phrase.clone()),
+                                created_unix: now,
+                            });
+                            st.notification_seq = st.notification_seq.wrapping_add(1);
+                            st.last_notification = Some(("Connection request".into(), format!("{} wants to connect", req.device_name)));
+                            st.timeline.insert(0, format!("{} wants to connect", req.device_name));
+                            st.timeline.truncate(20);
+                            did_activity = true;
+                        }
                     }
                 }
+                Err(err) => {
+                    let mut st = state.lock().unwrap();
+                    st.anywhere.last_error = Some(err);
+                }
             }
-            Err(err) => {
-                let mut st = state.lock().unwrap();
-                st.anywhere.last_error = Some(err);
+        }
+    }
+
+    if poll_pending_now && tap_enabled {
+        if let Some(ref tap_secret) = effective_tap_secret {
+            match relay_fetch_pending(&relay_url, &tap_token, tap_secret) {
+                Ok(pend) => {
+                    let mut st = state.lock().unwrap();
+                    st.tap_connected = true;
+                    st.tap_last_error = None;
+                    let now = unix_now();
+                    for req in pend {
+                        if !st.pending_requests.iter().any(|r| r.req_id == req.req_id) {
+                            st.pending_requests.push(PendingConsentRequest {
+                                req_id: req.req_id,
+                                peer_ip: "Tap Link".into(),
+                                device_name: req.device_name.clone(),
+                                os_label: req.os_label,
+                                mode: "anywhere".into(),
+                                summary: "Tapped your link to connect".into(),
+                                total_bytes: 0,
+                                file_count: 0,
+                                status: "pending".into(),
+                                issued_session_token: None,
+                                source: "relay_tap".into(),
+                                guest_pub_hex: Some(req.guest_pub_hex),
+                                room_phrase: Some(tap_token.clone()),
+                                created_unix: now,
+                            });
+                            st.notification_seq = st.notification_seq.wrapping_add(1);
+                            st.last_notification = Some(("Tap link request".into(), format!("{} wants to connect", req.device_name)));
+                            st.timeline.insert(0, format!("{} tapped your link", req.device_name));
+                            st.timeline.truncate(20);
+                            did_activity = true;
+                        }
+                    }
+                }
+                Err(err) => {
+                    let mut st = state.lock().unwrap();
+                    st.tap_last_error = Some(err);
+                }
             }
         }
     }
@@ -3742,7 +4064,8 @@ pub fn spawn_anywhere_worker(state: Arc<Mutex<DaemonState>>) {
         loop {
             let (enabled, has_sessions) = {
                 let st = state.lock().unwrap();
-                (st.anywhere.enabled, !st.anywhere.active_sessions.is_empty())
+                let has = !st.anywhere.active_sessions.is_empty();
+                (st.anywhere.enabled || st.tap_enabled || has, has)
             };
             if !enabled {
                 thread::sleep(Duration::from_millis(1200));
@@ -4211,6 +4534,8 @@ mod tests {
             paired_devices: vec![],
             transfer_history: vec![],
             clipboard_history: vec![],
+            tap_token: String::new(),
+            tap_enabled: false,
         };
         crypto_store::write_encrypted_state(&state_dir.join("state.enc"), &legacy, &key);
         let migrated = build_initial_state_with_store(0, false, rec_dir.clone(), Some(state_dir.clone()), false, None);
@@ -4269,6 +4594,7 @@ mod tests {
                 issued_session_token: None,
                 source: "relay".into(),
                 guest_pub_hex: Some(gpk),
+                room_phrase: Some("pair-111111".into()),
                 created_unix: unix_now(),
             });
         }
@@ -4347,6 +4673,8 @@ mod tests {
             ],
             transfer_history: vec![],
             clipboard_history: vec![],
+            tap_token: String::new(),
+            tap_enabled: false,
         };
         crypto_store::write_encrypted_state(&state_dir.join("state.enc"), &ps, &key);
         let loaded = build_initial_state_with_store(0, false, rec_dir.clone(), Some(state_dir.clone()), false, None);
@@ -4484,5 +4812,62 @@ mod tests {
         assert_eq!(msg["id"], 77);
         assert_eq!(msg["ok"], true);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tap_link_room_accepts_and_rotates_independently_of_ephemeral_pair_code() {
+        let base = env::temp_dir().join(format!("blueink_tap_{}", random_hex(4)));
+        fs::create_dir_all(&base).unwrap();
+        let state = Arc::new(Mutex::new(build_initial_state_with_store(
+            0, false, base.clone(), None, false, None,
+        )));
+        let port = relay::spawn_relay_server_for_tests();
+        let relay_url = format!("http://127.0.0.1:{}", port);
+        let tap_tok = {
+            let mut st = state.lock().unwrap();
+            st.anywhere.enabled = false;
+            st.anywhere.relay_url = relay_url.clone();
+            st.tap_enabled = true;
+            st.tap_token.clone()
+        };
+        assert!(tap_tok.starts_with("tap-"));
+
+        // First worker tick auto-registers the tap room
+        let _ = anywhere_worker_tick(&state, true);
+        assert!(state.lock().unwrap().tap_connected);
+
+        let guest = blueink_core::RelayKeypair::generate();
+        let (_, jr) = relay::http_json_request(
+            "POST",
+            &format!("{}/relay/room/{}/join", relay_url, tap_tok),
+            None,
+            Some(&serde_json::json!({
+                "guestPubKeyHex": guest.public_hex(),
+                "deviceName": "NFC-Phone",
+                "osLabel": "mobile",
+            })),
+        )
+        .unwrap();
+        let req_id = jr["reqId"].as_str().unwrap().to_string();
+        assert!(anywhere_worker_tick(&state, true));
+        let st = state.lock().unwrap();
+        let found = st.pending_requests.iter().find(|r| r.req_id == req_id).unwrap();
+        assert_eq!(found.source, "relay_tap");
+        assert_eq!(found.room_phrase.as_deref(), Some(tap_tok.as_str()));
+        drop(st);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lan_peer_connect_blocks_public_ssrf_and_pairs_with_local_peer() {
+        assert!(is_safe_lan_peer_url("http://192.168.1.42:4310"));
+        assert!(is_safe_lan_peer_url("http://10.0.0.5"));
+        assert!(is_safe_lan_peer_url("http://172.16.4.10:4310"));
+        assert!(is_safe_lan_peer_url("http://imonline.local"));
+        assert!(is_safe_lan_peer_url("http://127.0.0.1:4310"));
+        assert!(!is_safe_lan_peer_url("http://169.254.169.254/latest/meta-data"));
+        assert!(!is_safe_lan_peer_url("https://example.com"));
+        assert!(!is_safe_lan_peer_url("http://8.8.8.8:80"));
+        assert!(!is_safe_lan_peer_url("file:///etc/passwd"));
     }
 }

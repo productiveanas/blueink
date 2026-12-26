@@ -16,8 +16,8 @@
     <img src="https://img.shields.io/badge/Download_Latest-Windows_%C2%B7_macOS_%C2%B7_Linux-2563EB?style=for-the-badge" alt="Download Latest Release" />
   </a>
   &nbsp;
-  <a href="https://github.com/productiveanas/blueink/releases/tag/v1.2.0">
-    <img src="https://img.shields.io/badge/Release-v1.2.0-0F172A?style=for-the-badge" alt="Release v1.2.0" />
+  <a href="https://github.com/productiveanas/blueink/releases/tag/v1.3.0">
+    <img src="https://img.shields.io/badge/Release-v1.3.0-0F172A?style=for-the-badge" alt="Release v1.3.0" />
   </a>
   &nbsp;
   <a href="https://redlineseal.com/blueink">
@@ -33,12 +33,12 @@ Grab the latest build directly from **[BlueInk Releases](https://github.com/prod
 
 | Platform | Download | Notes |
 | :--- | :--- | :--- |
-| **Windows 10 / 11 (x64)** | `BlueInk_1.2.0_x64-setup.exe` or `.msi` | Signed in-app auto-updates, System Tray mode, native notifications, and Wi-Fi firewall setup. |
-| **macOS 14+ (Apple Silicon)** | `BlueInk_1.2.0_aarch64.dmg` | Drag **BlueInk** into **Applications**. Includes signed automatic updates. |
-| **Linux (x64)** | `BlueInk_1.2.0_amd64.AppImage` or `.deb` | Run directly or install via `.deb`. |
+| **Windows 10 / 11 (x64)** | `BlueInk_1.3.0_x64-setup.exe` or `.msi` | Signed in-app auto-updates, System Tray mode, native notifications, and Wi-Fi firewall setup. |
+| **macOS 14+ (Apple Silicon)** | `BlueInk_1.3.0_aarch64.dmg` | Drag **BlueInk** into **Applications**. Includes signed automatic updates. |
+| **Linux (x64)** | `BlueInk_1.3.0_amd64.AppImage` or `.deb` | Run directly or install via `.deb`. |
 | **Phone / Tablet / Any Browser** | No install required | Open **[redlineseal.com/blueink](https://redlineseal.com/blueink)** (or choose **Add to Home Screen** on mobile). |
 
-*Already running `v1.1.0`? Open **Settings → Check for Updates → Update & Restart** to upgrade inside the app.*
+*Already running `v1.1.0` or `v1.2.0`? Open **Settings → Check → Update & Restart** to upgrade inside the app.*
 
 ---
 
@@ -54,6 +54,9 @@ Grab the latest build directly from **[BlueInk Releases](https://github.com/prod
 
 ## What It Does
 
+- **Nearby on this Wi-Fi (PC ↔ PC):** Other computers running BlueInk on the same Wi-Fi show up automatically — click **Connect**, then **Accept**.
+- **Near-Field Sound Pairing:** Bring a phone near your PC (or another phone), tap **Broadcast Nearby Sound** on one and **Detect Nearby** on the other to pair via a 1-second CRC-checked near-silent tone (or **Soft Chime** fallback). Works even on separate Wi-Fi / 4G networks.
+- **NFC Sticker Tap Link (Optional):** Turn on **NFC Sticker / Tap Link** in **Settings**, write the link to a cheap NTAG213 sticker on your laptop, and tap any modern iPhone or Android to open BlueInk and request approval instantly. Rotate the link anytime.
 - **One persistent identity per device:** Refreshing or reconnecting updates your existing device card cleanly — never creating duplicates — and remembers your custom device name and permissions.
 - **Dedicated PC Clipboard workspace:** Paste, send, browse synced clipboard history, open shared links, and toggle clipboard sync per device in one click.
 - **Private by default:** Zero personal folders are exposed when you pair. Incoming files save neatly to `~/BlueInk Received`. Guests can never delete your files.

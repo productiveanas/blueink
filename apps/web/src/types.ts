@@ -102,6 +102,28 @@ export interface ClipboardEntry {
   created_unix: number;
 }
 
+export interface DiscoveredPeer {
+  device_name: string;
+  fingerprint: string;
+  public_key_hex: string;
+  lan_url: string;
+  mdns_url?: string;
+  local_phrase?: string;
+  os_label: string;
+  tls: boolean;
+  port: number;
+  version: string;
+  last_seen_unix: number;
+}
+
+export interface TapLinkInfo {
+  enabled: boolean;
+  connected: boolean;
+  token: string;
+  url: string;
+  lastError?: string | null;
+}
+
 export interface DaemonStatus {
   ok: boolean;
   paired: boolean;
@@ -126,6 +148,7 @@ export interface DaemonStatus {
   pendingOfferCounts?: Record<string, number>;
   transfers: TransferRecord[];
   receivedDir: string | null;
+  peers?: DiscoveredPeer[];
   spaces: SharedSpace[];
   activeSpaceId: string;
   activeSpacePermission: SpacePermission;
@@ -135,6 +158,7 @@ export interface DaemonStatus {
   clipboardSeq?: number;
   clipboardHistory?: ClipboardEntry[];
   anywhere: AnywhereStatus | null;
+  tapLink?: TapLinkInfo | null;
   firewall: FirewallStatus | null;
   webdavUrl: string;
   timeline: string[];

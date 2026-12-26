@@ -8,6 +8,7 @@ import type {
   SharedSpace,
   ShareLinkItem,
   SpacePermission,
+  TapLinkInfo,
   UpdateInfo,
 } from './types';
 
@@ -234,6 +235,24 @@ export const api = {
     reqJson<{ ok: boolean }>('/api/clipboard', { method: 'DELETE' }),
   clearTransfers: () =>
     reqJson<{ ok: boolean }>('/api/transfers', { method: 'DELETE' }),
+  setTapLink: (enabled: boolean) =>
+    reqJson<{ ok: boolean; tapLink: TapLinkInfo }>('/api/tap-link', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    }),
+  rotateTapLink: () =>
+    reqJson<{ ok: boolean; tapLink: TapLinkInfo }>('/api/tap-link/rotate', {
+      method: 'POST',
+    }),
+  connectLanPeer: (lanUrl: string) =>
+    reqJson<{ ok: boolean; reqId?: string; lanUrl?: string; error?: string }>('/api/peers/connect', {
+      method: 'POST',
+      body: JSON.stringify({ lanUrl }),
+    }),
+  pollLanPeer: (lanUrl: string, reqId: string) =>
+    reqJson<{ ok: boolean; status: string; lanUrl?: string }>(
+      `/api/peers/poll?lanUrl=${encodeURIComponent(lanUrl)}&reqId=${encodeURIComponent(reqId)}`
+    ),
   getManifest: (space: string, relPath: string) =>
     reqJson<{ root_blake3_hex?: string; total_bytes?: number; blake3?: string; file_blake3?: string }>(
       `/api/manifest?space=${encodeURIComponent(space)}&path=${encodeURIComponent(relPath)}`

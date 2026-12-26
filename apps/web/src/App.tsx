@@ -9,6 +9,7 @@ import {
   Menu,
   Moon,
   Plus,
+  Radio,
   RefreshCw,
   Send,
   Settings,
@@ -16,6 +17,7 @@ import {
   ShieldCheck,
   Smartphone,
   Sun,
+  Volume2,
 } from 'lucide-react';
 import {
   api,
@@ -32,6 +34,7 @@ import {
 import type {
   ActiveTab,
   DaemonStatus,
+  DiscoveredPeer,
   NetworkAdapter,
   PairedDevice,
   PendingConsentRequest,
@@ -39,6 +42,11 @@ import type {
   TransferBatch,
   UpdateInfo,
 } from './types';
+import {
+  startAcousticBroadcast,
+  type AcousticBand,
+  type AcousticBroadcaster,
+} from './utils/acousticPair';
 import { BlueInkLogo } from './components/BlueInkLogo';
 import { NativeDialog } from './components/NativeDialog';
 import { ModernSelect } from './components/ModernSelect';
@@ -84,6 +92,11 @@ export default function App() {
   const [pairSession, setPairSession] = useState<{ code: string; connectUrl: string; lanUrl: string; connected: boolean; lastError?: string | null } | null>(null);
   const [pairBusy, setPairBusy] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [copiedTap, setCopiedTap] = useState(false);
+  const [connectingPeerFp, setConnectingPeerFp] = useState<string | null>(null);
+  const [soundBand, setSoundBand] = useState<AcousticBand>('ultrasonic');
+  const [soundBroadcasting, setSoundBroadcasting] = useState(false);
+  const broadcasterRef = useRef<AcousticBroadcaster | null>(null);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [autostartOn, setAutostartOn] = useState(false);
@@ -307,10 +320,70 @@ export default function App() {
     }
   };
 
+  const stopSoundBroadcast = useCallback(() => {
+    broadcasterRef.current?.stop();
+    broadcasterRef.current = null;
+    setSoundBroadcasting(false);
+  }, []);
+
+  useEffect(() => {
+    if (!pairOpen || pairMode !== 'anywhere') {
+      stopSoundBroadcast();
+    }
+  }, [pairOpen, pairMode, stopSoundBroadcast]);
+
+  useEffect(() => () => stopSoundBroadcast(), [stopSoundBroadcast]);
+
+  const handleToggleSoundBroadcast = (bandOverride?: AcousticBand) => {
+    const targetBand = bandOverride || soundBand;
+    if (bandOverride) setSoundBand(bandOverride);
+    if (!pairSession?.code) return;
+    if (soundBroadcasting && !bandOverride) {
+      stopSoundBroadcast();
+      return;
+    }
+    try {
+      stopSoundBroadcast();
+      broadcasterRef.current = startAcousticBroadcast(pairSession.code, targetBand);
+      setSoundBroadcasting(true);
+      showToast(targetBand === 'ultrasonic' ? 'Broadcasting near-silent tone' : 'Broadcasting Soft Chime');
+    } catch {
+      showToast('Audio broadcast unavailable on this device');
+    }
+  };
+
+  const handleConnectLanPeer = async (peer: DiscoveredPeer) => {
+    setConnectingPeerFp(peer.fingerprint);
+    const res = await api.connectLanPeer(peer.lan_url);
+    if (!res.data.ok || !res.data.reqId) {
+      setConnectingPeerFp(null);
+      showToast(res.data.error || `Could not reach ${peer.device_name}`);
+      return;
+    }
+    showToast(`Waiting for ${peer.device_name} to accept…`);
+    const reqId = res.data.reqId;
+    let attempts = 0;
+    const poll = setInterval(async () => {
+      attempts += 1;
+      const pr = await api.pollLanPeer(peer.lan_url, reqId);
+      if (pr.data.status === 'accepted') {
+        clearInterval(poll);
+        setConnectingPeerFp(null);
+        showToast(`Accepted by ${peer.device_name}`);
+        window.open(peer.lan_url, '_blank', 'noopener,noreferrer');
+      } else if (pr.data.status === 'declined' || pr.data.status === 'expired' || attempts >= 40) {
+        clearInterval(poll);
+        setConnectingPeerFp(null);
+        showToast(pr.data.status === 'declined' ? `${peer.device_name} declined` : 'Connection request timed out');
+      }
+    }, 1500);
+  };
+
   const handleRespondConsent = async (req: PendingConsentRequest, accept: boolean) => {
     const r = await api.respondConsent(req.reqId, accept);
     setPendingConsent((prev) => prev.filter((x) => x.reqId !== req.reqId));
     if (accept && r.data.ok) {
+      stopSoundBroadcast();
       setPairOpen(false);
       setTab('devices');
       await refreshStatus();
@@ -522,10 +595,13 @@ export default function App() {
           {tab === 'devices' && (
             <DevicesView
               devices={status.devices}
+              peers={status.peers}
+              connectingPeerFp={connectingPeerFp}
               spaces={status.spaces}
               pendingOfferCounts={status.pendingOfferCounts}
               isHostPc={status.isHostPc}
               onPairDevice={() => handleOpenPair(pairMode)}
+              onConnectPeer={handleConnectLanPeer}
               onSendFiles={handleSendFiles}
               onOpenPermissions={(d) => { setRenameDraft(d.name); setPermDevice(d); }}
               onOpenClipboard={async (d) => {
@@ -675,6 +751,46 @@ export default function App() {
                   <button type="button" className="btn" onClick={() => handleOpenPair('anywhere')}>
                     <RefreshCw size={14} /> New Code
                   </button>
+                </div>
+
+                <div className={`sound-pair-panel ${soundBroadcasting ? 'active' : ''}`}>
+                  <div className="sound-band-row">
+                    <button
+                      type="button"
+                      className={`btn sm ${soundBroadcasting ? 'primary' : ''}`}
+                      style={{ flex: 1 }}
+                      onClick={() => handleToggleSoundBroadcast()}
+                    >
+                      {soundBroadcasting ? <Volume2 size={14} /> : <Radio size={14} />}
+                      {soundBroadcasting ? 'Stop Nearby Sound' : 'Broadcast Nearby Sound'}
+                    </button>
+                  </div>
+                  <div className="segmented-pair" role="radiogroup" aria-label="Nearby sound mode">
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={soundBand === 'ultrasonic'}
+                      className={soundBand === 'ultrasonic' ? 'active' : ''}
+                      onClick={() => {
+                        setSoundBand('ultrasonic');
+                        if (soundBroadcasting) handleToggleSoundBroadcast('ultrasonic');
+                      }}
+                    >
+                      Near-Silent
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={soundBand === 'audible'}
+                      className={soundBand === 'audible' ? 'active' : ''}
+                      onClick={() => {
+                        setSoundBand('audible');
+                        if (soundBroadcasting) handleToggleSoundBroadcast('audible');
+                      }}
+                    >
+                      Soft Chime
+                    </button>
+                  </div>
                 </div>
 
                 <div className="pair-status-row">
@@ -935,6 +1051,66 @@ export default function App() {
             >
               <ShieldCheck size={15} /> {status.firewall.status === 'allowed' ? 'Re-verify Windows Firewall' : 'Allow in Windows Firewall'}
             </button>
+          )}
+
+          {status.tapLink && (
+            <div className="tap-link-card">
+              <div className="perm-row" style={{ padding: 0, border: 'none', background: 'transparent' }}>
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: '0.88rem' }}>NFC Sticker / Tap Link</div>
+                  <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                    Write to a sticker on your laptop. Tapping any phone asks you to Accept here.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  className="toggle-switch"
+                  aria-checked={status.tapLink.enabled}
+                  aria-label="Enable NFC Sticker Tap Link"
+                  onClick={async () => {
+                    const r = await api.setTapLink(!status.tapLink?.enabled);
+                    if (r.data.ok) {
+                      refreshStatus();
+                      showToast(r.data.tapLink.enabled ? 'Tap Link enabled' : 'Tap Link disabled');
+                    }
+                  }}
+                />
+              </div>
+              {status.tapLink.enabled && (
+                <>
+                  <div className="tap-link-url">{status.tapLink.url}</div>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      style={{ flex: 1 }}
+                      onClick={() => {
+                        navigator.clipboard?.writeText(status.tapLink?.url || '').catch(() => {});
+                        setCopiedTap(true);
+                        setTimeout(() => setCopiedTap(false), 1500);
+                        showToast('Tap link copied');
+                      }}
+                    >
+                      {copiedTap ? <Check size={13} /> : <Copy size={13} />} {copiedTap ? 'Copied' : 'Copy Link'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={async () => {
+                        const r = await api.rotateTapLink();
+                        if (r.data.ok) {
+                          refreshStatus();
+                          showToast('New Tap Link created');
+                        }
+                      }}
+                    >
+                      <RefreshCw size={13} /> Rotate
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
           )}
 
           {isTauriDesktop() && (

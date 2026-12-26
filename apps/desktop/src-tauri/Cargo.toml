@@ -2,7 +2,7 @@
 
 [package]
 name = "blueink-desktop"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 license = "MIT"
 description = "BlueInk native desktop application powered by Tauri v2 and the BlueInk local-first Rust engine."

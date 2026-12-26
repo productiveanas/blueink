@@ -28,6 +28,7 @@ jobs:
 
   desktop-installers:
     needs: build-web
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -48,6 +49,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop/src-tauri -> target"
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -63,6 +67,7 @@ jobs:
 
   cli-and-relay:
     needs: build-web
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -84,6 +89,7 @@ jobs:
           name: blueink-web-dist
           path: apps/web/dist
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Install Linux TLS headers
         if: matrix.os == 'ubuntu-latest'
         run: |
@@ -101,20 +107,27 @@ jobs:
 
   publish-cli:
     needs: [cli-and-relay, desktop-installers]
-    if: always() && needs.cli-and-relay.result == 'success'
+    if: always() && (needs.desktop-installers.result == 'success' || needs.cli-and-relay.result == 'success' || needs.cli-and-relay.result == 'failure' || needs.cli-and-relay.result == 'cancelled')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: blueink-cli-*
           merge-multiple: true
       - run: |
+          set -e
+          if ! ls dist/blueink-* >/dev/null 2>&1; then
+            echo "No CLI artifacts available to publish."
+            exit 0
+          fi
           cd dist
           sha256sum blueink-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
+        if: hashFiles('dist/blueink-*') != ''
         with:
           files: |
             dist/blueink-*
             dist/SHA256SUMS.txt
-          generate_release_notes: true
+          generate_release_notes: false
