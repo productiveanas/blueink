@@ -7,14 +7,14 @@ class Blueink < Formula
   on_macos do
     on_arm do
       url "https://github.com/productiveanas/blueink/releases/download/v2.1.3/blueink-cli-macos-arm64"
-      sha256 "32531a3116a22d6ad4d52edfa5ae933679561877da494a55a339f0cec7458a35"
+      sha256 "70965fbfbbb78056cbacaf5f6ce415f93ff9e41f560a12b1994520dd2991effd"
     end
   end
 
   on_linux do
     on_intel do
       url "https://github.com/productiveanas/blueink/releases/download/v2.1.3/blueink-cli-linux-x64"
-      sha256 "e6b06dc266e21964cffd80adfe6778f7f6b2cfbe92f5248dd0fa403fe4e98914"
+      sha256 "efd3726e5be9590582ea320217e1fcf61b23814cfebd7832adc2e59b1c5be32e"
     end
   end
 
