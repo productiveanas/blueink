@@ -153,6 +153,8 @@ export interface DiscoveredPeer {
   tls: boolean;
   port: number;
   version: string;
+  relay_code?: string | null;
+  fallback_lan_url?: string | null;
   last_seen_unix: number;
 }
 

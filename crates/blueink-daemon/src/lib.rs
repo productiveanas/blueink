@@ -1610,6 +1610,7 @@ fn build_initial_state_with_store(
         lan_url,
         local_phrase: local_phrase.clone(),
         paused: false,
+        relay_code: None,
     }));
 
     let cached_firewall = check_windows_firewall(port);
@@ -2635,12 +2636,18 @@ fn handle_client<S: Read + Write>(
                     st.anywhere.host_secret = Some(secret);
                     st.anywhere.connected = true;
                     st.anywhere.last_error = None;
+                    if let Ok(mut d) = st.discovery_dyn.lock() {
+                        d.relay_code = Some(pin.clone());
+                    }
                     (true, serde_json::Value::Null)
                 }
                 Err(err) => {
                     st.anywhere.host_secret = None;
                     st.anywhere.connected = false;
                     st.anywhere.last_error = Some(err.clone());
+                    if let Ok(mut d) = st.discovery_dyn.lock() {
+                        d.relay_code = None;
+                    }
                     (false, serde_json::Value::String(err))
                 }
             };

@@ -296,14 +296,47 @@ pub fn parse_netsh_rule_allows_public(output: &str) -> bool {
     has_allow && covers_public
 }
 
-/// Checks whether Windows Defender Firewall has an inbound allow rule covering
-/// both Private and Public Wi-Fi/hotspot networks for BlueInk ports.
+/// Parses `netsh advfirewall firewall show rule name="..." verbose` output confirming
+/// an inbound Allow rule covering Public/Any networks AND matching the active executable path.
+pub fn parse_netsh_program_rule_allows_exe(output: &str, exe_path: &str) -> bool {
+    let exe_norm = exe_path.trim().replace('/', "\\").to_ascii_lowercase();
+    let mut current_allow = false;
+    let mut current_public = false;
+    let mut current_match = false;
+    let mut saw_rule = false;
+
+    let flush = |allow: bool, pub_ok: bool, match_exe: bool| allow && pub_ok && match_exe;
+    for line in output.lines() {
+        let lower = line.trim().to_ascii_lowercase();
+        if lower.starts_with("rule name:") {
+            if saw_rule && flush(current_allow, current_public, current_match) {
+                return true;
+            }
+            saw_rule = true;
+            current_allow = false;
+            current_public = false;
+            current_match = false;
+        } else if let Some(val) = lower.strip_prefix("action:") {
+            current_allow = val.trim().contains("allow");
+        } else if let Some(val) = lower.strip_prefix("profiles:") {
+            let v = val.trim();
+            current_public = v.contains("public") || v.contains("any");
+        } else if let Some(val) = lower.strip_prefix("program:") {
+            let prog = val.trim().replace('/', "\\");
+            current_match = !exe_norm.is_empty() && prog == exe_norm;
+        }
+    }
+    saw_rule && flush(current_allow, current_public, current_match)
+}
+
+/// Checks whether Windows Defender Firewall has inbound allow rules covering
+/// both Private and Public Wi-Fi/hotspot networks for BlueInk ports AND the active executable.
 pub fn check_windows_firewall(_port: u16) -> FirewallStatus {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         use std::process::Command;
-        let out = Command::new("netsh")
+        let ports_out = Command::new("netsh")
             .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "advfirewall",
@@ -313,31 +346,38 @@ pub fn check_windows_firewall(_port: u16) -> FirewallStatus {
                 &format!("name={} Ports", FIREWALL_RULE_NAME),
             ])
             .output();
-        match out {
-            Ok(res) if res.status.success() => {
-                let txt = String::from_utf8_lossy(&res.stdout);
-                if parse_netsh_rule_allows_public(&txt) {
-                    FirewallStatus {
-                        platform: "windows".into(),
-                        status: "allowed".into(),
-                        rule_name: FIREWALL_RULE_NAME.into(),
-                        message: "Windows Firewall allows BlueInk on Private & Public Wi-Fi networks.".into(),
-                    }
-                } else {
-                    FirewallStatus {
-                        platform: "windows".into(),
-                        status: "missing".into(),
-                        rule_name: FIREWALL_RULE_NAME.into(),
-                        message: "Allow BlueInk in Windows Firewall so phones & laptops on this Wi-Fi can connect.".into(),
-                    }
-                }
+        let ports_ok = matches!(ports_out, Ok(ref res) if res.status.success() && parse_netsh_rule_allows_public(&String::from_utf8_lossy(&res.stdout)));
+
+        let exe_path = std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let prog_out = Command::new("netsh")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "advfirewall",
+                "firewall",
+                "show",
+                "rule",
+                &format!("name={}", FIREWALL_RULE_NAME),
+                "verbose",
+            ])
+            .output();
+        let prog_ok = matches!(prog_out, Ok(ref res) if res.status.success() && parse_netsh_program_rule_allows_exe(&String::from_utf8_lossy(&res.stdout), &exe_path));
+
+        if ports_ok && prog_ok {
+            FirewallStatus {
+                platform: "windows".into(),
+                status: "allowed".into(),
+                rule_name: FIREWALL_RULE_NAME.into(),
+                message: "Windows Firewall allows BlueInk on Private & Public Wi-Fi networks.".into(),
             }
-            _ => FirewallStatus {
+        } else {
+            FirewallStatus {
                 platform: "windows".into(),
                 status: "missing".into(),
                 rule_name: FIREWALL_RULE_NAME.into(),
                 message: "Allow BlueInk in Windows Firewall so phones & laptops on this Wi-Fi can connect.".into(),
-            },
+            }
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -351,9 +391,10 @@ pub fn check_windows_firewall(_port: u16) -> FirewallStatus {
     }
 }
 
-/// Triggers a SINGLE elevated Windows UAC prompt to add inbound allow rules (`profile=any`)
-/// covering Private, Domain, and Public Wi-Fi/hotspots for BlueInk HTTP (80 / 4310 / bound port),
-/// UDP discovery (4311), and mDNS (5353).
+/// Triggers a SINGLE elevated Windows UAC prompt to:
+/// 1. Delete ALL existing rules (including Windows' auto-created Block rules!) for the active executable path.
+/// 2. Add inbound allow rules (`profile=any`) covering Private, Domain, and Public Wi-Fi/hotspots
+///    for the active executable, HTTP (80 / 4310 / bound port), UDP discovery (4311), and mDNS (5353).
 pub fn request_windows_firewall_allow(port: u16) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
@@ -363,7 +404,8 @@ pub fn request_windows_firewall_allow(port: u16) -> Result<String, String> {
             .map_err(|e| format!("Failed to locate executable: {}", e))?;
         let exe_s = exe.to_string_lossy().replace('\'', "''");
         let cmd_script = format!(
-            "netsh advfirewall firewall delete rule name=\"{rn}\" & \
+            "netsh advfirewall firewall delete rule name=all program=\"{exe}\" & \
+             netsh advfirewall firewall delete rule name=\"{rn}\" & \
              netsh advfirewall firewall delete rule name=\"{rn} Ports\" & \
              netsh advfirewall firewall delete rule name=\"{rn} Discovery\" & \
              netsh advfirewall firewall add rule name=\"{rn}\" dir=in action=allow profile=any program=\"{exe}\" enable=yes && \
@@ -436,6 +478,15 @@ mod tests {
         assert!(!parse_netsh_rule_allows_public(priv_only));
         assert!(parse_netsh_rule_allows_public(with_pub));
         assert!(parse_netsh_rule_allows_public(with_any));
+    }
+
+    #[test]
+    fn parse_netsh_program_rule_validates_exact_exe_and_public_profile() {
+        let out = "Rule Name: BlueInk Local Sharing\nEnabled: Yes\nDirection: In\nProfiles: Domain,Private,Public\nProgram: C:\\Program Files\\BlueInk\\blueink-desktop.exe\nAction: Allow\n";
+        assert!(parse_netsh_program_rule_allows_exe(out, r"C:\Program Files\BlueInk\blueink-desktop.exe"));
+        assert!(!parse_netsh_program_rule_allows_exe(out, r"C:\Users\Demo\Desktop\blueink-desktop.exe"));
+        let blocked = out.replace("Action: Allow", "Action: Block");
+        assert!(!parse_netsh_program_rule_allows_exe(&blocked, r"C:\Program Files\BlueInk\blueink-desktop.exe"));
     }
 
     #[test]

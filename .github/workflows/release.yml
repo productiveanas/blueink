@@ -170,7 +170,7 @@ jobs:
           cd dist
           sha256sum blueink-* BlueInk_* 2>/dev/null > SHA256SUMS.txt || sha256sum * > SHA256SUMS.txt
           # Also hash desktop installers uploaded by tauri-action onto the release
-          gh release download "${{ github.ref_name }}" --dir /tmp/rel-assets --pattern '*.exe' --pattern '*.msi' --pattern '*.dmg' --pattern '*.AppImage' --pattern '*.deb' 2>/dev/null || true
+          gh release download "${{ github.ref_name }}" --repo "${{ github.repository }}" --dir /tmp/rel-assets --pattern '*.exe' --pattern '*.msi' --pattern '*.dmg' --pattern '*.AppImage' --pattern '*.deb' 2>/dev/null || true
           if ls /tmp/rel-assets/* >/dev/null 2>&1; then
             (cd /tmp/rel-assets && sha256sum *) >> SHA256SUMS.txt
           fi

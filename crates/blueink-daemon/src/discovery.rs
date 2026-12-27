@@ -27,6 +27,8 @@ pub struct LanBeacon {
     pub port: u16,
     pub version: String,
     pub timestamp_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_code: Option<String>,
     pub sig_hex: String,
 }
 
@@ -49,6 +51,10 @@ pub struct DiscoveredPeer {
     pub tls: bool,
     pub port: u16,
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_lan_url: Option<String>,
     pub last_seen_unix: u64,
 }
 
@@ -64,7 +70,7 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
 }
 
 fn canonical_payload(b: &LanBeacon) -> String {
-    format!(
+    let mut base = format!(
         "BLUEINK-BEACON-V2|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         b.device_name,
         b.fingerprint,
@@ -76,7 +82,39 @@ fn canonical_payload(b: &LanBeacon) -> String {
         b.port,
         b.version,
         b.timestamp_unix
-    )
+    );
+    if let Some(ref rc) = b.relay_code {
+        if !rc.is_empty() {
+            base.push('|');
+            base.push_str(rc);
+        }
+    }
+    base
+}
+
+fn is_rfc1918_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
+}
+
+/// Prefers the real UDP sender IPv4 when it is a private LAN address so stale/virtual
+/// interface IPs advertised inside beacons never cause direct-Wi-Fi connection timeouts.
+pub fn resolve_reachable_lan_url(src_ip: std::net::IpAddr, beacon: &LanBeacon) -> (String, Option<String>) {
+    let scheme = if beacon.tls { "https" } else { "http" };
+    if let std::net::IpAddr::V4(v4) = src_ip {
+        if is_rfc1918_ipv4(v4) {
+            let derived = format_origin(scheme, &v4.to_string(), beacon.port);
+            let fallback = if !beacon.lan_url.is_empty()
+                && beacon.lan_url.trim_end_matches('/') != derived.trim_end_matches('/')
+            {
+                Some(beacon.lan_url.clone())
+            } else {
+                None
+            };
+            return (derived, fallback);
+        }
+    }
+    (beacon.lan_url.clone(), None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -91,6 +129,22 @@ pub fn sign_beacon(
     version: &str,
     now_unix: u64,
 ) -> LanBeacon {
+    sign_beacon_with_relay(identity, lan_url, mdns_url, local_phrase, os_label, tls, port, version, now_unix, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sign_beacon_with_relay(
+    identity: &DeviceIdentity,
+    lan_url: &str,
+    mdns_url: &str,
+    local_phrase: &str,
+    os_label: &str,
+    tls: bool,
+    port: u16,
+    version: &str,
+    now_unix: u64,
+    relay_code: Option<String>,
+) -> LanBeacon {
     let mut beacon = LanBeacon {
         device_name: identity.device_name.clone(),
         fingerprint: identity.fingerprint(),
@@ -103,6 +157,7 @@ pub fn sign_beacon(
         port,
         version: version.to_string(),
         timestamp_unix: now_unix,
+        relay_code: relay_code.filter(|s| !s.is_empty()),
         sig_hex: String::new(),
     };
     let msg = canonical_payload(&beacon);
@@ -127,6 +182,7 @@ pub struct DiscoveryDynamicState {
     pub lan_url: String,
     pub local_phrase: String,
     pub paused: bool,
+    pub relay_code: Option<String>,
 }
 
 #[derive(Clone)]
@@ -157,7 +213,7 @@ pub fn spawn_lan_discovery(
         let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
         let mut buf = [0u8; 4096];
         loop {
-            if let Ok((n, _)) = sock.recv_from(&mut buf) {
+            if let Ok((n, src_addr)) = sock.recv_from(&mut buf) {
                 let now = unix_now();
                 if let Ok(beacon) = serde_json::from_slice::<LanBeacon>(&buf[..n]) {
                     if beacon.fingerprint != own_fp && verify_beacon(&beacon, now) {
@@ -169,6 +225,8 @@ pub fn spawn_lan_discovery(
                         } else {
                             beacon.lan_url.clone()
                         };
+                        let (reachable_lan_url, fallback_lan_url) =
+                            resolve_reachable_lan_url(src_addr.ip(), &beacon);
                         let mut map = recv_peers.lock().unwrap();
                         prune_expired_peers(&mut map, now);
                         map.insert(
@@ -177,13 +235,15 @@ pub fn spawn_lan_discovery(
                                 device_name: beacon.device_name,
                                 fingerprint: beacon.fingerprint,
                                 public_key_hex: beacon.public_key_hex,
-                                lan_url: beacon.lan_url,
+                                lan_url: reachable_lan_url,
                                 mdns_url,
                                 local_phrase: beacon.local_phrase,
                                 os_label: beacon.os_label,
                                 tls: beacon.tls,
                                 port: beacon.port,
                                 version: beacon.version,
+                                relay_code: beacon.relay_code,
+                                fallback_lan_url,
                                 last_seen_unix: now,
                             },
                         );
@@ -200,14 +260,14 @@ pub fn spawn_lan_discovery(
         };
         let _ = sock.set_broadcast(true);
         loop {
-            let (lan_url, phrase, paused) = {
+            let (lan_url, phrase, paused, relay_code) = {
                 let d = cfg.dynamic.lock().unwrap();
-                (d.lan_url.clone(), d.local_phrase.clone(), d.paused)
+                (d.lan_url.clone(), d.local_phrase.clone(), d.paused, d.relay_code.clone())
             };
             if !paused {
                 let scheme = if cfg.tls { "https" } else { "http" };
                 let mdns_url = format_origin(scheme, &format!("{}.local", phrase), cfg.port);
-                let beacon = sign_beacon(
+                let beacon = sign_beacon_with_relay(
                     &cfg.identity,
                     &lan_url,
                     &mdns_url,
@@ -217,6 +277,7 @@ pub fn spawn_lan_discovery(
                     cfg.port,
                     &cfg.version,
                     unix_now(),
+                    relay_code,
                 );
                 if let Ok(payload) = serde_json::to_vec(&beacon) {
                     for bcast_ip in physical_broadcast_addrs() {
@@ -228,4 +289,51 @@ pub fn spawn_lan_discovery(
             thread::sleep(Duration::from_secs(BROADCAST_INTERVAL_SECS));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn v212_beacon_without_relay_code_verifies_and_deserializes() {
+        let id = DeviceIdentity::generate("Desk-PC");
+        let b = sign_beacon(&id, "http://192.168.1.25:4310/", "http://imonline.local:4310/", "imonline", "windows", false, 4310, "2.1.2", 1_700_000_000);
+        assert!(b.relay_code.is_none());
+        let json = serde_json::to_string(&b).unwrap();
+        assert!(!json.contains("relay_code"));
+        let decoded: LanBeacon = serde_json::from_str(&json).unwrap();
+        assert!(decoded.relay_code.is_none());
+        assert!(verify_beacon(&decoded, 1_700_000_010));
+    }
+
+    #[test]
+    fn beacon_with_relay_code_signs_and_verifies_and_detects_tamper() {
+        let id = DeviceIdentity::generate("Desk-PC");
+        let mut b = sign_beacon_with_relay(
+            &id,
+            "http://192.168.1.25:4310/",
+            "http://imonline.local:4310/",
+            "imonline",
+            "windows",
+            false,
+            4310,
+            "2.1.3",
+            1_700_000_000,
+            Some("482910".into()),
+        );
+        assert!(verify_beacon(&b, 1_700_000_005));
+        b.relay_code = Some("999999".into());
+        assert!(!verify_beacon(&b, 1_700_000_005));
+    }
+
+    #[test]
+    fn resolve_reachable_lan_url_prefers_real_udp_sender_ipv4() {
+        let id = DeviceIdentity::generate("Desk-PC");
+        let b = sign_beacon(&id, "http://192.168.56.1:4310/", "http://imonline.local:4310/", "imonline", "windows", false, 4310, "2.1.3", 1_700_000_000);
+        let (primary, fallback) = resolve_reachable_lan_url(IpAddr::V4(Ipv4Addr::new(10, 191, 10, 150)), &b);
+        assert_eq!(primary, "http://10.191.10.150:4310/");
+        assert_eq!(fallback.as_deref(), Some("http://192.168.56.1:4310/"));
+    }
 }

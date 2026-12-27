@@ -34,10 +34,13 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.concurrent.thread
 
@@ -82,6 +85,8 @@ class MainActivity : TauriActivity() {
     private var pendingWebPermRequest: PermissionRequest? = null
     private var pendingApkFile: File? = null
     private val pendingShared = CopyOnWriteArrayList<JSONObject>()
+    private class DownloadStreamState(val file: File, val raf: RandomAccessFile, val fileName: String, val mime: String)
+    private val activeDownloadStreams = ConcurrentHashMap<String, DownloadStreamState>()
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -580,9 +585,9 @@ class MainActivity : TauriActivity() {
 
         @JavascriptInterface
         fun getAppVersion(): String = try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.0.1"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.1.3"
         } catch (_: Throwable) {
-            "2.0.1"
+            "2.1.3"
         }
 
         @JavascriptInterface
@@ -642,6 +647,197 @@ class MainActivity : TauriActivity() {
             } catch (_: Throwable) {
                 ""
             }
+        }
+
+        // v2.1.3 Zero-OOM Streaming LAN Download -> Public Downloads/BlueInk (~256 KB constant RAM)
+        @JavascriptInterface
+        fun downloadLanUrlToDownloads(
+            txId: String,
+            localProxyUrl: String,
+            fileName: String,
+            mime: String,
+            expectedBytes: Long
+        ) {
+            if (!localProxyUrl.startsWith("http://127.0.0.1:")) {
+                notifyWeb("blueink-android-dl-done", JSONObject().apply {
+                    put("txId", txId)
+                    put("ok", false)
+                    put("fileName", fileName)
+                    put("mime", mime)
+                    put("error", "Invalid local proxy URL")
+                })
+                return
+            }
+            thread {
+                val safeMime = mime.ifBlank { "application/octet-stream" }
+                val cleanName = fileName.replace(Regex("[^A-Za-z0-9._() -]"), "_").ifBlank { "file.bin" }
+                val startedMs = System.currentTimeMillis()
+                var lastEmit = 0L
+                var done = 0L
+                var tmpFile: File? = null
+                try {
+                    startServiceAction(BlueInkTransferService.ACTION_START, "Receiving $cleanName", "Direct Wi-Fi", 0)
+                    val conn = (URL(localProxyUrl).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 8000
+                        readTimeout = 60000
+                    }
+                    val code = conn.responseCode
+                    if (code !in 200..299) {
+                        conn.disconnect()
+                        throw IllegalStateException("Download failed (HTTP $code)")
+                    }
+                    val total = if (conn.contentLengthLong > 0L) conn.contentLengthLong else expectedBytes.coerceAtLeast(0L)
+                    val buf = ByteArray(256 * 1024)
+                    val savedUri: String = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val values = ContentValues().apply {
+                            put(MediaStore.Downloads.DISPLAY_NAME, cleanName)
+                            put(MediaStore.Downloads.MIME_TYPE, safeMime)
+                            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/BlueInk")
+                            put(MediaStore.Downloads.IS_PENDING, 1)
+                        }
+                        val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                            ?: throw IllegalStateException("Could not create file in Downloads/BlueInk")
+                        try {
+                            conn.inputStream.use { inp ->
+                                contentResolver.openOutputStream(uri)?.use { out ->
+                                    while (true) {
+                                        val n = inp.read(buf)
+                                        if (n <= 0) break
+                                        out.write(buf, 0, n)
+                                        done += n
+                                        val now = System.currentTimeMillis()
+                                        if (now - lastEmit >= 200L) {
+                                            lastEmit = now
+                                            val bps = (done * 1000.0) / (now - startedMs).coerceAtLeast(100L)
+                                            val pct = if (total > 0L) ((done * 100) / total).toInt().coerceIn(0, 100) else 0
+                                            startServiceAction(BlueInkTransferService.ACTION_UPDATE, "Receiving $cleanName", "$pct%", pct)
+                                            notifyWeb("blueink-android-dl-progress", JSONObject().apply {
+                                                put("txId", txId)
+                                                put("bytesDone", done)
+                                                put("totalBytes", total)
+                                                put("speedBps", bps)
+                                            })
+                                        }
+                                    }
+                                } ?: throw IllegalStateException("Could not open Downloads stream")
+                            }
+                            values.clear()
+                            values.put(MediaStore.Downloads.IS_PENDING, 0)
+                            contentResolver.update(uri, values, null, null)
+                            uri.toString()
+                        } catch (e: Throwable) {
+                            try { contentResolver.delete(uri, null, null) } catch (_: Throwable) {}
+                            throw e
+                        }
+                    } else {
+                        tmpFile = File(cacheDir, "rx_${System.currentTimeMillis()}_$cleanName")
+                        conn.inputStream.use { inp ->
+                            FileOutputStream(tmpFile).use { out ->
+                                while (true) {
+                                    val n = inp.read(buf)
+                                    if (n <= 0) break
+                                    out.write(buf, 0, n)
+                                    done += n
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastEmit >= 200L) {
+                                        lastEmit = now
+                                        val bps = (done * 1000.0) / (now - startedMs).coerceAtLeast(100L)
+                                        notifyWeb("blueink-android-dl-progress", JSONObject().apply {
+                                            put("txId", txId)
+                                            put("bytesDone", done)
+                                            put("totalBytes", total)
+                                            put("speedBps", bps)
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                        val outUri = saveStreamToPublicDownloads(tmpFile, cleanName, safeMime)
+                            ?: throw IllegalStateException("Could not save to Downloads/BlueInk")
+                        tmpFile.delete()
+                        tmpFile = null
+                        outUri
+                    }
+                    conn.disconnect()
+                    notifyWeb("blueink-android-dl-done", JSONObject().apply {
+                        put("txId", txId)
+                        put("ok", true)
+                        put("savedUri", savedUri)
+                        put("sizeBytes", done)
+                        put("fileName", cleanName)
+                        put("mime", safeMime)
+                    })
+                } catch (e: Throwable) {
+                    tmpFile?.delete()
+                    notifyWeb("blueink-android-dl-done", JSONObject().apply {
+                        put("txId", txId)
+                        put("ok", false)
+                        put("fileName", cleanName)
+                        put("mime", safeMime)
+                        put("error", e.message ?: "Download failed")
+                    })
+                } finally {
+                    startServiceAction(BlueInkTransferService.ACTION_STOP, "", "", 100)
+                }
+            }
+        }
+
+        // v2.1.3 Chunked Disk Stream for WebRTC / Encrypted Relay Downloads (Zero WebView RAM OOM)
+        @JavascriptInterface
+        fun beginDownloadStream(fileName: String, mime: String): String {
+            return try {
+                val id = UUID.randomUUID().toString()
+                val cleanName = fileName.replace(Regex("[^A-Za-z0-9._() -]"), "_").ifBlank { "file.bin" }
+                val tmp = File(cacheDir, "rx_${id}.part")
+                val raf = RandomAccessFile(tmp, "rw")
+                activeDownloadStreams[id] = DownloadStreamState(tmp, raf, cleanName, mime.ifBlank { "application/octet-stream" })
+                id
+            } catch (_: Throwable) {
+                ""
+            }
+        }
+
+        @JavascriptInterface
+        fun writeDownloadChunkB64(streamId: String, offset: Long, dataB64: String): Boolean {
+            val st = activeDownloadStreams[streamId] ?: return false
+            return try {
+                val bytes = android.util.Base64.decode(dataB64, android.util.Base64.NO_WRAP)
+                synchronized(st.raf) {
+                    st.raf.seek(offset.coerceAtLeast(0L))
+                    st.raf.write(bytes)
+                }
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun finishDownloadStream(streamId: String, fileName: String, mime: String): String {
+            val st = activeDownloadStreams.remove(streamId) ?: return ""
+            return try {
+                synchronized(st.raf) {
+                    st.raf.fd.sync()
+                    st.raf.close()
+                }
+                val finalName = fileName.ifBlank { st.fileName }
+                val finalMime = mime.ifBlank { st.mime }
+                val uri = saveStreamToPublicDownloads(st.file, finalName, finalMime) ?: ""
+                st.file.delete()
+                uri
+            } catch (_: Throwable) {
+                try { st.raf.close() } catch (_: Throwable) {}
+                st.file.delete()
+                ""
+            }
+        }
+
+        @JavascriptInterface
+        fun abortDownloadStream(streamId: String) {
+            val st = activeDownloadStreams.remove(streamId) ?: return
+            try { st.raf.close() } catch (_: Throwable) {}
+            st.file.delete()
         }
 
         @JavascriptInterface

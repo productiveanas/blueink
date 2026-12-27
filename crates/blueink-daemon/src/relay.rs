@@ -502,7 +502,7 @@ fn open_relay_conn(host: &str, port: u16, is_tls: bool) -> Result<PooledConn, St
         .map_err(|e| format!("DNS lookup failed for {}: {}", host, e))?
         .next()
         .ok_or_else(|| format!("No address resolved for {}", host))?;
-    let connect_timeout = if is_tls { Duration::from_secs(6) } else { Duration::from_secs(3) };
+    let connect_timeout = if is_tls { Duration::from_secs(6) } else { Duration::from_millis(2500) };
     let io_timeout = if is_tls { Duration::from_secs(10) } else { Duration::from_secs(6) };
     let tcp = TcpStream::connect_timeout(&addr, connect_timeout)
         .map_err(|e| format!("Could not connect to {}: {}", host, e))?;
@@ -706,7 +706,7 @@ pub fn http_request_raw(
         "Content-Type: application/json\r\n"
     };
     let req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: BlueInk/2.1.2\r\n{}{}{}Content-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: BlueInk/2.1.3\r\n{}{}{}Content-Length: {}\r\nConnection: keep-alive\r\n\r\n",
         method, path, host_hdr, accept_hdr, ct_hdr, extras, body_bytes.len()
     );
     let pool_key = (host.clone(), port, is_tls);

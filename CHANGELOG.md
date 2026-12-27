@@ -2,6 +2,27 @@
 
 All notable changes to BlueInk follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.1.3] - 2026-12-27
+### Fixed
+- **Real UDP Sender IP Discovery (`discovery.rs`):** Captures `(n, src_addr)` from `recv_from` and prefers the real private IPv4 sender address as primary `lan_url` (keeping advertised `beacon.lan_url` as `fallback_lan_url`) so stale/virtual adapters never cause Direct Wi-Fi timeouts.
+- **Windows Firewall Per-Exe Block Rule Cleanup (`network.rs`):** Clears all existing firewall rules (including Windows' auto-created `Block` rules) for the active executable path (`delete rule name=all program="<exe>"`) before adding `profile=any` allow rules; `check_windows_firewall` now verifies both port and exact-executable allow rules.
+- **Zero-OOM Streaming Android Downloads (`MainActivity.kt`, `MobileApp.tsx`):** Replaced full-file `arrayBuffer()` + Base64 RAM buffering with native Kotlin `downloadLanUrlToDownloads` (`~256 KB` constant RAM straight to `MediaStore` `Downloads/BlueInk` with live progress) and chunked disk stream APIs (`beginDownloadStream` / `writeDownloadChunkB64` / `finishDownloadStream` / `abortDownloadStream`).
+- **Release `SHA256SUMS.txt` Automation (`release.yml`):** Added `--repo "${{ github.repository }}"` to `gh release download` in `publish-cli` so CI hashes desktop installers alongside CLI binaries and Android APK automatically.
+
+### Added
+- **Seamless Direct Wi-Fi → Encrypted Relay Fallback:** Added backward-compatible `#[serde(default)] relay_code` to `LanBeacon`; when Direct Wi-Fi TCP times out (`2.5s` timeout), Android automatically falls back to Encrypted Relay in-app (keeping Accept/Decline consent and `XXXX · XXXX` verification intact), or shows an actionable firewall hint when offline.
+- **Bidirectional Multi-Channel WebRTC P2P on Android (`blueinkMobileRtc.ts`, `blueinkRelayClient.ts`):** Off-LAN Android transfers now upgrade to 4 parallel DataChannels (`256 KB` negotiated chunks, `'BINK'` 16-byte header, double-buffered uploads, streaming `ChunkSink` downloads) with silent fallback to 4-chunk pipelined encrypted HTTP relay.
+
+## [2.1.2] - 2026-12-27
+### Fixed
+- **Relay 6-Digit Code Timeout (`blueinkRelayClient.ts`):** Fixed `connect()` polling the real `/relay/room/<phrase>/poll?sessionId=<reqId>&from=host&since=0` route (eliminating guaranteed `404` 90s timeouts; verified `424 ms` connect with matching `XXXX · XXXX`).
+- **Bidirectional In-App LAN Pairing (`lib.rs`, `App.tsx`, `MobileApp.tsx`):** Added `callerLanUrl` on `PendingConsentRequest`, incoming consent polling (`1800ms`) + native **Connection Request** bottom sheet on Android, session-token capture + `paired_devices` upsert on PC `/api/peers/poll`, and removed `window.open` browser tab redirects.
+- **Modern Notifications & Calmer Mobile/Desktop UI (`ToastHost.tsx`, `DevicesView.tsx`, `MobileApp.tsx`):** Frosted stacked toast notifications (bottom-right desktop, above bottom nav mobile), 2-row `.device-actions`, and reworked 4-tab Android navigation (**Home**, **Folders**, **Clipboard**, **Activity**) with inline `000 000` code bar, **More ways to connect** sheet, drag handles, and Light/Dark theme toggle.
+
+## [2.1.1] - 2026-12-27
+### Fixed
+- **Zero-Copy Android LAN Push & Responsive Card Layout:** Eliminated `.turbo_stage` full pre-copy staging on `/api/mobile/push-lan`, kept Android pairing strictly in-app (removed external Chrome redirect), added full PC Shared Folders browsing on Android, fixed `.device-hero-card` right-border clipping across Desktop and Mobile breakpoints, and stabilized `macos-15` release builds.
+
 ## [2.1.0] - 2026-12-27
 ### Added
 - **CLI Power Commands (`cli_commands.rs`):** Added `blueink status`, `blueink devices`, `blueink send <path> [--to <device|lan-url>] [--burn]`, `blueink drop <path> [--burn] [--receive-only] [--pin] [--expires]`, `blueink --help`, and `blueink --version`.
@@ -12,7 +33,7 @@ All notable changes to BlueInk follow [Keep a Changelog](https://keepachangelog.
 - **Package Manager Manifests (`manifests/`):** Added Scoop (`blueink.json`), Homebrew CLI formula & macOS desktop cask (`blueink.rb`), WinGet 1.6 multi-file YAML manifests, `scripts/validate_manifests.mjs` (run in CI), and `scripts/stamp_manifests.mjs` for real release SHA-256 stamping.
 
 ### Changed
-- Switched macOS CI and release runners from `macos-15` to `macos-14` to avoid free-tier runner queue cancellations, and expanded `release.yml` `SHA256SUMS.txt` to hash desktop installers, Android APK, and CLIs.
+- Kept macOS CI and release runners on `macos-15` (with `fail-fast: false` and release-tag concurrency protection) after GitHub retired `macos-14`, and expanded `release.yml` `SHA256SUMS.txt` to hash desktop installers, Android APK, and CLIs.
 
 ## [2.0.1] - 2026-12-26
 ### Added

@@ -59,7 +59,7 @@ interface ConnectedPeerState {
   name: string;
   lanUrl?: string;
   verificationCode?: string;
-  transportLabel: 'Direct Wi-Fi' | 'Encrypted Relay';
+  transportLabel: 'Direct Wi-Fi' | 'Direct P2P' | 'Encrypted Relay';
 }
 
 interface LocalTxProgress {
@@ -193,7 +193,7 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
   const folderUploadInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
 
-  const myVersion = window.BlueInkAndroid?.getAppVersion?.() || status.version || '2.1.2';
+  const myVersion = window.BlueInkAndroid?.getAppVersion?.() || status.version || '2.1.3';
   const myDeviceName = window.BlueInkAndroid?.getDeviceName?.() || status.deviceName || 'Android Phone';
 
   const toggleTheme = () => {
@@ -344,6 +344,130 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
     }
   }, [status.deviceName, onRefreshStatus]);
 
+  // Native Android zero-OOM streaming LAN download listeners
+  const dlMetaRef = useRef<Record<string, { fileName: string; fromName: string; mime: string }>>({});
+  useEffect(() => {
+    const onProgress = (ev: Event) => {
+      const d = (ev as CustomEvent<{ txId: string; bytesDone: number; totalBytes: number; speedBps: number }>).detail;
+      if (!d?.txId) return;
+      const meta = dlMetaRef.current[d.txId];
+      upsertLocalTx({
+        id: d.txId,
+        fileName: meta?.fileName || 'Downloading…',
+        direction: 'incoming',
+        bytesDone: Number(d.bytesDone || 0),
+        totalBytes: Number(d.totalBytes || 0),
+        speedBps: Number(d.speedBps || 0),
+        transport: 'Direct Wi-Fi',
+      });
+    };
+    const onDone = (ev: Event) => {
+      const d = (ev as CustomEvent<{ txId: string; ok: boolean; savedUri?: string; sizeBytes?: number; fileName?: string; mime?: string; error?: string }>).detail;
+      if (!d?.txId) return;
+      const meta = dlMetaRef.current[d.txId];
+      delete dlMetaRef.current[d.txId];
+      removeLocalTx(d.txId);
+      if (d.ok) {
+        const fname = d.fileName || meta?.fileName || 'file';
+        setReceivedItems((prev) => [
+          {
+            id: `rx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            fileName: fname,
+            sizeBytes: Number(d.sizeBytes || 0),
+            savedUri: d.savedUri || '',
+            mime: d.mime || meta?.mime || '*/*',
+            fromName: meta?.fromName || 'Paired PC',
+          },
+          ...prev.slice(0, 29),
+        ]);
+        onToast(`Saved ${fname} to Downloads/BlueInk`, 'success');
+      } else {
+        onToast(d.error || 'Download failed', 'error');
+      }
+    };
+    window.addEventListener('blueink-android-dl-progress', onProgress);
+    window.addEventListener('blueink-android-dl-done', onDone);
+    return () => {
+      window.removeEventListener('blueink-android-dl-progress', onProgress);
+      window.removeEventListener('blueink-android-dl-done', onDone);
+    };
+  }, [upsertLocalTx, removeLocalTx, onToast]);
+
+  // Zero-OOM helper: streams Relay / WebRTC downloads straight to Android disk via begin/write/finish bridge
+  const downloadViaRelayToDownloads = useCallback(
+    async (
+      txId: string,
+      params: { offerId?: string; spaceId?: string; relPath?: string; fileName: string; mime?: string; totalBytes?: number },
+      fromName: string
+    ) => {
+      const client = relayRef.current;
+      if (!client?.connected) throw new Error('Not connected to computer');
+      const bridge = window.BlueInkAndroid;
+      const hasDiskStream = Boolean(
+        bridge?.beginDownloadStream && bridge?.writeDownloadChunkB64 && bridge?.finishDownloadStream
+      );
+      if (hasDiskStream) {
+        const streamId = bridge!.beginDownloadStream!(params.fileName, params.mime || 'application/octet-stream');
+        if (!streamId) throw new Error('Could not open download file on device');
+        try {
+          const meta = await client.downloadFileToSink(
+            params,
+            {
+              write: (off, chunk) => {
+                const ok = bridge!.writeDownloadChunkB64!(streamId, off, bytesToBase64(chunk));
+                if (!ok) throw new Error('Could not write chunk to phone storage');
+              },
+            },
+            (done, total, bps) => {
+              upsertLocalTx({
+                id: txId,
+                fileName: params.fileName,
+                direction: 'incoming',
+                bytesDone: done,
+                totalBytes: total,
+                speedBps: bps,
+                transport: client.transportMode === 'p2p' ? 'Direct P2P' : 'Encrypted Relay',
+              });
+            }
+          );
+          const finalName = meta.fileName || params.fileName;
+          const finalMime = meta.mime || params.mime || '*/*';
+          const savedUri = bridge!.finishDownloadStream!(streamId, finalName, finalMime);
+          if (!savedUri) throw new Error('Could not save file to Downloads/BlueInk');
+          setReceivedItems((prev) => [
+            {
+              id: `rx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              fileName: finalName,
+              sizeBytes: meta.bytesWritten,
+              savedUri,
+              mime: finalMime,
+              fromName,
+            },
+            ...prev.slice(0, 29),
+          ]);
+          onToast(`Saved ${finalName} to Downloads/BlueInk`, 'success');
+        } catch (err) {
+          bridge?.abortDownloadStream?.(streamId);
+          throw err;
+        }
+      } else {
+        const dl = await client.downloadFileToBytes(params, (done, total, bps) => {
+          upsertLocalTx({
+            id: txId,
+            fileName: params.fileName,
+            direction: 'incoming',
+            bytesDone: done,
+            totalBytes: total,
+            speedBps: bps,
+            transport: client.transportMode === 'p2p' ? 'Direct P2P' : 'Encrypted Relay',
+          });
+        });
+        saveReceivedBytes(dl.bytes, dl.fileName || params.fileName, dl.mime || params.mime || '*/*', fromName);
+      }
+    },
+    [upsertLocalTx, saveReceivedBytes, onToast]
+  );
+
   // Restore saved LAN or Relay session cleanly on app restart
   useEffect(() => {
     const savedLan = (() => {
@@ -376,9 +500,16 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
               mode: 'relay',
               name: detail || savedRelay.hostDeviceName || 'Paired PC',
               verificationCode: client.verificationCode,
-              transportLabel: 'Encrypted Relay',
+              transportLabel: client.transportMode === 'p2p' ? 'Direct P2P' : 'Encrypted Relay',
             });
           }
+        },
+        onTransportChange: (mode) => {
+          setConnectedPeer((prev) =>
+            prev && prev.mode === 'relay'
+              ? { ...prev, transportLabel: mode === 'p2p' ? 'Direct P2P' : 'Encrypted Relay' }
+              : prev
+          );
         },
         onHandoff: (ho) => setPendingHandoffs((prev) => [ho, ...prev.slice(0, 4)]),
         onClipboard: (txt, burnId) => {
@@ -570,43 +701,27 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
       });
       try {
         if (connectedPeer.mode === 'lan' && connectedPeer.lanUrl) {
-          const started = Date.now();
-          const url = api.mobileLanDownloadUrl(connectedPeer.lanUrl, `/api/device/offer/${encodeURIComponent(offer.offerId)}`);
-          const res = await fetch(url);
+          const proxyUrl = api.mobileLanDownloadUrl(connectedPeer.lanUrl, `/api/device/offer/${encodeURIComponent(offer.offerId)}`);
+          if (window.BlueInkAndroid?.downloadLanUrlToDownloads) {
+            dlMetaRef.current[txId] = { fileName: offer.fileName, fromName: connectedPeer.name, mime: offer.mime || '*/*' };
+            window.BlueInkAndroid.downloadLanUrlToDownloads(txId, proxyUrl, offer.fileName, offer.mime || '*/*', offer.sizeBytes || 0);
+            return;
+          }
+          const res = await fetch(proxyUrl);
           if (!res.ok) throw new Error('Could not download file from PC');
           const bytes = new Uint8Array(await res.arrayBuffer());
-          const elapsed = Math.max(0.1, (Date.now() - started) / 1000);
-          upsertLocalTx({
-            id: txId,
-            fileName: offer.fileName,
-            direction: 'incoming',
-            bytesDone: bytes.byteLength,
-            totalBytes: bytes.byteLength,
-            speedBps: bytes.byteLength / elapsed,
-            transport: connectedPeer.transportLabel,
-          });
           saveReceivedBytes(bytes, offer.fileName, offer.mime || '*/*', connectedPeer.name);
         } else if (relayRef.current?.connected) {
-          const dl = await relayRef.current.downloadFileToBytes(
-            { offerId: offer.offerId },
-            (done, total, bps) => {
-              upsertLocalTx({
-                id: txId,
-                fileName: offer.fileName,
-                direction: 'incoming',
-                bytesDone: done,
-                totalBytes: total,
-                speedBps: bps,
-                transport: 'Encrypted Relay',
-              });
-            }
+          await downloadViaRelayToDownloads(
+            txId,
+            { offerId: offer.offerId, fileName: offer.fileName, mime: offer.mime, totalBytes: offer.sizeBytes },
+            connectedPeer.name
           );
-          saveReceivedBytes(dl.bytes, dl.fileName || offer.fileName, dl.mime || offer.mime, connectedPeer.name);
         }
       } catch (e) {
         onToast(e instanceof Error ? e.message : 'Incoming transfer failed', 'error');
       } finally {
-        removeLocalTx(txId);
+        if (!dlMetaRef.current[txId]) removeLocalTx(txId);
       }
     };
 
@@ -651,7 +766,7 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
       cancelled = true;
       if (lanPollTimerRef.current !== null) window.clearTimeout(lanPollTimerRef.current);
     };
-  }, [connectedPeer, upsertLocalTx, removeLocalTx, saveReceivedBytes, onToast]);
+  }, [connectedPeer, upsertLocalTx, removeLocalTx, saveReceivedBytes, downloadViaRelayToDownloads, onToast]);
 
   // Load PC shared folders whenever Folders tab is opened or path changes
   const loadPcFolders = useCallback(
@@ -735,19 +850,26 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
   };
 
   // Direct Wi-Fi LAN pairing with polling until PC clicks Accept
-  const connectOverLan = async (lanUrl: string, peerName: string, pin?: string) => {
+  const connectOverLan = async (
+    lanUrl: string,
+    peerName: string,
+    pin?: string,
+    quietOnUnreachable = false
+  ): Promise<'connected' | 'declined' | 'unreachable'> => {
     const cleanUrl = lanUrl.trim().replace(/\/+$/, '');
     if (!/^https?:\/\//i.test(cleanUrl)) {
-      onToast('Enter a valid IP URL like http://192.168.1.25:4310', 'error');
-      return;
+      if (!quietOnUnreachable) onToast('Enter a valid IP URL like http://192.168.1.25:4310', 'error');
+      return 'unreachable';
     }
     setWaitingLabel(pin ? `Pairing with ${peerName}…` : `Waiting for ${peerName} to accept…`);
     try {
       const r = await api.mobileConnectLan({ lanUrl: cleanUrl, pin: pin || undefined, deviceName: myDeviceName, peerName });
       if (!r.data.ok) {
         setWaitingLabel(null);
-        onToast(r.data.error || `Could not reach ${peerName} — check Wi-Fi or use a 6-digit code.`, 'error');
-        return;
+        if (!quietOnUnreachable) {
+          onToast('Direct Wi-Fi timed out — click Allow in Windows Firewall on your PC, or use a 6-digit code.', 'error');
+        }
+        return 'unreachable';
       }
       if (r.data.status === 'accepted' && r.data.authenticated) {
         const name = r.data.deviceName || peerName;
@@ -759,7 +881,7 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
         setMoreSheetOpen(false);
         setTab('home');
         onToast(`Connected to ${name}`, 'success');
-        return;
+        return 'connected';
       }
       // Poll /api/mobile/poll-lan every 800ms until PC accepts or declines
       const deadline = Date.now() + 60_000;
@@ -776,19 +898,25 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
           setMoreSheetOpen(false);
           setTab('home');
           onToast(`Connected to ${name}`, 'success');
-          return;
+          return 'connected';
         }
         if (pr.data.status === 'declined' || pr.data.status === 'expired') {
           setWaitingLabel(null);
           onToast(`${peerName} declined the request`, 'error');
-          return;
+          return 'declined';
         }
       }
       setWaitingLabel(null);
-      onToast('Timed out — check Wi-Fi or try a 6-digit code.', 'error');
+      if (!quietOnUnreachable) {
+        onToast('Timed out waiting for approval — check your computer screen.', 'error');
+      }
+      return 'unreachable';
     } catch {
       setWaitingLabel(null);
-      onToast(`Could not reach ${peerName} — check Wi-Fi or try a 6-digit code.`, 'error');
+      if (!quietOnUnreachable) {
+        onToast('Direct Wi-Fi timed out — click Allow in Windows Firewall on your PC, or use a 6-digit code.', 'error');
+      }
+      return 'unreachable';
     }
   };
 
@@ -804,6 +932,13 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
       onStatus: (st, detail) => {
         if (st === 'waiting') setWaitingLabel(`Waiting for ${detail || 'computer'} to accept…`);
         if (st === 'declined') setWaitingLabel(null);
+      },
+      onTransportChange: (mode) => {
+        setConnectedPeer((prev) =>
+          prev && prev.mode === 'relay'
+            ? { ...prev, transportLabel: mode === 'p2p' ? 'Direct P2P' : 'Encrypted Relay' }
+            : prev
+        );
       },
       onHandoff: (ho) => setPendingHandoffs((prev) => [ho, ...prev.slice(0, 4)]),
       onClipboard: (txt, burnId) => {
@@ -821,7 +956,7 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
         mode: 'relay',
         name: res.hostDeviceName || 'Paired PC',
         verificationCode: res.verificationCode,
-        transportLabel: 'Encrypted Relay',
+        transportLabel: client.transportMode === 'p2p' ? 'Direct P2P' : 'Encrypted Relay',
       });
       setCodeInput('');
       setMoreSheetOpen(false);
@@ -835,7 +970,20 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
   const handleConnectNearbyPeer = async (peer: DiscoveredPeer) => {
     setConnectingLanFp(peer.fingerprint);
     try {
-      await connectOverLan(peer.lan_url, peer.device_name);
+      const hasFallback = Boolean(
+        peer.fallback_lan_url && peer.fallback_lan_url.trimEnd() !== peer.lan_url.trimEnd()
+      );
+      const hasRelay = Boolean(peer.relay_code && peer.relay_code.trim());
+      let outcome = await connectOverLan(peer.lan_url, peer.device_name, undefined, hasFallback || hasRelay);
+      if (outcome === 'unreachable' && hasFallback && peer.fallback_lan_url) {
+        outcome = await connectOverLan(peer.fallback_lan_url, peer.device_name, undefined, hasRelay);
+      }
+      if (outcome === 'unreachable' && hasRelay && peer.relay_code) {
+        onToast('Direct Wi-Fi blocked — connecting via Encrypted Relay…', 'loading');
+        await connectOverRelayInApp(peer.relay_code);
+      } else if (outcome === 'unreachable') {
+        onToast('Direct Wi-Fi timed out — click Allow in Windows Firewall on your PC, or use a 6-digit code.', 'error');
+      }
     } finally {
       setConnectingLanFp(null);
     }
@@ -956,31 +1104,27 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
     try {
       if (connectedPeer.mode === 'lan' && connectedPeer.lanUrl) {
         const dlPath = `/api/download?space=${encodeURIComponent(activeSpaceId)}&path=${encodeURIComponent(entry.path)}`;
-        const res = await fetch(api.mobileLanDownloadUrl(connectedPeer.lanUrl, dlPath));
+        const proxyUrl = api.mobileLanDownloadUrl(connectedPeer.lanUrl, dlPath);
+        if (window.BlueInkAndroid?.downloadLanUrlToDownloads) {
+          dlMetaRef.current[txId] = { fileName: entry.name, fromName: connectedPeer.name, mime: '*/*' };
+          window.BlueInkAndroid.downloadLanUrlToDownloads(txId, proxyUrl, entry.name, '*/*', entry.sizeBytes);
+          return;
+        }
+        const res = await fetch(proxyUrl);
         if (!res.ok) throw new Error('Download failed');
         const bytes = new Uint8Array(await res.arrayBuffer());
         saveReceivedBytes(bytes, entry.name, res.headers.get('content-type') || '*/*', connectedPeer.name);
       } else if (connectedPeer.mode === 'relay' && relayRef.current?.connected) {
-        const dl = await relayRef.current.downloadFileToBytes(
-          { spaceId: activeSpaceId, relPath: entry.path },
-          (done, total, bps) => {
-            upsertLocalTx({
-              id: txId,
-              fileName: entry.name,
-              direction: 'incoming',
-              bytesDone: done,
-              totalBytes: total,
-              speedBps: bps,
-              transport: 'Encrypted Relay',
-            });
-          }
+        await downloadViaRelayToDownloads(
+          txId,
+          { spaceId: activeSpaceId, relPath: entry.path, fileName: entry.name, totalBytes: entry.sizeBytes },
+          connectedPeer.name
         );
-        saveReceivedBytes(dl.bytes, dl.fileName || entry.name, dl.mime, connectedPeer.name);
       }
     } catch (e) {
       onToast(e instanceof Error ? e.message : 'Download failed', 'error');
     } finally {
-      removeLocalTx(txId);
+      if (!dlMetaRef.current[txId]) removeLocalTx(txId);
     }
   };
 
@@ -1000,33 +1144,29 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
     try {
       if (connectedPeer.mode === 'lan' && connectedPeer.lanUrl) {
         const zipPath = `/api/download/zip?space=${encodeURIComponent(activeSpaceId)}&path=${encodeURIComponent(folderSub)}`;
-        const res = await fetch(api.mobileLanDownloadUrl(connectedPeer.lanUrl, zipPath));
+        const proxyUrl = api.mobileLanDownloadUrl(connectedPeer.lanUrl, zipPath);
+        if (window.BlueInkAndroid?.downloadLanUrlToDownloads) {
+          dlMetaRef.current[txId] = { fileName: zipLabel, fromName: connectedPeer.name, mime: 'application/zip' };
+          window.BlueInkAndroid.downloadLanUrlToDownloads(txId, proxyUrl, zipLabel, 'application/zip', 0);
+          return;
+        }
+        const res = await fetch(proxyUrl);
         if (!res.ok) throw new Error('Could not download folder ZIP');
         const bytes = new Uint8Array(await res.arrayBuffer());
         saveReceivedBytes(bytes, zipLabel, 'application/zip', connectedPeer.name);
       } else if (connectedPeer.mode === 'relay' && relayRef.current?.connected) {
         onToast('Preparing folder ZIP on PC…', 'loading');
         const prep = await relayRef.current.prepareFolderZip(activeSpaceId, folderSub);
-        const dl = await relayRef.current.downloadFileToBytes(
-          { offerId: prep.offerId },
-          (done, total, bps) => {
-            upsertLocalTx({
-              id: txId,
-              fileName: prep.fileName,
-              direction: 'incoming',
-              bytesDone: done,
-              totalBytes: total,
-              speedBps: bps,
-              transport: 'Encrypted Relay',
-            });
-          }
+        await downloadViaRelayToDownloads(
+          txId,
+          { offerId: prep.offerId, fileName: prep.fileName || zipLabel, mime: 'application/zip', totalBytes: prep.sizeBytes },
+          connectedPeer.name
         );
-        saveReceivedBytes(dl.bytes, dl.fileName || prep.fileName, 'application/zip', connectedPeer.name);
       }
     } catch (e) {
       onToast(e instanceof Error ? e.message : 'Folder ZIP failed', 'error');
     } finally {
-      removeLocalTx(txId);
+      if (!dlMetaRef.current[txId]) removeLocalTx(txId);
     }
   };
 

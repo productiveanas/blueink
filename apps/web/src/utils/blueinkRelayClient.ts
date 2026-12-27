@@ -9,6 +9,7 @@ import {
   sealJsonB64,
   type RelayKeypair,
 } from './blueinkCrypto';
+import { createMobileRtcChannel, type MobileRtcChannel, type RtcChunkSink } from './blueinkMobileRtc';
 
 export const DEFAULT_RELAY_BASE = 'https://api.redlineseal.com';
 const MOBILE_RELAY_SESSION_KEY = 'blueink_mobile_relay_session_v1';
@@ -58,6 +59,7 @@ export interface RelayHandoff {
 
 export interface RelayCallbacks {
   onStatus?: (state: 'waiting' | 'connected' | 'declined' | 'disconnected', detail?: string) => void;
+  onTransportChange?: (mode: 'p2p' | 'relay') => void;
   onOffers?: (offers: RelayOffer[]) => void;
   onClipboard?: (text: string, burnId?: string) => void;
   onHandoff?: (ho: RelayHandoff) => void;
@@ -125,9 +127,12 @@ export class BlueInkRelayClient {
   public hostOsLabel = 'desktop';
   public verificationCode = '';
   public connected = false;
+  public transportMode: 'p2p' | 'relay' = 'relay';
   private sessionKey: Uint8Array | null = null;
   private lastHostSeq = 0;
   private rpcSeq = 1;
+  private rtcStreamSeq = 1;
+  private rtc: MobileRtcChannel | null = null;
   private pending = new Map<number, PendingRpc>();
   private pollTimer: number | null = null;
   private stopped = false;
@@ -157,6 +162,7 @@ export class BlueInkRelayClient {
     this.connected = true;
     this.callbacks.onStatus?.('connected', this.hostDeviceName);
     this.startPolling();
+    this.initWebRtcFastLane();
     return true;
   }
 
@@ -240,6 +246,7 @@ export class BlueInkRelayClient {
         this.persistSnapshot();
         this.callbacks.onStatus?.('connected', hostName);
         this.startPolling();
+        this.initWebRtcFastLane();
         return {
           ok: true,
           status: 'connected',
@@ -270,9 +277,33 @@ export class BlueInkRelayClient {
     });
   }
 
+  private initWebRtcFastLane() {
+    this.rtc?.close();
+    this.rtc = null;
+    this.transportMode = 'relay';
+    this.callbacks.onTransportChange?.('relay');
+    if (typeof RTCPeerConnection === 'undefined') return;
+    const ch = createMobileRtcChannel({
+      sendSignal: async (sig) => {
+        if (!this.connected || !this.sessionKey) return;
+        await this.sendEncrypted(sig);
+      },
+      onStateChange: (mode) => {
+        if (this.rtc !== ch) return;
+        this.transportMode = mode;
+        this.callbacks.onTransportChange?.(mode);
+      },
+    });
+    this.rtc = ch;
+    void ch.startOffer();
+  }
+
   public stop(clearSaved = false) {
     this.stopped = true;
     this.connected = false;
+    this.rtc?.close();
+    this.rtc = null;
+    this.transportMode = 'relay';
     if (this.pollTimer !== null) {
       window.clearTimeout(this.pollTimer);
       this.pollTimer = null;
@@ -329,6 +360,10 @@ export class BlueInkRelayClient {
       return;
     }
     const op = String(msg.op || '');
+    if (op === 'rtc_answer' || op === 'rtc_ice') {
+      void this.rtc?.handleSignal(msg);
+      return;
+    }
     if (op === 'offers' && Array.isArray(msg.offers)) {
       this.callbacks.onOffers?.(msg.offers as RelayOffer[]);
     } else if (op === 'clipboard' || op === 'clipboard_update') {
@@ -465,6 +500,28 @@ export class BlueInkRelayClient {
       return;
     }
 
+    // Fast lane: direct multi-channel WebRTC DataChannels for non-space sends (silent fallback to relay)
+    if (!opts.spaceId && this.rtc?.isOpen()) {
+      const streamId = this.rtcStreamSeq++;
+      const startedP2p = this.rtc.sendControl({
+        op: 'rtc_file_start',
+        streamId,
+        relPath,
+        fileName: file.name,
+        sizeBytes: total,
+      });
+      if (startedP2p) {
+        const ok = await this.rtc.sendFileParallel(streamId, file, 0, (done, sz) => {
+          const elapsed = Math.max(0.1, (Date.now() - started) / 1000);
+          opts.onProgress?.(done, sz, done / elapsed);
+        });
+        if (ok) {
+          this.rtc.sendControl({ op: 'rtc_file_finish', streamId, sizeBytes: total });
+          return;
+        }
+      }
+    }
+
     while (offset < total) {
       const end = Math.min(total, offset + RELAY_CHUNK_BYTES);
       const buf = new Uint8Array(await file.slice(offset, end).arrayBuffer());
@@ -490,53 +547,107 @@ export class BlueInkRelayClient {
     }
   }
 
+  public async downloadFileToSink(
+    params: { offerId?: string; spaceId?: string; relPath?: string; fileName?: string; totalBytes?: number; mime?: string },
+    sink: RtcChunkSink,
+    onProgress?: (done: number, total: number, bps: number) => void
+  ): Promise<{ bytesWritten: number; fileName: string; mime: string }> {
+    const started = Date.now();
+    let offset = 0;
+    let total = Number(params.totalBytes || 0);
+    let fileName = params.fileName || 'download.bin';
+    let mime = params.mime || 'application/octet-stream';
+
+    // Fast lane: direct WebRTC P2P pull straight into the caller's disk sink (zero full-file RAM buffer!)
+    if (this.rtc?.isOpen()) {
+      try {
+        const pullCtrl = params.offerId
+          ? { op: 'rtc_pull_offer', kind: 'offer', offerId: params.offerId, offset: 0, expectedTotal: total }
+          : { op: 'rtc_pull_file', kind: 'space', spaceId: params.spaceId || '', path: params.relPath || '', offset: 0, expectedTotal: total };
+        const res = await this.rtc.requestPull(pullCtrl, sink, (done, sz) => {
+          offset = done;
+          if (sz > 0) total = sz;
+          const elapsed = Math.max(0.1, (Date.now() - started) / 1000);
+          onProgress?.(done, sz || done, done / elapsed);
+        });
+        return { bytesWritten: res.totalSize || offset, fileName, mime };
+      } catch {
+        // Silent fallback to pipelined encrypted HTTP relay from byte 0
+        offset = 0;
+      }
+    }
+
+    // Fallback: 4-chunk pipelined encrypted HTTP relay streaming directly into disk sink
+    let eof = false;
+    while (!eof) {
+      const batchOffs: number[] = [];
+      for (let i = 0; i < 4; i += 1) {
+        const reqOff = offset + i * RELAY_CHUNK_BYTES;
+        if (total > 0 && reqOff >= total) break;
+        batchOffs.push(reqOff);
+      }
+      if (batchOffs.length === 0) break;
+      const results = await Promise.all(
+        batchOffs.map((reqOff) =>
+          this.rpc(
+            params.offerId ? 'download_offer' : 'download',
+            {
+              offerId: params.offerId,
+              spaceId: params.spaceId,
+              path: params.relPath,
+              offset: reqOff,
+              length: RELAY_CHUNK_BYTES,
+            },
+            45_000
+          ).then((r) => ({ reqOff, r }))
+        )
+      );
+      for (const { reqOff, r } of results) {
+        if (r.ok === false) {
+          throw new Error(String(r.error || 'Download failed'));
+        }
+        if (r.name || r.fileName) fileName = String(r.name || r.fileName);
+        if (r.mime) mime = String(r.mime);
+        if (r.totalSize != null || r.totalBytes != null) total = Number(r.totalSize ?? r.totalBytes ?? total);
+        const dataB64 = String(r.dataB64 || '');
+        const chunk = dataB64 ? base64ToBytes(dataB64) : new Uint8Array(0);
+        if (chunk.byteLength > 0) {
+          await sink.write(reqOff, chunk);
+        }
+        offset = Math.max(offset, reqOff + chunk.byteLength);
+        const elapsed = Math.max(0.1, (Date.now() - started) / 1000);
+        onProgress?.(offset, total || offset, offset / elapsed);
+        if (r.eof === true || r.done === true || chunk.byteLength === 0 || (total > 0 && offset >= total)) {
+          eof = true;
+          break;
+        }
+      }
+    }
+
+    return { bytesWritten: total || offset, fileName, mime };
+  }
+
   public async downloadFileToBytes(
     params: { offerId?: string; spaceId?: string; relPath?: string },
     onProgress?: (done: number, total: number, bps: number) => void
   ): Promise<{ bytes: Uint8Array; fileName: string; mime: string }> {
-    const started = Date.now();
-    const parts: Uint8Array[] = [];
-    let offset = 0;
-    let total = 0;
-    let fileName = 'download.bin';
-    let mime = 'application/octet-stream';
-
-    for (;;) {
-      const r = await this.rpc(
-        params.offerId ? 'download_offer' : 'download',
-        {
-          offerId: params.offerId,
-          spaceId: params.spaceId,
-          path: params.relPath,
-          offset,
-          length: RELAY_CHUNK_BYTES,
+    const chunks: { offset: number; data: Uint8Array }[] = [];
+    let maxEnd = 0;
+    const meta = await this.downloadFileToSink(
+      params,
+      {
+        write: (off, data) => {
+          const copy = new Uint8Array(data.byteLength);
+          copy.set(data);
+          chunks.push({ offset: off, data: copy });
+          if (off + copy.byteLength > maxEnd) maxEnd = off + copy.byteLength;
         },
-        45_000
-      );
-      if (r.ok === false) {
-        throw new Error(String(r.error || 'Download failed'));
-      }
-      if (r.name || r.fileName) fileName = String(r.name || r.fileName);
-      if (r.mime) mime = String(r.mime);
-      if (r.totalSize != null || r.totalBytes != null) total = Number(r.totalSize ?? r.totalBytes ?? 0);
-      const dataB64 = String(r.dataB64 || '');
-      const chunk = dataB64 ? base64ToBytes(dataB64) : new Uint8Array(0);
-      parts.push(chunk);
-      offset += chunk.length;
-      const elapsed = Math.max(0.1, (Date.now() - started) / 1000);
-      onProgress?.(offset, total || offset, offset / elapsed);
-      if (r.eof === true || r.done === true || chunk.length === 0 || (total > 0 && offset >= total)) {
-        break;
-      }
-    }
-
-    const out = new Uint8Array(offset);
-    let pos = 0;
-    for (const p of parts) {
-      out.set(p, pos);
-      pos += p.length;
-    }
-    return { bytes: out, fileName, mime };
+      },
+      onProgress
+    );
+    const out = new Uint8Array(maxEnd);
+    for (const c of chunks) out.set(c.data, c.offset);
+    return { bytes: out, fileName: meta.fileName, mime: meta.mime };
   }
 
   public async prepareFolderZip(spaceId: string, sub = ''): Promise<{ offerId: string; fileName: string; sizeBytes: number }> {

@@ -38,6 +38,11 @@ declare global {
       stopTransferForeground: () => void;
       saveToPublicDownloads?: (sourcePath: string, fileName: string, mime: string) => string;
       saveBase64ToDownloads?: (fileName: string, mime: string, dataB64: string) => string;
+      downloadLanUrlToDownloads?: (txId: string, localProxyUrl: string, fileName: string, mime: string, expectedBytes: number) => void;
+      beginDownloadStream?: (fileName: string, mime: string) => string;
+      writeDownloadChunkB64?: (streamId: string, offset: number, dataB64: string) => boolean;
+      finishDownloadStream?: (streamId: string, fileName: string, mime: string) => string;
+      abortDownloadStream?: (streamId: string) => void;
       openSavedFile?: (uriOrPath: string, mime: string) => boolean;
       downloadAndInstallUpdate?: (apkUrl: string, expectedSha256: string, version: string) => void;
       isBleSupported?: () => boolean;
