@@ -101,12 +101,11 @@ Grab the latest build directly from **[BlueInk Releases](https://github.com/prod
 | CLI, Auto-Sync Folders & hooks | ✅ | — | — | — | — |
 | App Store / Play Store listing | 🟡 *(Signed `.apk`)* | ✅ *(Built-in)* | ✅ | — *(PWA)* | ✅ |
 
-> **Honest Trade-Offs — When to Pick Each**
-> - **Pick Apple AirDrop** if every device you own is Apple and you want OS-level background discovery without opening an app.
-> - **Pick LocalSend** if you only need same-Wi-Fi sharing and want instant Apple App Store / Google Play Store installation.
-> - **Pick PairDrop** for quick one-off browser-to-browser drops with zero desktop setup.
-> - **Pick Blip** if you prefer a managed cloud-assisted app across app stores and don't mind creating an account.
-> - **Pick BlueInk** if you mix Windows, Mac, Linux, Android, and browsers with **no account sign-in**, need sharing to work both **offline on Wi-Fi/hotspots and across networks via E2EE relay**, or want **Blind Drop Boxes, Burn-After-Read secrets, Screenshot Clipboard Sync, CLI, and a self-hosted relay**.
+### What You Can Do With BlueInk
+- **Share with anyone — even if they don't have the app:** Send files or full folders from your computer to a friend’s phone or laptop by having them open **[blueink.redlineseal.com](https://blueink.redlineseal.com)** and enter a 6-digit code — no signup, no install.
+- **Keep working across home Wi-Fi, hotspots, and mobile data:** Transfer completely offline over local Wi-Fi, mobile hotspot, or USB tethering — and stay connected automatically over an encrypted relay when devices are on different networks.
+- **Collect files privately with a Drop Box link:** Share a write-only `/drop/<code>` link so clients, classmates, or teammates can upload files straight into a folder on your PC without ever seeing what is already inside.
+- **Move links, screenshots, and one-time secrets in seconds:** Sync copied text and screenshots between phone and PC, tap **Open on PC** to open a link straight in your desktop browser, or send passwords with **Burn After Read** so they disappear right after being viewed once.
 
 ---
 

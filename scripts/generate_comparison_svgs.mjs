@@ -241,7 +241,7 @@ function buildSvg(mode) {
   ${rowsMarkup}
 
   <!-- Footer -->
-  <text x="40" y="${H - 28}" font-family="${fontSans}" font-size="11.5" font-weight="500" fill="${p.muted}">Verified Dec 2026 from public product documentation and BlueInk v2.1.3 release assets. Honest trade-offs listed in README.md.</text>
+  <text x="40" y="${H - 28}" font-family="${fontSans}" font-size="11.5" font-weight="500" fill="${p.muted}">Verified Dec 2026 from public product documentation and BlueInk v2.1.3 release assets. Usage scenarios in README.md.</text>
   <text x="${W - 40}" y="${H - 28}" text-anchor="end" font-family="${fontMono}" font-size="11" font-weight="600" fill="${p.accent}">blueink.redlineseal.com</text>
 </svg>
 `;
