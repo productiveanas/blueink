@@ -122,6 +122,8 @@ export interface PendingConsentRequest {
   totalBytes: number;
   fileCount: number;
   verificationCode?: string | null;
+  callerLanUrl?: string | null;
+  source?: string;
   createdUnix: number;
 }
 

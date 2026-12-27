@@ -74,6 +74,7 @@ import { FoldersView } from './components/FoldersView';
 import { ClipboardView } from './components/ClipboardView';
 import { AutomationPanel } from './components/AutomationPanel';
 import { MobileApp } from './components/MobileApp';
+import { ToastHost, type ToastItem, type ToastTone } from './components/ToastHost';
 import { formatBytes } from './utils/format';
 
 const FOLDER_PERM_OPTIONS: { value: SpacePermission; label: string; description: string }[] = [
@@ -100,7 +101,8 @@ export default function App() {
 
   const [tab, setTab] = useState<ActiveTab>('devices');
   const [railOpen, setRailOpen] = useState(false);
-  const [toast, setToast] = useState('');
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const toastTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const [theme, setTheme] = useState<'light' | 'dark'>(() => getEffectiveScheme());
 
   const [adapters, setAdapters] = useState<NetworkAdapter[]>([]);
@@ -165,9 +167,39 @@ export default function App() {
   const hiddenSendRef = useRef<HTMLInputElement | null>(null);
   const sendTargetRef = useRef<PairedDevice | null>(null);
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast((cur) => (cur === msg ? '' : cur)), 2800);
+  const dismissToast = useCallback((id: string) => {
+    const timer = toastTimersRef.current[id];
+    if (timer) {
+      clearTimeout(timer);
+      delete toastTimersRef.current[id];
+    }
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const showToast = useCallback(
+    (msg: string, tone: ToastTone = 'info', action?: { label: string; onClick: () => void }) => {
+      const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const item: ToastItem = {
+        id,
+        message: msg,
+        tone,
+        actionLabel: action?.label,
+        onAction: action?.onClick,
+      };
+      setToasts((prev) => [...prev.slice(-2), item]);
+      if (tone !== 'loading') {
+        toastTimersRef.current[id] = setTimeout(() => {
+          dismissToast(id);
+        }, tone === 'error' ? 4800 : 3200);
+      }
+      return id;
+    },
+    [dismissToast]
+  );
+
+  useEffect(() => () => {
+    Object.values(toastTimersRef.current).forEach(clearTimeout);
+    toastTimersRef.current = {};
   }, []);
 
   const toggleTheme = () => {
@@ -637,13 +669,16 @@ export default function App() {
 
   const handleConnectLanPeer = async (peer: DiscoveredPeer) => {
     setConnectingPeerFp(peer.fingerprint);
-    const res = await api.connectLanPeer(peer.lan_url);
+    const res = await api.connectLanPeer(peer.lan_url, peer.device_name, peer.os_label);
     if (!res.data.ok || !res.data.reqId) {
       setConnectingPeerFp(null);
-      showToast(res.data.error || `Could not reach ${peer.device_name}`);
+      showToast(
+        res.data.error || `Could not reach ${peer.device_name} — check Wi-Fi or use a 6-digit code.`,
+        'error'
+      );
       return;
     }
-    showToast(`Waiting for ${peer.device_name} to accept…`);
+    const waitId = showToast(`Waiting for ${peer.device_name} to accept…`, 'loading');
     const reqId = res.data.reqId;
     let attempts = 0;
     const poll = setInterval(async () => {
@@ -651,15 +686,23 @@ export default function App() {
       const pr = await api.pollLanPeer(peer.lan_url, reqId);
       if (pr.data.status === 'accepted') {
         clearInterval(poll);
+        dismissToast(waitId);
         setConnectingPeerFp(null);
-        showToast(`Accepted by ${peer.device_name}`);
-        window.open(peer.lan_url, '_blank', 'noopener,noreferrer');
+        setTab('devices');
+        await refreshStatus();
+        showToast(`Connected to ${pr.data.device?.name || peer.device_name}`, 'success');
       } else if (pr.data.status === 'declined' || pr.data.status === 'expired' || attempts >= 40) {
         clearInterval(poll);
+        dismissToast(waitId);
         setConnectingPeerFp(null);
-        showToast(pr.data.status === 'declined' ? `${peer.device_name} declined` : 'Connection request timed out');
+        showToast(
+          pr.data.status === 'declined'
+            ? `${peer.device_name} declined the request`
+            : `Connection to ${peer.device_name} timed out — check Wi-Fi or try a 6-digit code.`,
+          'error'
+        );
       }
-    }, 1500);
+    }, 1200);
   };
 
   const handleRespondConsent = async (req: PendingConsentRequest, accept: boolean) => {
@@ -690,7 +733,7 @@ export default function App() {
     return (
       <>
         <MobileApp status={status} onRefreshStatus={refreshStatus} onToast={showToast} />
-        {toast && <div className="toast-bar" role="status">{toast}</div>}
+        <ToastHost toasts={toasts} variant="mobile" onDismiss={dismissToast} />
       </>
     );
   }
@@ -1945,7 +1988,7 @@ export default function App() {
         </button>
       </nav>
 
-      {toast && <div className="toast-bar" role="status">{toast}</div>}
+      <ToastHost toasts={toasts} variant="desktop" onDismiss={dismissToast} />
     </>
   );
 }

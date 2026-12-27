@@ -578,6 +578,8 @@ pub struct PendingConsentRequest {
     pub room_phrase: Option<String>,
     #[serde(default)]
     pub verification_code: Option<String>,
+    #[serde(default)]
+    pub caller_lan_url: Option<String>,
     pub created_unix: u64,
 }
 
@@ -2094,6 +2096,10 @@ fn handle_client<S: Read + Write>(
         let summary = v["summary"].as_str().unwrap_or("Wants to connect and share files").to_string();
         let total_bytes = v["totalBytes"].as_u64().unwrap_or(0);
         let file_count = v["fileCount"].as_u64().unwrap_or(0) as usize;
+        let caller_lan_url = v["lanUrl"]
+            .as_str()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| is_safe_lan_peer_url(s));
         let req_id = random_hex(10);
 
         let mut st = state.lock().unwrap();
@@ -2114,6 +2120,7 @@ fn handle_client<S: Read + Write>(
             guest_pub_hex: None,
             room_phrase: None,
             verification_code: None,
+            caller_lan_url,
             created_unix: now,
         });
         st.timeline.insert(0, format!("{} requested to {}", device_name, if mode == "transfer" { "send files" } else { "pair" }));
@@ -2395,6 +2402,8 @@ fn handle_client<S: Read + Write>(
                         "totalBytes": r.total_bytes,
                         "fileCount": r.file_count,
                         "verificationCode": r.verification_code,
+                        "callerLanUrl": r.caller_lan_url,
+                        "source": r.source,
                         "createdUnix": r.created_unix,
                     })
                 })
@@ -2738,27 +2747,54 @@ fn handle_client<S: Read + Write>(
             let body = read_small_body(&mut stream, &head, 4096);
             let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
             let raw_url = v["lanUrl"].as_str().unwrap_or("").trim().trim_end_matches('/').to_string();
+            let peer_name_hint = v["peerName"].as_str().unwrap_or("").trim().to_string();
+            let peer_os_hint = v["osLabel"].as_str().unwrap_or("").trim().to_string();
             if !is_safe_lan_peer_url(&raw_url) {
                 write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Only local Wi-Fi peer addresses are allowed." }), &cors);
                 return;
             }
-            let dev_name = state.lock().unwrap().identity.device_name.clone();
+            let (dev_name, my_lan_url) = {
+                let st = state.lock().unwrap();
+                (st.identity.device_name.clone(), lan_origin(&st))
+            };
             let target = format!("{}/api/pair/request", raw_url);
-            match relay::http_json_request(
+            match relay::http_json_request_with_headers(
                 "POST",
                 &target,
-                None,
+                &[],
                 Some(&serde_json::json!({
                     "deviceName": dev_name,
                     "osLabel": current_os_label(),
+                    "lanUrl": my_lan_url,
                     "mode": "pair",
                     "summary": "Nearby on Wi-Fi",
                 })),
             ) {
-                Ok((code, j)) if code < 400 && j["ok"].as_bool() == Some(true) => {
-                    write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "reqId": j["reqId"], "lanUrl": raw_url }), &cors);
+                Ok((code, _hdrs, j)) if code < 400 && j["ok"].as_bool() == Some(true) => {
+                    let req_id = j["reqId"].as_str().unwrap_or("").to_string();
+                    let resolved_name = if !peer_name_hint.is_empty() {
+                        peer_name_hint
+                    } else if !peer_os_hint.is_empty() {
+                        format!("Nearby {}", peer_os_hint)
+                    } else {
+                        "Nearby Device".into()
+                    };
+                    let mut st = state.lock().unwrap();
+                    st.lan_peers.insert(
+                        raw_url.clone(),
+                        LanPeerSession {
+                            lan_url: raw_url.clone(),
+                            device_name: resolved_name,
+                            req_id: req_id.clone(),
+                            status: "pending".into(),
+                            session_token: st.lan_peers.get(&raw_url).and_then(|p| p.session_token.clone()),
+                            updated_unix: unix_now(),
+                        },
+                    );
+                    persist_state(&st);
+                    write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "reqId": req_id, "lanUrl": raw_url }), &cors);
                 }
-                Ok((_, j)) => {
+                Ok((_, _, j)) => {
                     write_json(&mut stream, "502 Bad Gateway", &serde_json::json!({ "ok": false, "error": j["error"].as_str().unwrap_or("Peer refused connection.") }), &cors);
                 }
                 Err(e) => {
@@ -2774,9 +2810,84 @@ fn handle_client<S: Read + Write>(
                 return;
             }
             let target = format!("{}/api/pair/poll/{}", raw_url, req_id);
-            match relay::http_json_request("GET", &target, None, None) {
-                Ok((_, j)) => {
-                    write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "status": j["status"].as_str().unwrap_or("pending"), "lanUrl": raw_url }), &cors);
+            match relay::http_json_request_with_headers("GET", &target, &[], None) {
+                Ok((_, resp_hdrs, j)) => {
+                    let status = j["status"].as_str().unwrap_or("pending").to_string();
+                    let tok = j["deviceToken"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .or_else(|| relay::extract_set_cookie(&resp_hdrs, "blueink_session"));
+                    if status == "accepted" {
+                        let now = unix_now();
+                        let mut st = state.lock().unwrap();
+                        let peer_name = j["deviceName"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| s.to_string())
+                            .or_else(|| st.lan_peers.get(&raw_url).map(|p| p.device_name.clone()))
+                            .unwrap_or_else(|| "Nearby Device".into());
+                        let peer_os = st
+                            .peers
+                            .lock()
+                            .ok()
+                            .and_then(|map| map.values().find(|p| p.lan_url.trim_end_matches('/') == raw_url).map(|p| p.os_label.clone()))
+                            .unwrap_or_else(|| "mobile".into());
+                        let final_tok = tok.clone().or_else(|| st.lan_peers.get(&raw_url).and_then(|p| p.session_token.clone()));
+                        st.lan_peers.insert(
+                            raw_url.clone(),
+                            LanPeerSession {
+                                lan_url: raw_url.clone(),
+                                device_name: peer_name.clone(),
+                                req_id: req_id.clone(),
+                                status: "accepted".into(),
+                                session_token: final_tok.clone(),
+                                updated_unix: now,
+                            },
+                        );
+                        let tok_hash = final_tok.as_deref().map(hash_session_token);
+                        if let Some(ref th) = tok_hash {
+                            st.session_hashes.insert(th.clone());
+                        }
+                        let dev_json = if let Some(idx) = st.paired_devices.iter().position(|d| {
+                            d.name.trim().eq_ignore_ascii_case(peer_name.trim())
+                                && d.transport.eq_ignore_ascii_case("lan")
+                        }) {
+                            if let Some(th) = tok_hash {
+                                let old_h = st.paired_devices[idx].session_token_hash.replace(th);
+                                if let Some(oh) = old_h {
+                                    st.session_hashes.remove(&oh);
+                                }
+                            }
+                            st.paired_devices[idx].last_seen_unix = now;
+                            st.paired_devices[idx].public_json(now)
+                        } else {
+                            let dev = PairedDevice {
+                                id: format!("dev_{}", random_short_code(8)),
+                                name: peer_name.clone(),
+                                os_label: peer_os,
+                                transport: "lan".into(),
+                                guest_pub_hex: None,
+                                session_token_hash: tok_hash,
+                                relay_session_id: None,
+                                verification_code: None,
+                                allow_clipboard: true,
+                                auto_open_links: false,
+                                allowed_folder_ids: Vec::new(),
+                                paired_unix: now,
+                                last_seen_unix: now,
+                            };
+                            let out = dev.public_json(now);
+                            st.paired_devices.push(dev);
+                            out
+                        };
+                        st.timeline.insert(0, format!("Connected to {} over Wi-Fi", peer_name));
+                        st.timeline.truncate(20);
+                        persist_state(&st);
+                        write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "status": "accepted", "lanUrl": raw_url, "device": dev_json }), &cors);
+                        return;
+                    }
+                    write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "status": status, "lanUrl": raw_url }), &cors);
                 }
                 Err(e) => {
                     write_json(&mut stream, "502 Bad Gateway", &serde_json::json!({ "ok": false, "error": e }), &cors);
@@ -6973,6 +7084,7 @@ fn anywhere_worker_tick(state: &Arc<Mutex<DaemonState>>, poll_pending_now: bool)
                                 guest_pub_hex: Some(req.guest_pub_hex),
                                 room_phrase: Some(phrase.clone()),
                                 verification_code: vcode,
+                                caller_lan_url: None,
                                 created_unix: now,
                             });
                             st.notification_seq = st.notification_seq.wrapping_add(1);
@@ -7033,6 +7145,7 @@ fn anywhere_worker_tick(state: &Arc<Mutex<DaemonState>>, poll_pending_now: bool)
                                 guest_pub_hex: Some(req.guest_pub_hex),
                                 room_phrase: Some(tap_token.clone()),
                                 verification_code: vcode,
+                                caller_lan_url: None,
                                 created_unix: now,
                             });
                             st.notification_seq = st.notification_seq.wrapping_add(1);
@@ -8296,6 +8409,7 @@ mod tests {
                 guest_pub_hex: Some(gpk),
                 room_phrase: Some("pair-111111".into()),
                 verification_code: None,
+                caller_lan_url: None,
                 created_unix: unix_now(),
             });
         }
@@ -9292,6 +9406,91 @@ mod tests {
         assert_eq!(c9, 200);
         assert_eq!(j9["ok"], true);
         assert_eq!(pc_state.lock().unwrap().incoming_handoffs[0].url, "https://blueink.redlineseal.com");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_bidirectional_pc_to_phone_lan_pair() {
+        let base = env::temp_dir().join(format!("blueink_bidir_{}", random_hex(4)));
+        let pc_dir = base.join("pc");
+        let ph_dir = base.join("ph");
+        fs::create_dir_all(&pc_dir).unwrap();
+        fs::create_dir_all(&ph_dir).unwrap();
+
+        let pc_state = Arc::new(Mutex::new(build_initial_state_with_store(0, false, pc_dir.clone(), None, false, None)));
+        let ph_state = Arc::new(Mutex::new(build_initial_state_with_store(0, false, ph_dir.clone(), None, false, None)));
+        pc_state.lock().unwrap().identity = DeviceIdentity::from_secret_bytes("Desk-PC", pc_state.lock().unwrap().identity.secret_bytes());
+        ph_state.lock().unwrap().identity = DeviceIdentity::from_secret_bytes("Pixel-Phone", ph_state.lock().unwrap().identity.secret_bytes());
+
+        let pc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let pc_port = pc_listener.local_addr().unwrap().port();
+        let pc_url = format!("http://127.0.0.1:{}", pc_port);
+        pc_state.lock().unwrap().port = pc_port;
+        let pc_srv = Arc::clone(&pc_state);
+        thread::spawn(move || {
+            for inc in pc_listener.incoming().flatten() {
+                let peer = inc.peer_addr().ok();
+                let st = Arc::clone(&pc_srv);
+                thread::spawn(move || serve_tcp_connection(inc, peer, st, None));
+            }
+        });
+
+        let ph_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ph_port = ph_listener.local_addr().unwrap().port();
+        let ph_url = format!("http://127.0.0.1:{}", ph_port);
+        ph_state.lock().unwrap().port = ph_port;
+        let ph_srv = Arc::clone(&ph_state);
+        thread::spawn(move || {
+            for inc in ph_listener.incoming().flatten() {
+                let peer = inc.peer_addr().ok();
+                let st = Arc::clone(&ph_srv);
+                thread::spawn(move || serve_tcp_connection(inc, peer, st, None));
+            }
+        });
+
+        // 1. PC initiates LAN connect to Phone
+        let (c1, j1) = relay::http_json_request(
+            "POST",
+            &format!("{}/api/peers/connect", pc_url),
+            None,
+            Some(&serde_json::json!({ "lanUrl": ph_url, "peerName": "Pixel-Phone", "osLabel": "android" })),
+        )
+        .unwrap();
+        assert_eq!(c1, 200);
+        let req_id = j1["reqId"].as_str().unwrap().to_string();
+
+        // 2. Phone sees pending request with callerLanUrl pointing back to PC
+        let (c2, j2) = relay::http_json_request("GET", &format!("{}/api/pair/pending", ph_url), None, None).unwrap();
+        assert_eq!(c2, 200);
+        let pend = j2["pending"].as_array().unwrap();
+        assert_eq!(pend.len(), 1);
+        assert_eq!(pend[0]["reqId"], req_id);
+        assert!(pend[0]["callerLanUrl"].as_str().unwrap().contains(&pc_port.to_string()));
+
+        // 3. Phone accepts
+        let (c3, _) = relay::http_json_request(
+            "POST",
+            &format!("{}/api/pair/respond", ph_url),
+            None,
+            Some(&serde_json::json!({ "reqId": req_id, "accept": true })),
+        )
+        .unwrap();
+        assert_eq!(c3, 200);
+
+        // 4. PC polls -> accepted, session token captured, and paired_devices updated in-app!
+        let (c4, j4) = relay::http_json_request(
+            "GET",
+            &format!("{}/api/peers/poll?lanUrl={}&reqId={}", pc_url, pct_encode(&ph_url), req_id),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(c4, 200);
+        assert_eq!(j4["status"], "accepted");
+        assert_eq!(pc_state.lock().unwrap().paired_devices.len(), 1);
+        assert_eq!(pc_state.lock().unwrap().paired_devices[0].name, "Pixel-Phone");
+        assert!(pc_state.lock().unwrap().lan_peers.get(&ph_url).unwrap().session_token.is_some());
 
         let _ = fs::remove_dir_all(&base);
     }

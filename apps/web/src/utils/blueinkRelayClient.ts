@@ -207,18 +207,36 @@ export class BlueInkRelayClient {
     this.verificationCode = deriveVerificationCode(this.sessionKey);
     this.callbacks.onStatus?.('waiting', hostName);
 
-    // Poll until the PC clicks Accept (up to 90s)
-    const deadline = Date.now() + 90_000;
+    // Poll the real relay route (/poll?sessionId=...&from=host&since=0) until the PC clicks Accept (max 60s)
+    const deadline = Date.now() + 60_000;
     while (!this.stopped && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 1200));
+      await new Promise((r) => setTimeout(r, 800));
       if (this.stopped) break;
       const stRes = await fetchJsonWithBackoff(
-        `${this.relayUrl}/relay/room/${encodeURIComponent(phrase)}/status?reqId=${encodeURIComponent(reqId)}`
+        `${this.relayUrl}/relay/room/${encodeURIComponent(phrase)}/poll?sessionId=${encodeURIComponent(reqId)}&from=host&since=0`
       );
+      if (stRes.status === 404) {
+        this.callbacks.onStatus?.('disconnected', hostName);
+        return { ok: false, status: 'error', error: 'Code expired or not found — tap New Code on your computer.' };
+      }
       const st = String(stRes.data.status || 'pending');
       if (st === 'approved' || st === 'accepted') {
         this.connected = true;
         this.lastHostSeq = 0;
+        const initialFrames = Array.isArray(stRes.data.frames) ? stRes.data.frames : [];
+        for (const f of initialFrames) {
+          const seq = Number((f as Record<string, unknown>).seq || 0);
+          const b64 = String((f as Record<string, unknown>).payload_b64 || (f as Record<string, unknown>).payloadB64 || '');
+          if (seq > this.lastHostSeq) this.lastHostSeq = seq;
+          if (b64 && this.sessionKey) {
+            try {
+              const msg = openJsonB64<Record<string, unknown>>(this.sessionKey, b64);
+              this.handleIncomingMessage(msg);
+            } catch {
+              // ignore bad frame
+            }
+          }
+        }
         this.persistSnapshot();
         this.callbacks.onStatus?.('connected', hostName);
         this.startPolling();
@@ -234,7 +252,7 @@ export class BlueInkRelayClient {
         return { ok: false, status: 'declined', error: `${hostName} declined the connection.` };
       }
     }
-    return { ok: false, status: 'error', error: 'Timed out waiting for computer approval.' };
+    return { ok: false, status: 'error', error: 'Timed out waiting for computer approval. Try again or tap New Code.' };
   }
 
   private persistSnapshot() {

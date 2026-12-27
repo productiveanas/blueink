@@ -1,12 +1,12 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 PackageIdentifier: ProductiveAnas.BlueInk
-PackageVersion: 2.1.1
+PackageVersion: 2.1.2
 InstallerType: nullsoft
 Scope: machine
 UpgradeBehavior: install
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/productiveanas/blueink/releases/download/v2.1.1/BlueInk_2.1.1_x64-setup.exe
+    InstallerUrl: https://github.com/productiveanas/blueink/releases/download/v2.1.2/BlueInk_2.1.2_x64-setup.exe
     InstallerSha256: C63CCA0C325585FCBB4DACDC97E4D1C758A2CA870FA25ECA348BC71EC091E6D5
 ManifestType: installer
 ManifestVersion: 1.6.0

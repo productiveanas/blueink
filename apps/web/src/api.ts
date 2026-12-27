@@ -392,13 +392,13 @@ export const api = {
     reqJson<{ ok: boolean; tapLink: TapLinkInfo }>('/api/tap-link/rotate', {
       method: 'POST',
     }),
-  connectLanPeer: (lanUrl: string) =>
+  connectLanPeer: (lanUrl: string, peerName?: string, osLabel?: string) =>
     reqJson<{ ok: boolean; reqId?: string; lanUrl?: string; error?: string }>('/api/peers/connect', {
       method: 'POST',
-      body: JSON.stringify({ lanUrl }),
+      body: JSON.stringify({ lanUrl, peerName, osLabel }),
     }),
   pollLanPeer: (lanUrl: string, reqId: string) =>
-    reqJson<{ ok: boolean; status: string; lanUrl?: string }>(
+    reqJson<{ ok: boolean; status: string; lanUrl?: string; device?: PairedDevice }>(
       `/api/peers/poll?lanUrl=${encodeURIComponent(lanUrl)}&reqId=${encodeURIComponent(reqId)}`
     ),
   mobileRenameSelf: (name: string) =>

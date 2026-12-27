@@ -502,11 +502,13 @@ fn open_relay_conn(host: &str, port: u16, is_tls: bool) -> Result<PooledConn, St
         .map_err(|e| format!("DNS lookup failed for {}: {}", host, e))?
         .next()
         .ok_or_else(|| format!("No address resolved for {}", host))?;
-    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(6))
+    let connect_timeout = if is_tls { Duration::from_secs(6) } else { Duration::from_secs(3) };
+    let io_timeout = if is_tls { Duration::from_secs(10) } else { Duration::from_secs(6) };
+    let tcp = TcpStream::connect_timeout(&addr, connect_timeout)
         .map_err(|e| format!("Could not connect to {}: {}", host, e))?;
     let _ = tcp.set_nodelay(true);
-    let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = tcp.set_read_timeout(Some(io_timeout));
+    let _ = tcp.set_write_timeout(Some(io_timeout));
     let io = if is_tls {
         let cfg = shared_tls_client_config()?;
         let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
@@ -704,7 +706,7 @@ pub fn http_request_raw(
         "Content-Type: application/json\r\n"
     };
     let req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: BlueInk/2.1.1\r\n{}{}{}Content-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: BlueInk/2.1.2\r\n{}{}{}Content-Length: {}\r\nConnection: keep-alive\r\n\r\n",
         method, path, host_hdr, accept_hdr, ct_hdr, extras, body_bytes.len()
     );
     let pool_key = (host.clone(), port, is_tls);

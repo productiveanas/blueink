@@ -253,63 +253,68 @@ export function DevicesView({
                     e.target.value = '';
                   }}
                 />
-                <button
-                  type="button"
-                  className="btn primary"
-                  style={{ flex: 1 }}
-                  onClick={() => onSendFiles(dev, null)}
-                >
-                  <Send size={14} /> Send Files
-                </button>
-                {onSendFolder && (
+                <div className="device-actions-primary">
                   <button
                     type="button"
-                    className="btn"
-                    title="Send folder"
-                    aria-label={`Send folder to ${dev.name}`}
-                    onClick={() => onSendFolder(dev)}
+                    className="btn primary"
+                    onClick={() => onSendFiles(dev, null)}
                   >
-                    <FolderUp size={14} />
+                    <Send size={14} /> Send Files
                   </button>
-                )}
-                {onSendLink && (
+                  {onSendFolder && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => onSendFolder(dev)}
+                    >
+                      <FolderUp size={14} /> Send Folder
+                    </button>
+                  )}
+                </div>
+                <div className="device-actions-toolbar">
                   <button
                     type="button"
-                    className="btn"
-                    title="Open link on device"
-                    aria-label={`Send link to ${dev.name}`}
-                    onClick={() => onSendLink(dev)}
+                    className="device-tool-btn"
+                    title={dev.allowClipboard ? 'Open Clipboard' : 'Enable Clipboard'}
+                    aria-label={`Clipboard for ${dev.name}`}
+                    onClick={() => onOpenClipboard(dev)}
                   >
-                    <Link2 size={14} />
+                    <Clipboard size={14} />
+                    <span>Clipboard</span>
                   </button>
-                )}
-                <button
-                  type="button"
-                  className="btn"
-                  title={dev.allowClipboard ? 'Open Clipboard' : 'Enable Clipboard'}
-                  aria-label={`Clipboard for ${dev.name}`}
-                  onClick={() => onOpenClipboard(dev)}
-                >
-                  <Clipboard size={14} />
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  title="Rename & permissions"
-                  aria-label={`Permissions for ${dev.name}`}
-                  onClick={() => onOpenPermissions(dev)}
-                >
-                  <Settings2 size={14} />
-                </button>
-                <button
-                  type="button"
-                  className="btn danger-ghost"
-                  title="Disconnect device"
-                  aria-label={`Disconnect ${dev.name}`}
-                  onClick={() => onRemoveDevice(dev)}
-                >
-                  <Trash2 size={14} />
-                </button>
+                  {onSendLink && (
+                    <button
+                      type="button"
+                      className="device-tool-btn"
+                      title="Open link on device"
+                      aria-label={`Send link to ${dev.name}`}
+                      onClick={() => onSendLink(dev)}
+                    >
+                      <Link2 size={14} />
+                      <span>Link</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="device-tool-btn"
+                    title="Rename & permissions"
+                    aria-label={`Permissions for ${dev.name}`}
+                    onClick={() => onOpenPermissions(dev)}
+                  >
+                    <Settings2 size={14} />
+                    <span>Settings</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="device-tool-btn danger"
+                    title="Disconnect device"
+                    aria-label={`Disconnect ${dev.name}`}
+                    onClick={() => onRemoveDevice(dev)}
+                  >
+                    <Trash2 size={14} />
+                    <span>Remove</span>
+                  </button>
+                </div>
               </div>
             </div>
           );
