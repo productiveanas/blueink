@@ -72,6 +72,7 @@ import { DevicesView } from './components/DevicesView';
 import { TransferView } from './components/TransferView';
 import { FoldersView } from './components/FoldersView';
 import { ClipboardView } from './components/ClipboardView';
+import { AutomationPanel } from './components/AutomationPanel';
 import { MobileApp } from './components/MobileApp';
 import { formatBytes } from './utils/format';
 
@@ -1221,6 +1222,9 @@ export default function App() {
                   showToast(r.data.error || 'Could not create link');
                 }
               }}
+              syncRules={status.syncRules || []}
+              onRefreshSync={() => { refreshStatus(); }}
+              onToast={showToast}
               onDeleteShareLink={async (code) => {
                 await api.deleteShareLink(code);
                 await refreshShareLinks();
@@ -1744,6 +1748,14 @@ export default function App() {
                 </>
               )}
             </div>
+          )}
+
+          {isTauriDesktop() && (
+            <AutomationPanel
+              hooks={status.hooks || []}
+              onChanged={() => { refreshStatus(); }}
+              onToast={showToast}
+            />
           )}
 
           {isTauriDesktop() && (

@@ -1,0 +1,20 @@
+services:
+  blueink-relay:
+    build: .
+    container_name: blueink-blind-relay
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    environment:
+      BLUEINK_RELAY_PORT: "4320"
+    ports:
+      - "${BLUEINK_RELAY_PORT:-4320}:4320"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4320/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

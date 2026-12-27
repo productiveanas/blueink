@@ -1,0 +1,16 @@
+target/
+apps/web/node_modules/
+apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/target/
+.git/
+*.apk
+*.exe
+*.msi
+*.dmg
+*.AppImage
+*.deb
+*.rpm
+*.keystore
+*.jks
+.env
+.env.*

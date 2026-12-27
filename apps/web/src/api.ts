@@ -1,4 +1,6 @@
 import type {
+  AutomationHook,
+  BleNearbyPeer,
   ClipboardAutoSyncStatus,
   ClipboardEntry,
   DaemonStatus,
@@ -9,6 +11,7 @@ import type {
   SharedSpace,
   ShareLinkItem,
   SpacePermission,
+  SyncRule,
   TapLinkInfo,
   UpdateInfo,
 } from './types';
@@ -37,6 +40,9 @@ declare global {
       saveBase64ToDownloads?: (fileName: string, mime: string, dataB64: string) => string;
       openSavedFile?: (uriOrPath: string, mime: string) => boolean;
       downloadAndInstallUpdate?: (apkUrl: string, expectedSha256: string, version: string) => void;
+      isBleSupported?: () => boolean;
+      startBleProximity?: (pairCode: string, fingerprintHex: string) => boolean;
+      stopBleProximity?: () => void;
       openExternalUrl: (url: string) => boolean;
     };
     __blueinkHandleBack?: () => boolean;
@@ -418,6 +424,57 @@ export const api = {
       `/api/share/${encodeURIComponent(code)}/unlock`,
       { method: 'POST', body: JSON.stringify({ pin }) }
     ),
+  listHooks: () => reqJson<{ ok: boolean; hooks: AutomationHook[] }>('/api/hooks'),
+  createHook: (payload: {
+    name: string;
+    event: 'on_receive' | 'on_pair' | 'on_drop';
+    kind: 'webhook' | 'command';
+    target: string;
+    secret?: string;
+    allowLocalNetwork?: boolean;
+  }) =>
+    reqJson<{ ok: boolean; hook?: AutomationHook; hooks?: AutomationHook[]; error?: string }>('/api/hooks', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteHook: (id: string) =>
+    reqJson<{ ok: boolean; hooks?: AutomationHook[] }>(`/api/hooks/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  testHook: (id: string) =>
+    reqJson<{ ok: boolean; status?: string; error?: string }>(`/api/hooks/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+    }),
+  listSyncRules: () => reqJson<{ ok: boolean; rules: SyncRule[] }>('/api/sync/rules'),
+  createSyncRule: (payload: {
+    name?: string;
+    localPath: string;
+    peerLanUrl: string;
+    peerDeviceId?: string;
+    direction?: 'push' | 'two_way';
+    intervalSecs?: number;
+  }) =>
+    reqJson<{ ok: boolean; rule?: SyncRule; rules?: SyncRule[]; error?: string }>('/api/sync/rules', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteSyncRule: (id: string) =>
+    reqJson<{ ok: boolean; rules?: SyncRule[] }>(`/api/sync/rules/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  runSyncRule: (id: string) =>
+    reqJson<{ ok: boolean; filesSynced?: number; error?: string }>(`/api/sync/run/${encodeURIComponent(id)}`, {
+      method: 'POST',
+    }),
+  bleStatus: () =>
+    reqJson<{ ok: boolean; enabled: boolean; serviceUuid: string; nearbyCount: number; nearby: BleNearbyPeer[] }>(
+      '/api/ble/status'
+    ),
+  toggleBle: (enabled: boolean) =>
+    reqJson<{ ok: boolean; enabled: boolean }>('/api/ble/toggle', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    }),
 };
 
 export function uploadFileWithProgress(

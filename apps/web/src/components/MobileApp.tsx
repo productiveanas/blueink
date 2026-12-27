@@ -90,6 +90,8 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
   const [clipBurn, setClipBurn] = useState(false);
   const [handoffUrl, setHandoffUrl] = useState('');
   const [listening, setListening] = useState(false);
+  const [bleEnabled, setBleEnabled] = useState(false);
+  const [bleNearby, setBleNearby] = useState<{ fingerprintHex: string; pairCode: string; rssiDbm: number; closeRange: boolean } | null>(null);
   const [updateState, setUpdateState] = useState<AndroidUpdateState | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [pendingSharePaths, setPendingSharePaths] = useState<{ path: string; name: string }[]>([]);
@@ -108,6 +110,27 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
       api.mobileRenameSelf(realName.trim()).then(() => onRefreshStatus()).catch(() => {});
     }
   }, [status.deviceName, onRefreshStatus]);
+
+  // Listen for native Android BLE proximity handoff events (~30-50 cm)
+  useEffect(() => {
+    const onNearby = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ fingerprintHex: string; pairCode: string; rssiDbm: number; closeRange: boolean }>).detail;
+      if (detail?.pairCode) {
+        setBleNearby(detail);
+      }
+    };
+    const onBleStatus = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ enabled?: boolean; error?: string }>).detail;
+      if (typeof detail?.enabled === 'boolean') setBleEnabled(detail.enabled);
+      if (detail?.error) onToast(detail.error);
+    };
+    window.addEventListener('blueink-ble-nearby', onNearby);
+    window.addEventListener('blueink-ble-status', onBleStatus);
+    return () => {
+      window.removeEventListener('blueink-ble-nearby', onNearby);
+      window.removeEventListener('blueink-ble-status', onBleStatus);
+    };
+  }, [onToast]);
 
   // Guardrail 3: Handle Android system Back gesture gracefully
   useEffect(() => {
@@ -529,6 +552,59 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
                 {listening ? <MicOff size={16} /> : <Mic size={16} />}
                 {listening ? 'Listening… Tap to stop' : 'Listen for Nearby Sound'}
               </button>
+
+              <button
+                type="button"
+                className={`btn ${bleEnabled ? 'primary' : ''}`}
+                style={{ height: 42, width: '100%' }}
+                onClick={() => {
+                  const next = !bleEnabled;
+                  if (next) {
+                    const code = status.pairPin || hostCode || '000000';
+                    const ok = window.BlueInkAndroid?.startBleProximity?.(code, status.fingerprint || '');
+                    if (!ok && window.BlueInkAndroid?.isBleSupported && !window.BlueInkAndroid.isBleSupported()) {
+                      onToast('Turn on Bluetooth to use close-range discovery');
+                      return;
+                    }
+                    setBleEnabled(true);
+                    api.toggleBle(true).catch(() => {});
+                  } else {
+                    window.BlueInkAndroid?.stopBleProximity?.();
+                    setBleEnabled(false);
+                    setBleNearby(null);
+                    api.toggleBle(false).catch(() => {});
+                  }
+                }}
+              >
+                <Wifi size={15} />
+                {bleEnabled ? 'Close-Range BLE Active (~40 cm)' : 'Enable Close-Range BLE (~40 cm)'}
+              </button>
+              {bleNearby && (
+                <div className="nearby-peer-card" style={{ borderColor: 'var(--ok)' }}>
+                  <div className="device-avatar online" style={{ width: 36, height: 36 }}>
+                    <Smartphone size={16} />
+                  </div>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ fontWeight: 700, fontSize: '0.84rem' }}>
+                      {bleNearby.closeRange ? 'Device right next to you' : 'Nearby BlueInk device'}
+                    </div>
+                    <div className="mono" style={{ fontSize: '0.71rem', color: 'var(--text-muted)' }}>
+                      Code {bleNearby.pairCode} · {bleNearby.rssiDbm} dBm
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn sm primary"
+                    onClick={() => {
+                      const code = bleNearby.pairCode;
+                      setBleNearby(null);
+                      handleConnectCode(code);
+                    }}
+                  >
+                    Connect
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* Nearby on Wi-Fi via MulticastLock */}

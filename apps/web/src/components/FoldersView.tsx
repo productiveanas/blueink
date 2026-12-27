@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Check, Copy, FolderOpen, FolderPlus, Link2, Plus, Trash2 } from 'lucide-react';
-import type { PairedDevice, SharedSpace, ShareLinkItem, SpacePermission } from '../types';
+import type { PairedDevice, SharedSpace, ShareLinkItem, SpacePermission, SyncRule } from '../types';
+import { AutoSyncPanel } from './AutoSyncPanel';
 import { ModernSelect } from './ModernSelect';
 import { NativeDialog } from './NativeDialog';
 import { safeCopyText } from '../utils/safeBrowser';
@@ -24,6 +25,9 @@ interface FoldersViewProps {
     expiresIn?: string;
   }) => Promise<void>;
   onDeleteShareLink?: (code: string) => Promise<void>;
+  syncRules?: SyncRule[];
+  onRefreshSync?: () => void;
+  onToast?: (msg: string) => void;
 }
 
 const PERM_OPTIONS: { value: SpacePermission; label: string; description: string }[] = [
@@ -62,6 +66,9 @@ export function FoldersView({
   onToggleDeviceFolder,
   onCreateShareLink,
   onDeleteShareLink,
+  syncRules = [],
+  onRefreshSync,
+  onToast,
 }: FoldersViewProps) {
   const [linkTarget, setLinkTarget] = useState<SharedSpace | null>(null);
   const [linkMode, setLinkMode] = useState<'share' | 'drop_box'>('drop_box');
@@ -331,6 +338,12 @@ export function FoldersView({
           </button>
         </form>
       </NativeDialog>
+
+      <AutoSyncPanel
+        rules={syncRules}
+        onChanged={() => onRefreshSync?.()}
+        onToast={(msg) => onToast?.(msg)}
+      />
     </div>
   );
 }

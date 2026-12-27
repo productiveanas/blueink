@@ -1,0 +1,19 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: ProductiveAnas.BlueInk
+PackageVersion: 2.1.0
+PackageLocale: en-US
+Publisher: Productive Anas
+PublisherUrl: https://blueink.redlineseal.com
+PackageName: BlueInk
+PackageUrl: https://github.com/productiveanas/blueink
+License: MIT
+ShortDescription: Send files, folders, and clipboard text across your devices securely.
+Description: BlueInk lets you transfer files, folders, and clipboard text across Windows, macOS, Linux, Android, and web browsers over local Wi-Fi, hotspot, USB tethering, or an end-to-end encrypted blind relay.
+Tags:
+  - file-sharing
+  - local-first
+  - clipboard
+  - cross-platform
+  - encrypted
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

@@ -43,6 +43,40 @@ import kotlin.concurrent.thread
 
 class MainActivity : TauriActivity() {
     private var multicastLock: WifiManager.MulticastLock? = null
+    private var bleManager: BleProximityManager? = null
+    private var pendingBleArgs: Pair<String, String>? = null
+
+    private val blePermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val args = pendingBleArgs
+        pendingBleArgs = null
+        val allGranted = results.values.all { it }
+        if (allGranted && args != null) {
+            ensureBleManager().start(args.first, args.second)
+        } else {
+            notifyWeb("blueink-ble-status", JSONObject().apply {
+                put("enabled", false)
+                put("error", "Bluetooth permission denied")
+            })
+        }
+    }
+
+    private fun ensureBleManager(): BleProximityManager {
+        val existing = bleManager
+        if (existing != null) return existing
+        val mgr = BleProximityManager(applicationContext) { fp, code, rssi, closeRange ->
+            val obj = JSONObject().apply {
+                put("fingerprintHex", fp)
+                put("pairCode", code)
+                put("rssiDbm", rssi)
+                put("closeRange", closeRange)
+            }
+            notifyWeb("blueink-ble-nearby", obj)
+        }
+        bleManager = mgr
+        return mgr
+    }
     private var webViewRef: WebView? = null
     private var pendingFolderTarget: JSONObject? = null
     private var pendingWebPermRequest: PermissionRequest? = null
@@ -130,6 +164,7 @@ class MainActivity : TauriActivity() {
 
     override fun onPause() {
         releaseMulticastLock()
+        bleManager?.stop()
         super.onPause()
     }
 
@@ -713,6 +748,42 @@ class MainActivity : TauriActivity() {
                     })
                 }
             }
+        }
+
+        // Pillar 4D: Native Android BLE Proximity Discovery (~30-50 cm RSSI handoff)
+        @JavascriptInterface
+        fun isBleSupported(): Boolean {
+            return try { ensureBleManager().isSupported() } catch (_: Throwable) { false }
+        }
+
+        @JavascriptInterface
+        fun startBleProximity(pairCode: String, fingerprintHex: String): Boolean {
+            val needed = mutableListOf<String>()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                for (perm in arrayOf(
+                    Manifest.permission.BLUETOOTH_SCAN,
+                    Manifest.permission.BLUETOOTH_ADVERTISE,
+                    Manifest.permission.BLUETOOTH_CONNECT
+                )) {
+                    if (ContextCompat.checkSelfPermission(this@MainActivity, perm) != PackageManager.PERMISSION_GRANTED) {
+                        needed.add(perm)
+                    }
+                }
+            }
+            if (needed.isNotEmpty()) {
+                pendingBleArgs = pairCode to fingerprintHex
+                runOnUiThread { blePermLauncher.launch(needed.toTypedArray()) }
+                return true
+            }
+            val started = ensureBleManager().start(pairCode, fingerprintHex)
+            notifyWeb("blueink-ble-status", JSONObject().apply { put("enabled", started) })
+            return started
+        }
+
+        @JavascriptInterface
+        fun stopBleProximity() {
+            bleManager?.stop()
+            notifyWeb("blueink-ble-status", JSONObject().apply { put("enabled", false) })
         }
 
         @JavascriptInterface

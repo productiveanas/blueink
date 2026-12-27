@@ -17,7 +17,7 @@
   </a>
   &nbsp;
   <a href="https://github.com/productiveanas/blueink/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v2.0.1-0F172A?style=for-the-badge" alt="Release v2.0.1" />
+    <img src="https://img.shields.io/badge/Release-v2.1.0-0F172A?style=for-the-badge" alt="Release v2.1.0" />
   </a>
   &nbsp;
   <a href="https://blueink.redlineseal.com">
@@ -33,11 +33,11 @@ Grab the latest build directly from **[BlueInk Releases](https://github.com/prod
 
 | Platform | Download | Notes |
 | :--- | :--- | :--- |
-| **Windows 10 / 11 (x64)** | `BlueInk_2.0.0_x64-setup.exe` or `.msi` | Fixed Explorer right-click **Send with BlueInk** (auto-healed on launch), native drag-and-drop, Blind Drop Box links, Instant Handoff, Burn-After-Read, adaptive 3-tier UI (`>= 560px`), signed auto-updates, tray mode, and clipboard auto-sync. |
-| **macOS 14+ (Apple Silicon)** | `BlueInk_2.0.0_aarch64.dmg` | Drag **BlueInk** into **Applications**. Includes Blind Drop Box, Instant Handoff, Burn-After-Read, native drag-and-drop, and signed auto-updates. |
-| **Linux (x64)** | `BlueInk_2.0.0_amd64.AppImage` or `.deb` | Run directly or install via `.deb`. Headless CLI (`blueink`) stays free of desktop dependencies. |
-| **Android 7+ (arm64)** | `BlueInk_2.0.0_android-arm64.apk` | Native signed `.apk` with Scoped Storage folder picker (`ACTION_OPEN_DOCUMENT_TREE`), foreground service surviving screen lock, native Share Sheet (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`), and `MulticastLock` same-Wi-Fi discovery. |
-| **Phone / Tablet / Any Browser** | No install required | Open **[blueink.redlineseal.com](https://blueink.redlineseal.com)** (also hosts write-only **`/drop/<code>`** Blind Drop Boxes). |
+| **Windows 10 / 11 (x64)** | `BlueInk_2.1.0_x64-setup.exe` or `.msi` | Explorer right-click **Send with BlueInk**, native drag-and-drop, Blind Drop Box links, Instant Handoff, Burn-After-Read, `BLAKE3` Auto-Sync Folders, Automation Hooks, signed auto-updates, tray mode, and clipboard auto-sync. |
+| **macOS 14+ (Apple Silicon)** | `BlueInk_2.1.0_aarch64.dmg` | Drag **BlueInk** into **Applications**. Includes Auto-Sync Folders, Automation Hooks, Blind Drop Box, Instant Handoff, Burn-After-Read, and signed auto-updates. |
+| **Linux (x64)** | `BlueInk_2.1.0_amd64.AppImage` or `.deb` | Run directly or install via `.deb`. Headless CLI (`blueink`) stays free of desktop dependencies. |
+| **Android 7+ (arm64)** | `BlueInk_2.1.0_android-arm64.apk` | Dedicated mobile-first 4-tab UI, adaptive droplet icon, public `Downloads/BlueInk` saves, SHA-256 self-updater, Scoped Storage folder picker, foreground transfer service, Share Sheet (`ACTION_SEND`), and **BLE Proximity (~40 cm)** handoff. |
+| **Phone / Tablet / Any Browser** | No install required | Open **[blueink.redlineseal.com](https://blueink.redlineseal.com)** (also hosts write-only **`/drop/<code>`** Blind Drop Boxes). *Note: browser tabs cannot scan raw BLE/mDNS; use QR, 6-digit code, or Near-Field Sound.* |
 
 *Already running an older `v1.x` build? Open **Settings → Check → Update & Restart** to upgrade inside the app.*
 
@@ -76,22 +76,51 @@ Grab the latest build directly from **[BlueInk Releases](https://github.com/prod
 
 ### Everyday Users
 1. **PC + Phone:** Open BlueInk on your computer → click **Pair Device** → scan the QR code (or open **[blueink.redlineseal.com](https://blueink.redlineseal.com)** and enter the 6-digit code) → verify the matching `XXXX · XXXX` code → click **Accept**.
-2. **Offline Hotspot:** Turn off mobile data or connect your PC to your phone's hotspot (or USB tether). BlueInk switches to **Same Wi-Fi (Offline)** automatically and displays a direct IP QR code.
-3. **Quick Send:** Right-click any file or folder in Windows Explorer → **Send with BlueInk**, or share directly from your Android Gallery via **Share → BlueInk**.
-4. **Clipboard & Screenshots:** Use the **Clipboard** tab to send text, links, or `Ctrl+V` screenshots across devices.
+2. **Android Close-Range BLE (~40 cm):** On Android, tap **Enable Close-Range BLE (~40 cm)** on the **Connect** tab (Bluetooth must be on). Bring two BlueInk phones close together to see an instant **Connect** card.
+3. **Live Auto-Sync Folders:** Open **Shared Folders → Live Auto-Sync Folders** to mirror a local folder over LAN using `BLAKE3` delta checks and non-destructive conflict copies (`*.conflict-<device>-<ts>.*`).
+4. **Offline Hotspot / USB Tether:** Turn off mobile data or connect via phone hotspot or USB tether — BlueInk switches automatically and recovers in under 4 seconds.
+5. **Quick Send & Clipboard:** Right-click any file/folder in Windows Explorer → **Send with BlueInk**, share from Android via **Share → BlueInk**, or paste `Ctrl+V` screenshots straight into **Clipboard**.
 
-### Developers & Self-Hosters
-- Local engine: `crates/blueink-core` and `crates/blueink-daemon` (Rust).
-- Desktop shell: `apps/desktop/src-tauri` (Tauri v2 with signed updater, single-instance `--send` IPC, silent `--minimized` autostart, notifications, and Explorer integration).
-- UI: `apps/web` (React 19 + TypeScript + Vite).
-- Self-host the zero-disk encrypted relay: `blueink relay --port 4320` (`BLUEINK_RELAY_URL` overrides the endpoint; `BLUEINK_WEB_URL` overrides the guest web client URL).
+### CLI & Developers
+Use the single `blueink` binary for scripted transfers, one-time drops, and diagnostics (auto-detects your running desktop app on `:80` / `:4310` or pass `--port` / `BLUEINK_API_BASE`):
+```bash
+blueink status                                       # Daemon URL, active transfers, devices, sync rules
+blueink devices                                      # List paired devices & online status
+blueink send ./report.pdf --to "Pixel" --burn        # Queue one-time Burn-After-Read send
+blueink send ./photos --to http://192.168.1.40:4310  # Direct 4-stream LAN Turbo push (no pairing needed)
+blueink drop ./secret.env --burn --expires 5m        # One-time link + BLAKE3 hash (410 Gone after read)
+blueink drop ./inbox --receive-only --pin 4821       # Write-only Blind Drop Box link
+```
+
+- **Local API routes:** `/api/hooks` (SSRF-safe webhooks & zero-shell commands passing `BLUEINK_*` env vars), `/api/sync/rules`, `/api/sync/run/:id`, `/api/sync/manifest`, `/api/ble/status`, `/api/ble/toggle`, `/api/ble/report`, and `/api/ble/nearby`.
+- **Direct LAN Turbo speed (measured `v2.0.1` loopback CI):** `135.97 MB/s` (`0.735s` for 100 MB) on Windows, `2,809.81 MB/s` (`0.036s`) on Ubuntu; Smart-ZIP `50 MB` mixed media: `0.019s` Ubuntu / `0.480s` Windows; idle CLI RAM: `9.61 MiB`.
+
+### DevOps & Self-Hosters (Docker Relay & Package Managers)
+Run your own zero-disk end-to-end encrypted blind relay in one command:
+```bash
+docker compose up -d
+curl -fsS http://127.0.0.1:4320/healthz
+# {"ok":true,"service":"blueink-blind-relay","version":"2.1.0","mode":"zero-disk-memory-only","activeRooms":0}
+```
+Environment variables: `BLUEINK_RELAY_PORT` (default `4320`), `BLUEINK_RELAY_URL`, `BLUEINK_WEB_URL`, `BLUEINK_PORT`, `BLUEINK_API_BASE`, `BLUEINK_NO_BROWSER=1`.
+
+Package manager manifests live under [`manifests/`](manifests/) (stamped with real `SHA256SUMS.txt` hashes on every release):
+- **WinGet:** `manifests/winget/ProductiveAnas.BlueInk.*.yaml`
+- **Scoop:** `manifests/scoop/blueink.json`
+- **Homebrew (CLI & macOS Cask):** `manifests/homebrew/blueink.rb` and `manifests/homebrew/Casks/blueink.rb`
 
 ### Reviewers (60-Second Verification)
 ```bash
+node scripts/validate_manifests.mjs
 cd apps/web && npm install && npm run build && cd ../..
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
+cargo run --release --example bench_v201_speed
 ```
+
+### Works Today vs. Platform Limits
+- **Works Today:** Windows/macOS/Linux Desktop apps, signed Android `.apk` (with BLE Proximity, adaptive icon, Scoped Storage folder sends, foreground service, and SHA-256 self-updater), Web Companion (`blueink.redlineseal.com`), CLI power commands, Docker blind relay, SSRF-safe Automation Hooks, and `BLAKE3` Auto-Sync Folders.
+- **Honest Limits:** Browser tabs cannot run raw BLE advertising or mDNS UDP scans (use QR, 6-digit code, or Near-Field Sound). Single-tab headless Chrome WebRTC loopback caps around `0.50–0.59 MB/s` across `16–256 KB` chunk sizes due to Chromium's `dcsctp` pacing; Direct LAN Turbo avoids WebRTC entirely on local networks.
 
 ## License
 

@@ -141,11 +141,12 @@ fn handle_relay_conn(mut stream: TcpStream, store: Arc<Mutex<RelayStore>>) {
     }
 
     let path = head.full_path.split('?').next().unwrap_or("/");
-    if head.method == "GET" && path == "/relay/health" {
+    if head.method == "GET" && (path == "/relay/health" || path == "/healthz") {
         let st = store.lock().unwrap();
         let body = serde_json::json!({
             "ok": true,
             "service": "blueink-blind-relay",
+            "version": crate::APP_VERSION,
             "mode": "zero-disk-memory-only",
             "activeRooms": st.rooms.len(),
         });
@@ -412,7 +413,7 @@ impl AnywhereState {
     }
 }
 
-fn parse_http_url(url: &str) -> Result<(bool, String, u16, String), String> {
+pub(crate) fn parse_http_url(url: &str) -> Result<(bool, String, u16, String), String> {
     let (is_tls, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
     } else if let Some(r) = url.strip_prefix("http://") {

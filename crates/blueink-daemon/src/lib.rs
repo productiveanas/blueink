@@ -1,5 +1,9 @@
+pub mod autosync;
+pub mod ble_proximity;
+pub mod cli_commands;
 pub mod crypto_store;
 pub mod discovery;
+pub mod hooks;
 pub mod mdns;
 pub mod network;
 pub mod relay;
@@ -607,6 +611,10 @@ struct PersistedState {
     tap_enabled: bool,
     #[serde(default = "default_true")]
     nearby_visible: bool,
+    #[serde(default)]
+    hooks: Vec<hooks::AutomationHook>,
+    #[serde(default)]
+    sync_rules: Vec<autosync::SyncRule>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -762,6 +770,9 @@ pub struct DaemonState {
     pub drop_sessions: HashMap<String, DropBoxSession>,
     pub active_transfers: HashMap<String, ActiveTransfer>,
     pub turbo_handles: HashMap<String, TurboFileHandle>,
+    pub hooks: Vec<hooks::AutomationHook>,
+    pub sync_rules: Vec<autosync::SyncRule>,
+    pub ble: ble_proximity::BleState,
     pub timeline: Vec<String>,
 }
 
@@ -1142,6 +1153,8 @@ fn persist_state(st: &DaemonState) {
         tap_token: st.tap_token.clone(),
         tap_enabled: st.tap_enabled,
         nearby_visible: st.nearby_visible,
+        hooks: st.hooks.clone(),
+        sync_rules: st.sync_rules.clone(),
     };
     crypto_store::write_encrypted_state(path, &data, key);
 }
@@ -1393,6 +1406,8 @@ fn build_initial_state_with_store(
         raw_tap_token,
         tap_enabled,
         nearby_visible,
+        hooks_loaded,
+        sync_rules_loaded,
         restored,
     ) = match loaded {
         Some(p) => {
@@ -1434,6 +1449,8 @@ fn build_initial_state_with_store(
                     p.tap_token,
                     false,
                     true,
+                    p.hooks,
+                    p.sync_rules,
                     true,
                 )
             } else {
@@ -1454,6 +1471,8 @@ fn build_initial_state_with_store(
                     p.tap_token,
                     p.tap_enabled,
                     p.nearby_visible,
+                    p.hooks,
+                    p.sync_rules,
                     true,
                 )
             }
@@ -1480,6 +1499,8 @@ fn build_initial_state_with_store(
                 String::new(),
                 false,
                 true,
+                Vec::new(),
+                Vec::new(),
                 false,
             )
         }
@@ -1622,6 +1643,9 @@ fn build_initial_state_with_store(
         drop_sessions: HashMap::new(),
         active_transfers: HashMap::new(),
         turbo_handles: HashMap::new(),
+        hooks: hooks_loaded,
+        sync_rules: sync_rules_loaded,
+        ble: ble_proximity::BleState::default(),
         timeline: vec![start_msg],
     };
     persist_state(&st);
@@ -2330,6 +2354,14 @@ fn handle_client<S: Read + Write>(
                     entry.status = if accept { "accepted".into() } else { "declined".into() };
                 }
                 if accept {
+                    hooks::fire_hooks_async(&state, hooks::HookEventPayload {
+                        event: "on_pair".into(),
+                        file_name: String::new(),
+                        saved_path: String::new(),
+                        size_bytes: 0,
+                        device_name: dev_name.clone(),
+                        drop_code: String::new(),
+                    });
                     let now = unix_now();
                     let guest_hex_norm = guest_pub_opt
                         .as_deref()
@@ -3890,6 +3922,15 @@ fn handle_client<S: Read + Write>(
                 st.notification_seq = st.notification_seq.wrapping_add(1);
                 st.last_notification = Some(("File received".into(), format!("{} from {}", fname, sender_q)));
                 persist_state(&st);
+                drop(st);
+                hooks::fire_hooks_async(&state, hooks::HookEventPayload {
+                    event: "on_receive".into(),
+                    file_name: fname,
+                    saved_path: display_rel.clone(),
+                    size_bytes: final_size,
+                    device_name: sender_q,
+                    drop_code: String::new(),
+                });
                 write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "done": true, "sizeBytes": final_size, "savedPath": display_rel }), &cors);
             } else {
                 upsert_active_transfer(&state, &tx_id, &fname, "incoming", &sender_q, offset.saturating_add(written_chunk), total_bytes, "lan_turbo");
@@ -4246,6 +4287,9 @@ fn handle_client<S: Read + Write>(
                 "tapLink": if is_local { Some(tap_link_json(&st)) } else { None },
                 "nearbyVisible": if is_local { st.nearby_visible } else { false },
                 "firewall": if is_local { Some(st.cached_firewall.clone()) } else { None },
+                "hooks": if is_local { serde_json::to_value(&st.hooks).unwrap_or_default() } else { serde_json::json!([]) },
+                "syncRules": if is_local { serde_json::to_value(&st.sync_rules).unwrap_or_default() } else { serde_json::json!([]) },
+                "bleEnabled": if is_local { st.ble.enabled } else { false },
                 "webdavUrl": st.mount.webdav_endpoint,
                 "timeline": st.timeline,
             });
@@ -4840,6 +4884,254 @@ fn handle_client<S: Read + Write>(
             let n = f.read(&mut buf).unwrap_or(0);
             buf.truncate(n);
             write_http_bytes(&mut stream, "200 OK", "application/octet-stream", &buf, &cors);
+        }
+        ("GET", "/api/hooks") if is_local => {
+            let st = state.lock().unwrap();
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "hooks": st.hooks }), &cors);
+        }
+        ("POST", "/api/hooks") if is_local => {
+            let body = read_small_body(&mut stream, &head, 16 * 1024);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let event = v["event"].as_str().unwrap_or("on_receive").trim().to_string();
+            let kind = v["kind"].as_str().unwrap_or("webhook").trim().to_string();
+            let target = v["target"].as_str().unwrap_or("").trim().to_string();
+            let allow_local = v["allowLocalNetwork"].as_bool().unwrap_or(false);
+            if !hooks::valid_hook_event(&event) {
+                write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Invalid event (use on_receive, on_pair, or on_drop)" }), &cors);
+                return;
+            }
+            if !hooks::valid_hook_kind(&kind) {
+                write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Invalid kind (use webhook or command)" }), &cors);
+                return;
+            }
+            if target.is_empty() {
+                write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Target is required" }), &cors);
+                return;
+            }
+            if kind == "webhook" {
+                if let Err(err) = hooks::validate_webhook_url(&target, allow_local) {
+                    write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": err }), &cors);
+                    return;
+                }
+            }
+            let args: Vec<String> = v["args"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            let hook = hooks::AutomationHook {
+                id: format!("hk_{}", random_short_code(8)),
+                name: v["name"].as_str().map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or("Automation Hook").to_string(),
+                event,
+                kind,
+                target,
+                args,
+                secret: v["secret"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                allow_local_network: allow_local,
+                enabled: v["enabled"].as_bool().unwrap_or(true),
+                last_run_unix: None,
+                last_status: None,
+            };
+            let mut st = state.lock().unwrap();
+            st.hooks.push(hook.clone());
+            persist_state(&st);
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "hook": hook, "hooks": st.hooks }), &cors);
+        }
+        ("DELETE", p) if is_local && p.starts_with("/api/hooks/") => {
+            let id = p.trim_start_matches("/api/hooks/");
+            let mut st = state.lock().unwrap();
+            st.hooks.retain(|h| h.id != id);
+            persist_state(&st);
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "hooks": st.hooks }), &cors);
+        }
+        ("POST", p) if is_local && p.starts_with("/api/hooks/") && p.ends_with("/test") => {
+            let id = p.trim_start_matches("/api/hooks/").trim_end_matches("/test").trim_end_matches('/');
+            let hook_opt = state.lock().unwrap().hooks.iter().find(|h| h.id == id).cloned();
+            let Some(hook) = hook_opt else {
+                write_json(&mut stream, "404 Not Found", &serde_json::json!({ "ok": false, "error": "Hook not found" }), &cors);
+                return;
+            };
+            let payload = hooks::HookEventPayload {
+                event: hook.event.clone(),
+                file_name: "blueink-test.txt".into(),
+                saved_path: "blueink-test.txt".into(),
+                size_bytes: 128,
+                device_name: "BlueInk Test".into(),
+                drop_code: String::new(),
+            };
+            let res = hooks::execute_single_hook(&hook, &payload);
+            let status_txt = match &res {
+                Ok(msg) => format!("ok: {}", msg),
+                Err(err) => format!("err: {}", err),
+            };
+            let mut st = state.lock().unwrap();
+            if let Some(h) = st.hooks.iter_mut().find(|x| x.id == id) {
+                h.last_run_unix = Some(unix_now());
+                h.last_status = Some(status_txt.clone());
+            }
+            persist_state(&st);
+            match res {
+                Ok(msg) => write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "status": msg }), &cors),
+                Err(err) => write_json(&mut stream, "502 Bad Gateway", &serde_json::json!({ "ok": false, "error": err }), &cors),
+            }
+        }
+        ("GET", "/api/sync/rules") if is_local => {
+            let st = state.lock().unwrap();
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "rules": st.sync_rules }), &cors);
+        }
+        ("POST", "/api/sync/rules") if is_local => {
+            let body = read_small_body(&mut stream, &head, 8192);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let local_path = v["localPath"].as_str().unwrap_or("").trim().to_string();
+            let peer_lan_url = v["peerLanUrl"].as_str().unwrap_or("").trim().trim_end_matches('/').to_string();
+            if !PathBuf::from(&local_path).is_dir() {
+                write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Choose an existing local folder" }), &cors);
+                return;
+            }
+            if !(peer_lan_url.starts_with("http://") || peer_lan_url.starts_with("https://")) {
+                write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Peer URL must start with http:// or https://" }), &cors);
+                return;
+            }
+            let name = v["name"]
+                .as_str()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| {
+                    PathBuf::from(&local_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("SyncFolder")
+                        .to_string()
+                });
+            let rule = autosync::SyncRule {
+                id: format!("sy_{}", random_short_code(8)),
+                name,
+                local_path: fs::canonicalize(&local_path).unwrap_or_else(|_| PathBuf::from(&local_path)).to_string_lossy().to_string(),
+                peer_device_id: v["peerDeviceId"].as_str().unwrap_or("").trim().to_string(),
+                peer_lan_url,
+                direction: if v["direction"].as_str() == Some("two_way") { "two_way".into() } else { "push".into() },
+                enabled: v["enabled"].as_bool().unwrap_or(true),
+                interval_secs: v["intervalSecs"].as_u64().unwrap_or(15).max(5),
+                last_sync_unix: None,
+                last_status: None,
+                files_synced: 0,
+            };
+            let mut st = state.lock().unwrap();
+            st.sync_rules.push(rule.clone());
+            persist_state(&st);
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "rule": rule, "rules": st.sync_rules }), &cors);
+        }
+        ("DELETE", p) if is_local && p.starts_with("/api/sync/rules/") => {
+            let id = p.trim_start_matches("/api/sync/rules/");
+            let mut st = state.lock().unwrap();
+            st.sync_rules.retain(|r| r.id != id);
+            persist_state(&st);
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "rules": st.sync_rules }), &cors);
+        }
+        ("POST", p) if is_local && p.starts_with("/api/sync/run/") => {
+            let id = p.trim_start_matches("/api/sync/run/");
+            let rule_opt = state.lock().unwrap().sync_rules.iter().find(|r| r.id == id).cloned();
+            let Some(rule) = rule_opt else {
+                write_json(&mut stream, "404 Not Found", &serde_json::json!({ "ok": false, "error": "Sync rule not found" }), &cors);
+                return;
+            };
+            match autosync::sync_rule_once(&state, &rule) {
+                Ok(n) => {
+                    let mut st = state.lock().unwrap();
+                    if let Some(r) = st.sync_rules.iter_mut().find(|x| x.id == id) {
+                        r.last_sync_unix = Some(unix_now());
+                        r.files_synced = r.files_synced.saturating_add(n);
+                        r.last_status = Some(if n == 0 { "up to date".into() } else { format!("synced {} file(s)", n) });
+                    }
+                    persist_state(&st);
+                    write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "filesSynced": n }), &cors);
+                }
+                Err(err) => {
+                    let mut st = state.lock().unwrap();
+                    if let Some(r) = st.sync_rules.iter_mut().find(|x| x.id == id) {
+                        r.last_sync_unix = Some(unix_now());
+                        r.last_status = Some(format!("err: {}", err));
+                    }
+                    persist_state(&st);
+                    write_json(&mut stream, "502 Bad Gateway", &serde_json::json!({ "ok": false, "error": err }), &cors);
+                }
+            }
+        }
+        ("GET", "/api/sync/manifest") if !scoped_only => {
+            let folder_q = query_param(&head.full_path, "folder").unwrap_or_default();
+            let root_opt = {
+                let st = state.lock().unwrap();
+                st.sync_rules
+                    .iter()
+                    .find(|r| r.name == folder_q)
+                    .map(|r| PathBuf::from(&r.local_path))
+                    .or_else(|| {
+                        st.spaces
+                            .iter()
+                            .find(|s| s.name == folder_q)
+                            .map(|s| PathBuf::from(&s.root_path))
+                    })
+                    .or_else(|| {
+                        let sub = st.received_dir.join(folder_q.trim_matches('/'));
+                        if !folder_q.is_empty() && sub.is_dir() { Some(sub) } else { None }
+                    })
+            };
+            let Some(root) = root_opt else {
+                write_json(&mut stream, "404 Not Found", &serde_json::json!({ "ok": false, "files": [] }), &cors);
+                return;
+            };
+            let files = autosync::build_folder_manifest(&root);
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "folder": folder_q, "files": files }), &cors);
+        }
+        ("GET", "/api/ble/status") if is_local => {
+            let mut st = state.lock().unwrap();
+            let nearby = st.ble.list_nearby();
+            write_json(
+                &mut stream,
+                "200 OK",
+                &serde_json::json!({
+                    "ok": true,
+                    "enabled": st.ble.enabled,
+                    "serviceUuid": ble_proximity::BLUEINK_BLE_SERVICE_UUID,
+                    "closeRssiDbm": ble_proximity::BLE_CLOSE_RSSI_DBM,
+                    "nearbyCount": nearby.len(),
+                    "nearby": nearby,
+                }),
+                &cors,
+            );
+        }
+        ("POST", "/api/ble/toggle") if is_local => {
+            let body = read_small_body(&mut stream, &head, 1024);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let mut st = state.lock().unwrap();
+            st.ble.enabled = v["enabled"].as_bool().unwrap_or(!st.ble.enabled);
+            write_json(
+                &mut stream,
+                "200 OK",
+                &serde_json::json!({
+                    "ok": true,
+                    "enabled": st.ble.enabled,
+                    "serviceUuid": ble_proximity::BLUEINK_BLE_SERVICE_UUID,
+                }),
+                &cors,
+            );
+        }
+        ("POST", "/api/ble/report") if is_local => {
+            let body = read_small_body(&mut stream, &head, 4096);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let fp = v["fingerprintHex"].as_str().unwrap_or("");
+            let code = v["pairCode"].as_str().unwrap_or("");
+            let name = v["deviceName"].as_str().unwrap_or("Nearby BlueInk Device");
+            let rssi = v["rssiDbm"].as_i64().unwrap_or(-90) as i32;
+            let mut st = state.lock().unwrap();
+            st.ble.record_peer(fp, code, name, rssi);
+            let nearby = st.ble.list_nearby();
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "nearby": nearby }), &cors);
+        }
+        ("GET", "/api/ble/nearby") if is_local => {
+            let mut st = state.lock().unwrap();
+            let nearby = st.ble.list_nearby();
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "nearby": nearby }), &cors);
         }
         (m, p) if !scoped_only && (p == "/dav" || p.starts_with("/dav/")) => {
             handle_webdav(&mut stream, &head, m, p, range_hdr.as_deref(), &state);
@@ -5601,6 +5893,15 @@ fn handle_anywhere_rpc(
                 st.notification_seq = st.notification_seq.wrapping_add(1);
                 st.last_notification = Some(("File received".into(), format!("{} from {}", fname, dev_name)));
                 persist_state(&st);
+                drop(st);
+                hooks::fire_hooks_async(state, hooks::HookEventPayload {
+                    event: "on_receive".into(),
+                    file_name: fname,
+                    saved_path: display_rel.clone(),
+                    size_bytes: written,
+                    device_name: dev_name,
+                    drop_code: String::new(),
+                });
             } else {
                 upsert_active_transfer(state, &tx_id, &tx_fname, "incoming", &dev_name, written, total_req, "relay");
             }
@@ -6096,6 +6397,15 @@ fn handle_drop_box_rpc(
                 st.notification_seq = st.notification_seq.wrapping_add(1);
                 st.last_notification = Some(("Drop Box file received".into(), format!("{} → {}", fname, space_name)));
                 persist_state(&st);
+                drop(st);
+                hooks::fire_hooks_async(state, hooks::HookEventPayload {
+                    event: "on_drop".into(),
+                    file_name: fname,
+                    saved_path: display_rel.clone(),
+                    size_bytes: written,
+                    device_name: format!("Drop Box ({})", space_name),
+                    drop_code: code.to_string(),
+                });
             } else {
                 upsert_active_transfer(state, &drop_tx_id, &drop_fname, "incoming", &format!("Drop Box ({})", space_name), written, total_req, "drop_box");
             }
@@ -6788,6 +7098,7 @@ pub fn start_daemon_with_config(cfg: DaemonStartConfig) -> Result<DaemonHandle, 
     }
 
     spawn_anywhere_worker(Arc::clone(&state));
+    autosync::spawn_autosync_worker(Arc::clone(&state));
 
     // Lightweight 2.5s background network watcher so hotspot / Wi-Fi / USB-tether IP switches
     // propagate live in < 4 seconds with zero restart.

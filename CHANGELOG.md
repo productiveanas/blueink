@@ -2,6 +2,18 @@
 
 All notable changes to BlueInk follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.1.0] - 2026-12-27
+### Added
+- **CLI Power Commands (`cli_commands.rs`):** Added `blueink status`, `blueink devices`, `blueink send <path> [--to <device|lan-url>] [--burn]`, `blueink drop <path> [--burn] [--receive-only] [--pin] [--expires]`, `blueink --help`, and `blueink --version`.
+- **1-Command Self-Hosted Blind Relay Docker (`Dockerfile`, `docker-compose.yml`):** Multi-stage non-root container (`read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `128m` memory cap) with `GET /healthz` and `GET /relay/health` returning JSON status & version.
+- **Secure Automation Hooks (`hooks.rs`):** Trigger webhooks (with strict SSRF validator blocking non-HTTP(S), link-local/cloud metadata IPs, and private/loopback ranges unless opted in, plus `BLAKE3` keyed signatures) or direct zero-shell local commands passing `BLUEINK_*` environment variables on `on_receive`, `on_pair`, and `on_drop`. Added **Automation Hooks** panel in Desktop Settings.
+- **`BLAKE3` Live Auto-Sync Folders (`autosync.rs`):** Recursive folder manifest hashing (skipping `.git`, `node_modules`, `.blueink.part`), delta LAN Turbo pushes, non-destructive conflict copies (`<stem>.conflict-<peer>-<ts><ext>`), background worker, and **Live Auto-Sync Folders** panel inside **Shared Folders**.
+- **BLE Proximity Discovery (~30–50 cm RSSI Handoff):** Canonical `0000b1e1-0000-1000-8000-00805f9b34fb` beacon codec + `/api/ble/*` daemon endpoints (`ble_proximity.rs`), native Android `BleProximityManager.kt` with Android 12+ runtime permissions (`neverForLocation`), and live **Close-Range BLE (~40 cm)** toggle + nearby card in `MobileApp.tsx`.
+- **Package Manager Manifests (`manifests/`):** Added Scoop (`blueink.json`), Homebrew CLI formula & macOS desktop cask (`blueink.rb`), WinGet 1.6 multi-file YAML manifests, `scripts/validate_manifests.mjs` (run in CI), and `scripts/stamp_manifests.mjs` for real release SHA-256 stamping.
+
+### Changed
+- Switched macOS CI and release runners from `macos-15` to `macos-14` to avoid free-tier runner queue cancellations, and expanded `release.yml` `SHA256SUMS.txt` to hash desktop installers, Android APK, and CLIs.
+
 ## [2.0.1] - 2026-12-26
 ### Added
 - **Dedicated Mobile-First Android App UI (`MobileApp.tsx`):** Replaced the desktop sidebar layout on Android with a clean edge-to-edge 4-tab mobile experience (**Connect**, **Send**, **Folders**, **Clipboard**) with safe-area insets, `overscroll-behavior-y: contain`, real prettified phone model name, nearby Wi-Fi PC auto-discovery (connecting cleanly via local Rust proxy so Android 15 never blocks cleartext LAN traffic), **Scan QR Code** camera sheet (`BarcodeDetector` + `jsQR` pure-JS fallback), 6-digit code entry, Near-Field Sound listen, secondary **Receive on This Phone (Host Mode)** sheet, and public **`Downloads/BlueInk`** saving (`MediaStore`) with 1-tap **Open**.

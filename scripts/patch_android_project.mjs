@@ -24,6 +24,7 @@ fs.mkdirSync(anyDpiDir, { recursive: true });
 fs.copyFileSync(path.join(srcDir, 'res/xml/network_security_config.xml'), path.join(xmlDir, 'network_security_config.xml'));
 fs.copyFileSync(path.join(srcDir, 'res/xml/file_paths.xml'), path.join(xmlDir, 'file_paths.xml'));
 fs.copyFileSync(path.join(srcDir, 'BlueInkTransferService.kt'), path.join(pkgDir, 'BlueInkTransferService.kt'));
+fs.copyFileSync(path.join(srcDir, 'BleProximityManager.kt'), path.join(pkgDir, 'BleProximityManager.kt'));
 fs.copyFileSync(path.join(srcDir, 'MainActivity.kt'), path.join(pkgDir, 'MainActivity.kt'));
 
 // Copy BlueInk Adaptive Droplet Icon XML drawables & mipmap-anydpi-v26 descriptors
@@ -83,14 +84,29 @@ const permissions = [
   'android.permission.CAMERA',
   'android.permission.RECORD_AUDIO',
   'android.permission.REQUEST_INSTALL_PACKAGES',
+  'android.permission.BLUETOOTH_SCAN',
+  'android.permission.BLUETOOTH_ADVERTISE',
+  'android.permission.BLUETOOTH_CONNECT',
 ];
 const missingPerms = permissions
   .filter((p) => !manifest.includes(`android:name="${p}"`))
-  .map((p) => `    <uses-permission android:name="${p}" />`)
+  .map((p) =>
+    p === 'android.permission.BLUETOOTH_SCAN'
+      ? `    <uses-permission android:name="${p}" android:usesPermissionFlags="neverForLocation" />`
+      : `    <uses-permission android:name="${p}" />`
+  )
   .join('\n');
+
+const bleLegacy = `
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />`;
 
 if (missingPerms) {
   manifest = manifest.replace(/<application/, `${missingPerms}\n    <application`);
+}
+if (!manifest.includes('android.hardware.bluetooth_le')) {
+  manifest = manifest.replace(/<application/, `${bleLegacy}\n    <application`);
 }
 
 if (!manifest.includes('android:networkSecurityConfig')) {

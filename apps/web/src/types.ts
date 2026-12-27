@@ -154,6 +154,43 @@ export interface DiscoveredPeer {
   last_seen_unix: number;
 }
 
+export interface AutomationHook {
+  id: string;
+  name: string;
+  event: 'on_receive' | 'on_pair' | 'on_drop';
+  kind: 'webhook' | 'command';
+  target: string;
+  args: string[];
+  secret?: string | null;
+  allowLocalNetwork: boolean;
+  enabled: boolean;
+  lastRunUnix?: number | null;
+  lastStatus?: string | null;
+}
+
+export interface SyncRule {
+  id: string;
+  name: string;
+  localPath: string;
+  peerDeviceId: string;
+  peerLanUrl: string;
+  direction: 'push' | 'two_way';
+  enabled: boolean;
+  intervalSecs: number;
+  lastSyncUnix?: number | null;
+  lastStatus?: string | null;
+  filesSynced: number;
+}
+
+export interface BleNearbyPeer {
+  fingerprintHex: string;
+  pairCode: string;
+  deviceName: string;
+  rssiDbm: number;
+  closeRange: boolean;
+  lastSeenUnix: number;
+}
+
 export interface TapLinkInfo {
   enabled: boolean;
   connected: boolean;
@@ -201,6 +238,9 @@ export interface DaemonStatus {
   tapLink?: TapLinkInfo | null;
   nearbyVisible?: boolean;
   firewall: FirewallStatus | null;
+  hooks?: AutomationHook[];
+  syncRules?: SyncRule[];
+  bleEnabled?: boolean;
   webdavUrl: string;
   timeline: string[];
 }

@@ -36,7 +36,7 @@ jobs:
           - os: windows-latest
             bin: blueink.exe
             asset: blueink-cli-windows-x64.exe
-          - os: macos-15
+          - os: macos-14
             bin: blueink
             asset: blueink-cli-macos-arm64
           - os: ubuntu-latest
@@ -163,7 +163,15 @@ jobs:
           fi
           cd dist
           sha256sum blueink-* BlueInk_* 2>/dev/null > SHA256SUMS.txt || sha256sum * > SHA256SUMS.txt
+          # Also hash desktop installers uploaded by tauri-action onto the release
+          gh release download "${{ github.ref_name }}" --dir /tmp/rel-assets --pattern '*.exe' --pattern '*.msi' --pattern '*.dmg' --pattern '*.AppImage' --pattern '*.deb' 2>/dev/null || true
+          if ls /tmp/rel-assets/* >/dev/null 2>&1; then
+            (cd /tmp/rel-assets && sha256sum *) >> SHA256SUMS.txt
+          fi
+          sort -u -k2 SHA256SUMS.txt -o SHA256SUMS.txt
           cat SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - uses: softprops/action-gh-release@v2
         if: hashFiles('dist/*') != ''
         with:
