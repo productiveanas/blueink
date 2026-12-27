@@ -2780,6 +2780,7 @@ fn handle_client<S: Read + Write>(
                         "Nearby Device".into()
                     };
                     let mut st = state.lock().unwrap();
+                    let prev_token = st.lan_peers.get(&raw_url).and_then(|p| p.session_token.clone());
                     st.lan_peers.insert(
                         raw_url.clone(),
                         LanPeerSession {
@@ -2787,7 +2788,7 @@ fn handle_client<S: Read + Write>(
                             device_name: resolved_name,
                             req_id: req_id.clone(),
                             status: "pending".into(),
-                            session_token: st.lan_peers.get(&raw_url).and_then(|p| p.session_token.clone()),
+                            session_token: prev_token,
                             updated_unix: unix_now(),
                         },
                     );
@@ -9420,8 +9421,10 @@ mod tests {
 
         let pc_state = Arc::new(Mutex::new(build_initial_state_with_store(0, false, pc_dir.clone(), None, false, None)));
         let ph_state = Arc::new(Mutex::new(build_initial_state_with_store(0, false, ph_dir.clone(), None, false, None)));
-        pc_state.lock().unwrap().identity = DeviceIdentity::from_secret_bytes("Desk-PC", pc_state.lock().unwrap().identity.secret_bytes());
-        ph_state.lock().unwrap().identity = DeviceIdentity::from_secret_bytes("Pixel-Phone", ph_state.lock().unwrap().identity.secret_bytes());
+        let pc_sec = pc_state.lock().unwrap().identity.secret_bytes();
+        let ph_sec = ph_state.lock().unwrap().identity.secret_bytes();
+        pc_state.lock().unwrap().identity = DeviceIdentity::from_secret_bytes("Desk-PC", pc_sec);
+        ph_state.lock().unwrap().identity = DeviceIdentity::from_secret_bytes("Pixel-Phone", ph_sec);
 
         let pc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let pc_port = pc_listener.local_addr().unwrap().port();
