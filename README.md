@@ -7,8 +7,8 @@
 </p>
 
 <p align="center">
-  <strong>Send files, screenshots, folders, and clipboard text across your devices.</strong><br />
-  Works on Windows, macOS, Linux, iOS, and Android — online, over local Wi-Fi, or offline via mobile hotspot and USB tethering. Encrypted, private, and free.
+  <strong>Send files, folders, and clipboard text across Windows, Mac, Linux, Android, and any browser.</strong><br />
+  Encrypted, offline-ready, zero cloud fees — works over local Wi-Fi, hotspot, USB tethering, or encrypted relay.
 </p>
 
 <p align="center">
@@ -17,7 +17,7 @@
   </a>
   &nbsp;
   <a href="https://github.com/productiveanas/blueink/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v2.1.0-0F172A?style=for-the-badge" alt="Release v2.1.0" />
+    <img src="https://img.shields.io/badge/Release-v2.1.3-0F172A?style=for-the-badge" alt="Release v2.1.3" />
   </a>
   &nbsp;
   <a href="https://blueink.redlineseal.com">
@@ -33,11 +33,11 @@ Grab the latest build directly from **[BlueInk Releases](https://github.com/prod
 
 | Platform | Download | Notes |
 | :--- | :--- | :--- |
-| **Windows 10 / 11 (x64)** | `BlueInk_2.1.0_x64-setup.exe` or `.msi` | Explorer right-click **Send with BlueInk**, native drag-and-drop, Blind Drop Box links, Instant Handoff, Burn-After-Read, `BLAKE3` Auto-Sync Folders, Automation Hooks, signed auto-updates, tray mode, and clipboard auto-sync. |
-| **macOS 14+ (Apple Silicon)** | `BlueInk_2.1.0_aarch64.dmg` | Drag **BlueInk** into **Applications**. Includes Auto-Sync Folders, Automation Hooks, Blind Drop Box, Instant Handoff, Burn-After-Read, and signed auto-updates. |
-| **Linux (x64)** | `BlueInk_2.1.0_amd64.AppImage` or `.deb` | Run directly or install via `.deb`. Headless CLI (`blueink`) stays free of desktop dependencies. |
-| **Android 7+ (arm64)** | `BlueInk_2.1.0_android-arm64.apk` | Dedicated mobile-first 4-tab UI, adaptive droplet icon, public `Downloads/BlueInk` saves, SHA-256 self-updater, Scoped Storage folder picker, foreground transfer service, Share Sheet (`ACTION_SEND`), and **BLE Proximity (~40 cm)** handoff. |
-| **Phone / Tablet / Any Browser** | No install required | Open **[blueink.redlineseal.com](https://blueink.redlineseal.com)** (also hosts write-only **`/drop/<code>`** Blind Drop Boxes). *Note: browser tabs cannot scan raw BLE/mDNS; use QR, 6-digit code, or Near-Field Sound.* |
+| **Windows 10 / 11 (x64)** | `BlueInk_2.1.3_x64-setup.exe` or `.msi` | Explorer right-click **Send with BlueInk**, per-exe Windows Firewall cleanup, native drag-and-drop, Blind Drop Box links, Instant Handoff, Burn-After-Read, `BLAKE3` Auto-Sync Folders, Automation Hooks, signed auto-updates, tray mode, and clipboard auto-sync. |
+| **macOS 14+ (Apple Silicon)** | `BlueInk_2.1.3_aarch64.dmg` | Drag **BlueInk** into **Applications**. Includes Auto-Sync Folders, Automation Hooks, Blind Drop Box, Instant Handoff, Burn-After-Read, real UDP sender discovery, and signed auto-updates. |
+| **Linux (x64)** | `BlueInk_2.1.3_amd64.AppImage` or `.deb` | Run directly or install via `.deb`. Headless CLI (`blueink`) stays free of desktop dependencies. |
+| **Android 7+ (arm64)** | `BlueInk_2.1.3_android-arm64.apk` | Dedicated mobile-first 4-tab UI, adaptive droplet icon, zero-OOM streaming saves straight to `Downloads/BlueInk`, bidirectional WebRTC P2P + automatic LAN → Encrypted Relay fallback, SHA-256 self-updater, Scoped Storage folder picker, foreground transfer service, Share Sheet (`ACTION_SEND`), and **BLE Proximity (~40 cm)** handoff. |
+| **Phone / Tablet / Any Browser** | No install required | Open **[blueink.redlineseal.com](https://blueink.redlineseal.com)** (unified Light/Dark theme + write-only **`/drop/<code>`** Blind Drop Boxes). *Note: browser tabs cannot scan raw BLE/mDNS; use QR, 6-digit code, or Near-Field Sound.* |
 
 *Already running an older `v1.x` build? Open **Settings → Check → Update & Restart** to upgrade inside the app.*
 
@@ -100,7 +100,7 @@ Run your own zero-disk end-to-end encrypted blind relay in one command:
 ```bash
 docker compose up -d
 curl -fsS http://127.0.0.1:4320/healthz
-# {"ok":true,"service":"blueink-blind-relay","version":"2.1.0","mode":"zero-disk-memory-only","activeRooms":0}
+# {"ok":true,"service":"blueink-blind-relay","version":"2.1.3","mode":"zero-disk-memory-only","activeRooms":0}
 ```
 Environment variables: `BLUEINK_RELAY_PORT` (default `4320`), `BLUEINK_RELAY_URL`, `BLUEINK_WEB_URL`, `BLUEINK_PORT`, `BLUEINK_API_BASE`, `BLUEINK_NO_BROWSER=1`.
 
