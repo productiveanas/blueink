@@ -6,7 +6,7 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/productiveanas/blueink/releases/download/v2.1.0/blueink-cli-windows-x64.exe#/blueink.exe",
-      "hash": "PENDING_RELEASE_SHA256_WINDOWS_CLI"
+      "hash": "0eded17d831f057d78cf8625f61489961ec9a9050ece667474da13273b22c6fb"
     }
   },
   "bin": "blueink.exe",
