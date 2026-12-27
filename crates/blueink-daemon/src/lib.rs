@@ -7494,6 +7494,8 @@ mod tests {
             tap_token: String::new(),
             tap_enabled: false,
             nearby_visible: true,
+            hooks: vec![],
+            sync_rules: vec![],
         };
         crypto_store::write_encrypted_state(&state_dir.join("state.enc"), &legacy, &key);
         let migrated = build_initial_state_with_store(0, false, rec_dir.clone(), Some(state_dir.clone()), false, None);
@@ -7641,6 +7643,8 @@ mod tests {
             tap_token: String::new(),
             tap_enabled: false,
             nearby_visible: true,
+            hooks: vec![],
+            sync_rules: vec![],
         };
         crypto_store::write_encrypted_state(&state_dir.join("state.enc"), &ps, &key);
         let loaded = build_initial_state_with_store(0, false, rec_dir.clone(), Some(state_dir.clone()), false, None);
