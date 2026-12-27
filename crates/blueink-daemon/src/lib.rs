@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 pub mod autosync;
 pub mod ble_proximity;
 pub mod cli_commands;

@@ -36,7 +36,7 @@ jobs:
           - os: windows-latest
             bin: blueink.exe
             asset: blueink-cli-windows-x64.exe
-          - os: macos-14
+          - os: macos-15
             bin: blueink
             asset: blueink-cli-macos-arm64
           - os: ubuntu-latest
