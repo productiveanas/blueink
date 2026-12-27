@@ -107,7 +107,7 @@ impl BleState {
     pub fn list_nearby(&mut self) -> Vec<BleNearbyPeer> {
         self.prune(unix_now());
         let mut v: Vec<BleNearbyPeer> = self.peers.values().cloned().collect();
-        v.sort_by(|a, b| b.rssi_dbm.cmp(&a.rssi_dbm));
+        v.sort_by_key(|a| std::cmp::Reverse(a.rssi_dbm));
         v
     }
 }
