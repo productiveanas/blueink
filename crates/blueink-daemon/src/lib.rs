@@ -2351,10 +2351,6 @@ fn handle_client<S: Read + Write>(
                         return;
                     }
                 }
-                let mut st = state.lock().unwrap();
-                if let Some(entry) = st.pending_requests.iter_mut().find(|r| r.req_id == req_id) {
-                    entry.status = if accept { "accepted".into() } else { "declined".into() };
-                }
                 if accept {
                     hooks::fire_hooks_async(&state, hooks::HookEventPayload {
                         event: "on_pair".into(),
@@ -2364,6 +2360,12 @@ fn handle_client<S: Read + Write>(
                         device_name: dev_name.clone(),
                         drop_code: String::new(),
                     });
+                }
+                let mut st = state.lock().unwrap();
+                if let Some(entry) = st.pending_requests.iter_mut().find(|r| r.req_id == req_id) {
+                    entry.status = if accept { "accepted".into() } else { "declined".into() };
+                }
+                if accept {
                     let now = unix_now();
                     let guest_hex_norm = guest_pub_opt
                         .as_deref()
