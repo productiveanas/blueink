@@ -7427,7 +7427,7 @@ fn push_http_body_lan_zero_copy<R: Read>(
 
     if is_chunked {
         let mut raw_leftover = head.initial_body.clone();
-        let mut read_line = |s: &mut R, leftover: &mut Vec<u8>| -> Result<String, String> {
+        let read_line = |s: &mut R, leftover: &mut Vec<u8>| -> Result<String, String> {
             loop {
                 if let Some(pos) = leftover.iter().position(|&b| b == b'\n') {
                     let line = String::from_utf8_lossy(&leftover[..=pos]).to_string();
@@ -8235,6 +8235,7 @@ mod tests {
             nearby_visible: true,
             hooks: vec![],
             sync_rules: vec![],
+            lan_peers: HashMap::new(),
         };
         crypto_store::write_encrypted_state(&state_dir.join("state.enc"), &legacy, &key);
         let migrated = build_initial_state_with_store(0, false, rec_dir.clone(), Some(state_dir.clone()), false, None);
@@ -8384,6 +8385,7 @@ mod tests {
             nearby_visible: true,
             hooks: vec![],
             sync_rules: vec![],
+            lan_peers: HashMap::new(),
         };
         crypto_store::write_encrypted_state(&state_dir.join("state.enc"), &ps, &key);
         let loaded = build_initial_state_with_store(0, false, rec_dir.clone(), Some(state_dir.clone()), false, None);
