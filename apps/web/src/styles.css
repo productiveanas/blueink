@@ -1283,6 +1283,7 @@ dialog::backdrop {
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   padding: 18px;
+  min-width: 0;
   box-shadow: var(--shadow-sm);
   display: flex;
   flex-direction: column;
@@ -1401,6 +1402,7 @@ dialog::backdrop {
 .device-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
