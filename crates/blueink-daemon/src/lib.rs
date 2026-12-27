@@ -3718,6 +3718,11 @@ fn handle_client<S: Read + Write>(
                 return;
             };
             let display_rel = safe_rel.to_string_lossy().replace('\\', "/");
+            if let Some(sub_parent) = safe_rel.parent() {
+                if !sub_parent.as_os_str().is_empty() {
+                    let _ = fs::create_dir_all(root.join(sub_parent));
+                }
+            }
             let Some(safe_dest) = resolve_jailed_write_target(&root, &display_rel) else {
                 write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Invalid destination" }), &cors);
                 return;
@@ -3791,6 +3796,11 @@ fn handle_client<S: Read + Write>(
                 return;
             };
             let display_rel = safe_rel.to_string_lossy().replace('\\', "/");
+            if let Some(sub_parent) = safe_rel.parent() {
+                if !sub_parent.as_os_str().is_empty() {
+                    let _ = fs::create_dir_all(root.join(sub_parent));
+                }
+            }
             let Some(safe_dest) = resolve_jailed_write_target(&root, &display_rel) else {
                 write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Path outside received directory" }), &cors);
                 return;
@@ -8327,13 +8337,13 @@ mod tests {
             &state,
             &format!("http://127.0.0.1:{}", port),
             &payload_path,
-            "turbo_test.bin",
+            "nested_sync/turbo_test.bin",
             payload.len() as u64,
             "TestPhone",
             "",
         )
         .unwrap();
-        assert_eq!(fs::read(recv_dir.join("turbo_test.bin")).unwrap(), payload);
+        assert_eq!(fs::read(recv_dir.join("nested_sync").join("turbo_test.bin")).unwrap(), payload);
 
         let _ = fs::remove_dir_all(&base);
     }
