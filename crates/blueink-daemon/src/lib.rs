@@ -582,6 +582,19 @@ pub struct PendingConsentRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanPeerSession {
+    pub lan_url: String,
+    pub device_name: String,
+    #[serde(default)]
+    pub req_id: String,
+    pub status: String, // "pending" | "accepted" | "declined"
+    #[serde(default)]
+    pub session_token: Option<String>,
+    pub updated_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedState {
     identity_secret_hex: String,
     session_hashes: HashSet<String>,
@@ -617,6 +630,8 @@ struct PersistedState {
     hooks: Vec<hooks::AutomationHook>,
     #[serde(default)]
     sync_rules: Vec<autosync::SyncRule>,
+    #[serde(default)]
+    lan_peers: HashMap<String, LanPeerSession>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -749,6 +764,7 @@ pub struct DaemonState {
     pub cached_firewall: FirewallStatus,
     pub received_dir: PathBuf,
     pub paired_devices: Vec<PairedDevice>,
+    pub lan_peers: HashMap<String, LanPeerSession>,
     pub outbound_offers: Vec<OutboundOffer>,
     pub transfer_history: Vec<TransferRecord>,
     pub notification_seq: u64,
@@ -1157,6 +1173,7 @@ fn persist_state(st: &DaemonState) {
         nearby_visible: st.nearby_visible,
         hooks: st.hooks.clone(),
         sync_rules: st.sync_rules.clone(),
+        lan_peers: st.lan_peers.clone(),
     };
     crypto_store::write_encrypted_state(path, &data, key);
 }
@@ -1410,6 +1427,7 @@ fn build_initial_state_with_store(
         nearby_visible,
         hooks_loaded,
         sync_rules_loaded,
+        lan_peers_loaded,
         restored,
     ) = match loaded {
         Some(p) => {
@@ -1453,6 +1471,7 @@ fn build_initial_state_with_store(
                     true,
                     p.hooks,
                     p.sync_rules,
+                    p.lan_peers,
                     true,
                 )
             } else {
@@ -1475,6 +1494,7 @@ fn build_initial_state_with_store(
                     p.nearby_visible,
                     p.hooks,
                     p.sync_rules,
+                    p.lan_peers,
                     true,
                 )
             }
@@ -1503,6 +1523,7 @@ fn build_initial_state_with_store(
                 true,
                 Vec::new(),
                 Vec::new(),
+                HashMap::new(),
                 false,
             )
         }
@@ -1622,6 +1643,7 @@ fn build_initial_state_with_store(
         cached_firewall,
         received_dir,
         paired_devices,
+        lan_peers: lan_peers_loaded,
         outbound_offers: Vec::new(),
         transfer_history,
         notification_seq: 0,
@@ -1705,11 +1727,21 @@ fn extract_cookie(cookie_hdr: &str, name: &str) -> Option<String> {
     None
 }
 
-fn is_authorized(is_local: bool, cookie_hdr: &str, st: &DaemonState) -> bool {
+fn extract_auth_token(head: &HttpHead, cookie_hdr: &str) -> Option<String> {
+    if let Some(tok) = head.header("x-blueink-device-token") {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    extract_cookie(cookie_hdr, "blueink_session")
+}
+
+fn is_authorized(is_local: bool, head: &HttpHead, cookie_hdr: &str, st: &DaemonState) -> bool {
     if is_local {
         return true;
     }
-    extract_cookie(cookie_hdr, "blueink_session")
+    extract_auth_token(head, cookie_hdr)
         .map(|tok| st.session_hashes.contains(&hash_session_token(&tok)))
         .unwrap_or(false)
 }
@@ -1737,7 +1769,7 @@ fn cors_headers_for(head: &HttpHead) -> String {
         return String::new();
     }
     format!(
-        "Access-Control-Allow-Origin: {}\r\nAccess-Control-Allow-Credentials: true\r\nAccess-Control-Allow-Methods: GET, POST, PATCH, PUT, DELETE, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Range, X-Requested-With\r\nVary: Origin\r\n",
+        "Access-Control-Allow-Origin: {}\r\nAccess-Control-Allow-Credentials: true\r\nAccess-Control-Allow-Methods: GET, POST, PATCH, PUT, DELETE, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Range, X-Requested-With, X-BlueInk-Device-Token\r\nVary: Origin\r\n",
         origin
     )
 }
@@ -2105,7 +2137,17 @@ fn handle_client<S: Read + Write>(
                     "Set-Cookie: blueink_session={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000{}\r\n{}",
                     tok, secure, cors
                 );
-                write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "status": "accepted" }), &hdr);
+                write_json(
+                    &mut stream,
+                    "200 OK",
+                    &serde_json::json!({
+                        "ok": true,
+                        "status": "accepted",
+                        "deviceToken": tok,
+                        "deviceName": st.identity.device_name,
+                    }),
+                    &hdr,
+                );
                 return;
             }
         }
@@ -2137,9 +2179,49 @@ fn handle_client<S: Read + Write>(
 
         if ct_eq(pin, &st.pair_pin) {
             let sid = random_hex(24);
-            st.session_hashes.insert(hash_session_token(&sid));
+            let sid_hash = hash_session_token(&sid);
+            st.session_hashes.insert(sid_hash.clone());
+            let dev_name = v["deviceName"]
+                .as_str()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Paired Device")
+                .to_string();
+            let os_label = v["osLabel"]
+                .as_str()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("mobile")
+                .to_string();
+            if let Some(idx) = st.paired_devices.iter().position(|d| {
+                d.name.trim().eq_ignore_ascii_case(dev_name.trim())
+                    && d.os_label.trim().eq_ignore_ascii_case(os_label.trim())
+                    && d.transport.eq_ignore_ascii_case("lan")
+            }) {
+                let old_h = st.paired_devices[idx].session_token_hash.replace(sid_hash);
+                if let Some(oh) = old_h {
+                    st.session_hashes.remove(&oh);
+                }
+                st.paired_devices[idx].last_seen_unix = now;
+            } else {
+                st.paired_devices.push(PairedDevice {
+                    id: format!("dev_{}", random_short_code(8)),
+                    name: dev_name.clone(),
+                    os_label,
+                    transport: "lan".into(),
+                    guest_pub_hex: None,
+                    session_token_hash: Some(sid_hash),
+                    relay_session_id: None,
+                    verification_code: None,
+                    allow_clipboard: true,
+                    auto_open_links: false,
+                    allowed_folder_ids: Vec::new(),
+                    paired_unix: now,
+                    last_seen_unix: now,
+                });
+            }
             st.failed_pin_attempts.remove(&peer_ip);
-            st.timeline.insert(0, "New device paired via 6-digit PIN".into());
+            st.timeline.insert(0, format!("{} paired via 6-digit PIN", dev_name));
             st.timeline.truncate(20);
             persist_state(&st);
             let secure = if st.tls_enabled { "; Secure" } else { "" };
@@ -2147,7 +2229,17 @@ fn handle_client<S: Read + Write>(
                 "Set-Cookie: blueink_session={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000{}\r\n{}",
                 sid, secure, cors
             );
-            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true }), &hdr);
+            write_json(
+                &mut stream,
+                "200 OK",
+                &serde_json::json!({
+                    "ok": true,
+                    "status": "accepted",
+                    "deviceToken": sid,
+                    "deviceName": st.identity.device_name,
+                }),
+                &hdr,
+            );
         } else {
             let entry = st.failed_pin_attempts.entry(peer_ip).or_insert((0, 0));
             entry.0 += 1;
@@ -2213,7 +2305,7 @@ fn handle_client<S: Read + Write>(
     };
     let full_auth = {
         let st = state.lock().unwrap();
-        is_authorized(is_local, &cookie_hdr, &st)
+        is_authorized(is_local, &head, &cookie_hdr, &st)
     };
 
     if !full_auth && scoped_link.is_none() {
@@ -2800,16 +2892,24 @@ fn handle_client<S: Read + Write>(
                 }
             };
             let mut st = state.lock().unwrap();
-            let (sender_name, auto_open) = if is_local {
-                (st.identity.device_name.clone(), false)
-            } else {
-                let tok = extract_cookie(&cookie_hdr, "blueink_session").unwrap_or_default();
-                let h = hash_session_token(&tok);
+            let req_tok = extract_auth_token(&head, &cookie_hdr);
+            let (sender_name, auto_open) = if let Some(ref tok) = req_tok {
+                let h = hash_session_token(tok);
                 st.paired_devices
                     .iter()
                     .find(|d| d.session_token_hash.as_deref() == Some(h.as_str()))
                     .map(|d| (d.name.clone(), d.auto_open_links))
-                    .unwrap_or_else(|| ("Connected Device".into(), false))
+                    .unwrap_or_else(|| {
+                        if is_local {
+                            (st.identity.device_name.clone(), false)
+                        } else {
+                            ("Connected Device".into(), false)
+                        }
+                    })
+            } else if is_local {
+                (st.identity.device_name.clone(), false)
+            } else {
+                ("Connected Device".into(), false)
             };
             let item = HandoffItem {
                 id: format!("ho_{}", random_short_code(8)),
@@ -3070,8 +3170,8 @@ fn handle_client<S: Read + Write>(
             }
             write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "path": target.to_string_lossy() }), &cors);
         }
-        ("POST", "/api/device/heartbeat") if !is_local && !scoped_only => {
-            if let Some(tok) = extract_cookie(&cookie_hdr, "blueink_session") {
+        ("POST", "/api/device/heartbeat") if !scoped_only && (!is_local || extract_auth_token(&head, &cookie_hdr).is_some()) => {
+            if let Some(tok) = extract_auth_token(&head, &cookie_hdr) {
                 let h = hash_session_token(&tok);
                 let now = unix_now();
                 let mut st = state.lock().unwrap();
@@ -3081,8 +3181,8 @@ fn handle_client<S: Read + Write>(
             }
             write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true }), &cors);
         }
-        ("GET", "/api/device/inbox") if !is_local && !scoped_only => {
-            let tok = extract_cookie(&cookie_hdr, "blueink_session").unwrap_or_default();
+        ("GET", "/api/device/inbox") if !scoped_only && (!is_local || extract_auth_token(&head, &cookie_hdr).is_some()) => {
+            let tok = extract_auth_token(&head, &cookie_hdr).unwrap_or_default();
             let h = hash_session_token(&tok);
             let now = unix_now();
             let mut st = state.lock().unwrap();
@@ -3121,9 +3221,9 @@ fn handle_client<S: Read + Write>(
             };
             write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "offers": offers, "pendingHandoffs": handoffs }), &cors);
         }
-        ("GET", p) if !is_local && !scoped_only && p.starts_with("/api/device/offer/") => {
+        ("GET", p) if !scoped_only && (!is_local || extract_auth_token(&head, &cookie_hdr).is_some()) && p.starts_with("/api/device/offer/") => {
             let offer_id = p.trim_start_matches("/api/device/offer/");
-            let tok = extract_cookie(&cookie_hdr, "blueink_session").unwrap_or_default();
+            let tok = extract_auth_token(&head, &cookie_hdr).unwrap_or_default();
             let h = hash_session_token(&tok);
             let mut is_burned_err = false;
             let found = {
@@ -3177,7 +3277,7 @@ fn handle_client<S: Read + Write>(
         ("POST", "/api/device/upload") if !scoped_only => {
             let name_q = query_param(&head.full_path, "name");
             let rel_q = query_param(&head.full_path, "relPath");
-            let tok = extract_cookie(&cookie_hdr, "blueink_session").unwrap_or_default();
+            let tok = extract_auth_token(&head, &cookie_hdr).unwrap_or_default();
             let h = hash_session_token(&tok);
             let (rec_dir, max_bytes, dev_id, dev_name) = {
                 let st = state.lock().unwrap();
@@ -3552,10 +3652,11 @@ fn handle_client<S: Read + Write>(
         }
         ("GET", "/api/spaces") if !scoped_only => {
             let st = state.lock().unwrap();
-            if is_local {
+            let req_tok = extract_auth_token(&head, &cookie_hdr);
+            if is_local && req_tok.is_none() {
                 write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "spaces": st.spaces }), &cors);
             } else {
-                let tok = extract_cookie(&cookie_hdr, "blueink_session").unwrap_or_default();
+                let tok = req_tok.unwrap_or_default();
                 let h = hash_session_token(&tok);
                 let allowed = st
                     .paired_devices
@@ -3782,14 +3883,47 @@ fn handle_client<S: Read + Write>(
         ("POST", "/api/turbo/chunk") if !scoped_only => {
             let transfer_id = query_param(&head.full_path, "transferId").unwrap_or_else(|| "turbo".into());
             let rel_q = query_param(&head.full_path, "relPath").or_else(|| query_param(&head.full_path, "name")).unwrap_or_else(|| "file.bin".into());
+            let space_q = query_param(&head.full_path, "space").unwrap_or_default();
             let offset: u64 = query_param(&head.full_path, "offset").and_then(|s| s.parse().ok()).unwrap_or(0);
             let total_bytes: u64 = query_param(&head.full_path, "totalBytes").and_then(|s| s.parse().ok()).unwrap_or(0);
             let is_final = query_param(&head.full_path, "final").map(|s| s == "1" || s == "true").unwrap_or(false);
             let sender_q = query_param(&head.full_path, "sender").unwrap_or_else(|| "LAN Device".into());
-            let (root, max_bytes) = {
+            let req_tok = extract_auth_token(&head, &cookie_hdr);
+            let (root, max_bytes, sender_resolved) = {
                 let st = state.lock().unwrap();
-                (st.received_dir.clone(), st.max_upload_bytes)
+                let mut sender_label = sender_q.clone();
+                let mut allowed_ids: Option<Vec<String>> = None;
+                if let Some(ref tok) = req_tok {
+                    let h = hash_session_token(tok);
+                    if let Some(dev) = st.paired_devices.iter().find(|d| d.session_token_hash.as_deref() == Some(h.as_str())) {
+                        if !dev.name.trim().is_empty() {
+                            sender_label = dev.name.clone();
+                        }
+                        allowed_ids = Some(dev.allowed_folder_ids.clone());
+                    }
+                }
+                let target_root = if !space_q.is_empty() {
+                    let allowed_ok = is_local && req_tok.is_none()
+                        || allowed_ids.as_ref().map(|ids| ids.contains(&space_q)).unwrap_or(false);
+                    if !allowed_ok {
+                        write_json(&mut stream, "403 Forbidden", &serde_json::json!({ "ok": false, "error": "This folder is not shared with your device." }), &cors);
+                        return;
+                    }
+                    let Some(sp) = st.spaces.iter().find(|s| s.id == space_q) else {
+                        write_json(&mut stream, "404 Not Found", &serde_json::json!({ "ok": false, "error": "Shared folder not found." }), &cors);
+                        return;
+                    };
+                    if sp.permission != "drop_two_way" {
+                        write_json(&mut stream, "403 Forbidden", &serde_json::json!({ "ok": false, "error": "This shared folder is read-only." }), &cors);
+                        return;
+                    }
+                    PathBuf::from(&sp.root_path)
+                } else {
+                    st.received_dir.clone()
+                };
+                (target_root, st.max_upload_bytes, sender_label)
             };
+            let sender_q = sender_resolved;
             let _ = fs::create_dir_all(&root);
             let Some(safe_rel) = safe_relative_path(&rel_q) else {
                 write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Invalid relative path" }), &cors);
@@ -4027,11 +4161,12 @@ fn handle_client<S: Read + Write>(
             write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "deviceName": state.lock().unwrap().identity.device_name }), &cors);
         }
         ("POST", "/api/mobile/connect-lan") if is_local => {
-            // Proxies Android pairing requests straight to the peer PC's LAN HTTP server (bypasses Android 15 WebView cleartext block)
+            // Proxies Android pairing requests straight to the peer PC's LAN HTTP server and persists its session token.
             let body = read_small_body(&mut stream, &head, 4096);
             let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
             let lan_url = v["lanUrl"].as_str().unwrap_or("").trim().trim_end_matches('/').to_string();
             let pin = v["pin"].as_str().unwrap_or("").trim().to_string();
+            let peer_name_hint = v["peerName"].as_str().unwrap_or("").trim().to_string();
             let dev_name = v["deviceName"].as_str().map(|s| s.trim()).filter(|s| !s.is_empty()).map(String::from)
                 .unwrap_or_else(|| state.lock().unwrap().identity.device_name.clone());
             if lan_url.is_empty() {
@@ -4048,43 +4183,293 @@ fn handle_client<S: Read + Write>(
             } else {
                 serde_json::json!({ "deviceName": dev_name, "osLabel": current_os_label(), "mode": "pair", "summary": "Wants to connect" })
             };
-            match relay::http_json_request("POST", &target_url, None, Some(&payload)) {
-                Ok((st_code, json)) => {
-                    let status_txt = if (200..300).contains(&st_code) { "200 OK" } else { "400 Bad Request" };
+            match relay::http_json_request_with_headers("POST", &target_url, &[], Some(&payload)) {
+                Ok((st_code, resp_hdrs, json)) => {
+                    let ok = (200..300).contains(&st_code) && json["ok"].as_bool() == Some(true);
+                    if ok {
+                        let tok = json["deviceToken"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .or_else(|| relay::extract_set_cookie(&resp_hdrs, "blueink_session"));
+                        let req_id = json["reqId"].as_str().unwrap_or("").to_string();
+                        let status = if !pin.is_empty() || tok.is_some() {
+                            "accepted".to_string()
+                        } else {
+                            json["status"].as_str().unwrap_or("pending").to_string()
+                        };
+                        let resolved_name = json["deviceName"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| s.to_string())
+                            .or_else(|| if peer_name_hint.is_empty() { None } else { Some(peer_name_hint.clone()) })
+                            .unwrap_or_else(|| "Paired PC".into());
+                        let mut st = state.lock().unwrap();
+                        let existing_tok = st.lan_peers.get(&lan_url).and_then(|p| p.session_token.clone());
+                        st.lan_peers.insert(
+                            lan_url.clone(),
+                            LanPeerSession {
+                                lan_url: lan_url.clone(),
+                                device_name: resolved_name.clone(),
+                                req_id: req_id.clone(),
+                                status: status.clone(),
+                                session_token: tok.clone().or(existing_tok),
+                                updated_unix: unix_now(),
+                            },
+                        );
+                        persist_state(&st);
+                        write_json(
+                            &mut stream,
+                            "200 OK",
+                            &serde_json::json!({
+                                "ok": true,
+                                "status": status,
+                                "reqId": req_id,
+                                "lanUrl": lan_url,
+                                "deviceName": resolved_name,
+                                "authenticated": tok.is_some(),
+                            }),
+                            &cors,
+                        );
+                    } else {
+                        let status_txt = if st_code == 401 { "401 Unauthorized" } else if st_code == 429 { "429 Too Many Requests" } else { "400 Bad Request" };
+                        write_json(&mut stream, status_txt, &json, &cors);
+                    }
+                }
+                Err(e) => write_json(&mut stream, "502 Bad Gateway", &serde_json::json!({ "ok": false, "error": e }), &cors),
+            }
+        }
+        ("GET", "/api/mobile/poll-lan") if is_local => {
+            let lan_url = query_param(&head.full_path, "lanUrl").unwrap_or_default().trim().trim_end_matches('/').to_string();
+            if lan_url.is_empty() {
+                write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Missing lanUrl" }), &cors);
+                return;
+            }
+            let session = { state.lock().unwrap().lan_peers.get(&lan_url).cloned() };
+            let Some(sess) = session else {
+                write_json(&mut stream, "404 Not Found", &serde_json::json!({ "ok": false, "status": "none", "error": "No pairing request found for this PC" }), &cors);
+                return;
+            };
+            if sess.status == "accepted" && sess.session_token.is_some() {
+                write_json(
+                    &mut stream,
+                    "200 OK",
+                    &serde_json::json!({
+                        "ok": true,
+                        "status": "accepted",
+                        "lanUrl": lan_url,
+                        "deviceName": sess.device_name,
+                        "authenticated": true,
+                    }),
+                    &cors,
+                );
+                return;
+            }
+            if sess.req_id.is_empty() {
+                write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "status": sess.status, "lanUrl": lan_url, "deviceName": sess.device_name }), &cors);
+                return;
+            }
+            let poll_url = format!("{}/api/pair/poll/{}", lan_url, pct_encode(&sess.req_id));
+            match relay::http_json_request_with_headers("GET", &poll_url, &[], None) {
+                Ok((_code, resp_hdrs, json)) => {
+                    let status = json["status"].as_str().unwrap_or("pending").to_string();
+                    let tok = json["deviceToken"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .or_else(|| relay::extract_set_cookie(&resp_hdrs, "blueink_session"));
+                    let dev_name = json["deviceName"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| sess.device_name.clone());
+                    let mut st = state.lock().unwrap();
+                    if let Some(entry) = st.lan_peers.get_mut(&lan_url) {
+                        entry.status = status.clone();
+                        entry.device_name = dev_name.clone();
+                        if tok.is_some() {
+                            entry.session_token = tok.clone();
+                        }
+                        entry.updated_unix = unix_now();
+                        persist_state(&st);
+                    }
+                    let has_tok = st.lan_peers.get(&lan_url).and_then(|p| p.session_token.as_ref()).is_some();
+                    write_json(
+                        &mut stream,
+                        "200 OK",
+                        &serde_json::json!({
+                            "ok": true,
+                            "status": status,
+                            "lanUrl": lan_url,
+                            "deviceName": dev_name,
+                            "authenticated": has_tok,
+                        }),
+                        &cors,
+                    );
+                }
+                Err(e) => write_json(&mut stream, "502 Bad Gateway", &serde_json::json!({ "ok": false, "error": e }), &cors),
+            }
+        }
+        ("POST", "/api/mobile/lan-proxy") if is_local => {
+            let body = read_small_body(&mut stream, &head, 256 * 1024);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let lan_url = v["lanUrl"].as_str().unwrap_or("").trim().trim_end_matches('/').to_string();
+            let method = v["method"].as_str().unwrap_or("GET").to_ascii_uppercase();
+            let api_path = v["path"].as_str().unwrap_or("").trim().to_string();
+            if lan_url.is_empty() || !api_path.starts_with("/api/") {
+                write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Invalid lanUrl or path" }), &cors);
+                return;
+            }
+            if method != "GET" && method != "POST" && method != "DELETE" {
+                write_json(&mut stream, "405 Method Not Allowed", &serde_json::json!({ "ok": false, "error": "Method not allowed" }), &cors);
+                return;
+            }
+            let tok_opt = {
+                state
+                    .lock()
+                    .unwrap()
+                    .lan_peers
+                    .get(&lan_url)
+                    .and_then(|p| p.session_token.clone())
+            };
+            let Some(tok) = tok_opt else {
+                write_json(&mut stream, "401 Unauthorized", &serde_json::json!({ "ok": false, "error": "Not paired with this PC yet." }), &cors);
+                return;
+            };
+            let cookie_val = format!("blueink_session={}", tok);
+            let hdrs = [("Cookie", cookie_val.as_str()), ("X-BlueInk-Device-Token", tok.as_str())];
+            let target = format!("{}{}", lan_url, api_path);
+            let fwd_body = v.get("body").filter(|b| !b.is_null());
+            match relay::http_json_request_with_headers(&method, &target, &hdrs, fwd_body) {
+                Ok((code, _hdrs, json)) => {
+                    let status_txt = match code {
+                        200..=299 => "200 OK",
+                        400 => "400 Bad Request",
+                        401 => "401 Unauthorized",
+                        403 => "403 Forbidden",
+                        404 => "404 Not Found",
+                        410 => "410 Gone",
+                        429 => "429 Too Many Requests",
+                        _ => "502 Bad Gateway",
+                    };
                     write_json(&mut stream, status_txt, &json, &cors);
                 }
                 Err(e) => write_json(&mut stream, "502 Bad Gateway", &serde_json::json!({ "ok": false, "error": e }), &cors),
             }
         }
+        ("GET", "/api/mobile/lan-download") if is_local => {
+            let lan_url = query_param(&head.full_path, "lanUrl").unwrap_or_default().trim().trim_end_matches('/').to_string();
+            let api_path = query_param(&head.full_path, "path").unwrap_or_default().trim().to_string();
+            if lan_url.is_empty() || !api_path.starts_with("/api/") {
+                write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Invalid lanUrl or path" }), &cors);
+                return;
+            }
+            let tok_opt = {
+                state
+                    .lock()
+                    .unwrap()
+                    .lan_peers
+                    .get(&lan_url)
+                    .and_then(|p| p.session_token.clone())
+            };
+            let Some(tok) = tok_opt else {
+                write_json(&mut stream, "401 Unauthorized", &serde_json::json!({ "ok": false, "error": "Not paired with this PC yet." }), &cors);
+                return;
+            };
+            let cookie_val = format!("blueink_session={}", tok);
+            let hdrs = [("Cookie", cookie_val.as_str()), ("X-BlueInk-Device-Token", tok.as_str())];
+            let target = format!("{}{}", lan_url, api_path);
+            match relay::http_request_raw("GET", &target, &hdrs, None) {
+                Ok((code, resp_hdrs, resp_body)) => {
+                    if !(200..300).contains(&code) {
+                        let status_txt = match code {
+                            401 => "401 Unauthorized",
+                            403 => "403 Forbidden",
+                            404 => "404 Not Found",
+                            410 => "410 Gone",
+                            _ => "502 Bad Gateway",
+                        };
+                        let err_json = serde_json::from_slice::<serde_json::Value>(&resp_body)
+                            .unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": format!("HTTP {}", code) }));
+                        write_json(&mut stream, status_txt, &err_json, &cors);
+                        return;
+                    }
+                    let ctype = resp_hdrs
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-type") { Some(v.trim().to_string()) } else { None }
+                        })
+                        .unwrap_or_else(|| "application/octet-stream".into());
+                    let cdisp = resp_hdrs
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-disposition") { Some(format!("Content-Disposition: {}\r\n", v.trim())) } else { None }
+                        })
+                        .unwrap_or_default();
+                    let extra = format!("{}{}", cdisp, cors);
+                    write_http_bytes(&mut stream, "200 OK", &ctype, &resp_body, &extra);
+                }
+                Err(e) => write_json(&mut stream, "502 Bad Gateway", &serde_json::json!({ "ok": false, "error": e }), &cors),
+            }
+        }
         ("POST", "/api/mobile/push-lan") if is_local => {
-            let lan_url = query_param(&head.full_path, "lanUrl").unwrap_or_default();
+            // Zero-copy streaming push: streams 1 MiB raw binary chunks straight from the incoming HTTP body
+            // (or optional localPath) over a single Keep-Alive TCP pipe to the PC's /api/turbo/chunk.
+            // ZERO .turbo_stage temp files and ZERO full-file pre-copy on phone storage!
+            let lan_url = query_param(&head.full_path, "lanUrl").unwrap_or_default().trim().trim_end_matches('/').to_string();
             let rel_q = query_param(&head.full_path, "relPath").or_else(|| query_param(&head.full_path, "name")).unwrap_or_else(|| "file.bin".into());
+            let space_q = query_param(&head.full_path, "space").unwrap_or_default();
             let sender_q = query_param(&head.full_path, "sender").unwrap_or_else(|| state.lock().unwrap().identity.device_name.clone());
+            let local_path_q = query_param(&head.full_path, "localPath").unwrap_or_default();
             let cookie_q = query_param(&head.full_path, "cookie").unwrap_or_default();
+            let total_hint: u64 = query_param(&head.full_path, "totalBytes")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(head.content_length);
             if lan_url.is_empty() {
                 write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Missing lanUrl" }), &cors);
                 return;
             }
-            let staging = { state.lock().unwrap().received_dir.join(".turbo_stage") };
-            let _ = fs::create_dir_all(&staging);
             let Some(safe_rel) = safe_relative_path(&rel_q) else {
                 write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Invalid relative path" }), &cors);
                 return;
             };
             let display_rel = safe_rel.to_string_lossy().replace('\\', "/");
-            let temp_file = staging.join(format!("push_{}_{}", random_short_code(6), safe_filename(&display_rel)));
-            let max_b = state.lock().unwrap().max_upload_bytes;
-            let (written, _) = match stream_body_to_file_with_progress(&mut stream, &head, &temp_file, max_b, |_| {}) {
-                Ok(r) => r,
-                Err(e) => {
-                    write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": e }), &cors);
+            let stored_tok = {
+                state
+                    .lock()
+                    .unwrap()
+                    .lan_peers
+                    .get(&lan_url)
+                    .and_then(|p| p.session_token.clone())
+            };
+            let auth_tok = stored_tok
+                .or_else(|| {
+                    cookie_q
+                        .strip_prefix("blueink_session=")
+                        .map(|s| s.to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_default();
+            let push_res = if !local_path_q.is_empty() {
+                let p = PathBuf::from(&local_path_q);
+                match fs::metadata(&p) {
+                    Ok(meta) if meta.is_file() => {
+                        push_stream_lan_zero_copy(&state, &lan_url, &display_rel, &space_q, meta.len(), &sender_q, &auth_tok, File::open(&p).ok().map(|f| (f, None)))
+                    }
+                    _ => Err("Source file not found".into()),
+                }
+            } else {
+                let max_b = state.lock().unwrap().max_upload_bytes;
+                if head.content_length > max_b {
+                    write_json(&mut stream, "413 Payload Too Large", &serde_json::json!({ "ok": false, "error": "Exceeds upload limit" }), &cors);
                     return;
                 }
+                push_http_body_lan_zero_copy(&mut stream, &head, &state, &lan_url, &display_rel, &space_q, total_hint, &sender_q, &auth_tok)
             };
-            let push_res = push_file_lan_turbo(&state, &lan_url, &temp_file, &display_rel, written, &sender_q, &cookie_q);
-            let _ = fs::remove_file(&temp_file);
             match push_res {
-                Ok(()) => write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "bytes": written, "relPath": display_rel }), &cors),
+                Ok(written) => write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "bytes": written, "relPath": display_rel }), &cors),
                 Err(e) => write_json(&mut stream, "502 Bad Gateway", &serde_json::json!({ "ok": false, "error": e }), &cors),
             }
         }
@@ -4216,7 +4601,7 @@ fn handle_client<S: Read + Write>(
             let visible_spaces: Vec<SharedSpace> = if is_local {
                 st.spaces.clone()
             } else {
-                let tok = extract_cookie(&cookie_hdr, "blueink_session").unwrap_or_default();
+                let tok = extract_auth_token(&head, &cookie_hdr).unwrap_or_default();
                 let h = hash_session_token(&tok);
                 let allowed = st
                     .paired_devices
@@ -4325,7 +4710,7 @@ fn handle_client<S: Read + Write>(
                     space_root_for(&st, space_q.as_deref())
                 }
             } else if !is_local {
-                let tok = extract_cookie(&cookie_hdr, "blueink_session").unwrap_or_default();
+                let tok = extract_auth_token(&head, &cookie_hdr).unwrap_or_default();
                 let h = hash_session_token(&tok);
                 let allowed = st
                     .paired_devices
@@ -4453,7 +4838,7 @@ fn handle_client<S: Read + Write>(
                     let (sr, _, _) = space_root_for(&st, Some(&link.space_id));
                     (sr, link.permission.clone())
                 } else if !is_local {
-                    let tok = extract_cookie(&cookie_hdr, "blueink_session").unwrap_or_default();
+                    let tok = extract_auth_token(&head, &cookie_hdr).unwrap_or_default();
                     let h = hash_session_token(&tok);
                     let allowed = st
                         .paired_devices
@@ -4532,14 +4917,30 @@ fn handle_client<S: Read + Write>(
             let rel = query_param(&head.full_path, "path").unwrap_or_default();
             let (root, perm) = {
                 let st = state.lock().unwrap();
-                let (r, p, _) = if scoped_only {
+                let req_tok = extract_auth_token(&head, &cookie_hdr);
+                if scoped_only {
                     let link = scoped_link.as_ref().unwrap();
                     let (sr, _, _) = space_root_for(&st, Some(&link.space_id));
-                    (sr, link.permission.clone(), link.space_id.clone())
+                    (sr, link.permission.clone())
+                } else if !is_local || req_tok.is_some() {
+                    let tok = req_tok.unwrap_or_default();
+                    let h = hash_session_token(&tok);
+                    let allowed = st
+                        .paired_devices
+                        .iter()
+                        .find(|d| d.session_token_hash.as_deref() == Some(h.as_str()))
+                        .map(|d| d.allowed_folder_ids.clone())
+                        .unwrap_or_default();
+                    let wanted = space_q.as_deref().unwrap_or("");
+                    let Some(sp) = st.spaces.iter().find(|s| allowed.contains(&s.id) && (wanted.is_empty() || s.id == wanted)) else {
+                        write_json(&mut stream, "403 Forbidden", &serde_json::json!({ "ok": false, "error": "This folder is not shared with your device." }), &cors);
+                        return;
+                    };
+                    (PathBuf::from(&sp.root_path), sp.permission.clone())
                 } else {
-                    space_root_for(&st, space_q.as_deref())
-                };
-                (r, p)
+                    let (r, p, _) = space_root_for(&st, space_q.as_deref());
+                    (r, p)
+                }
             };
             if !is_local && perm == "view_only" {
                 write_json(&mut stream, "403 Forbidden", &serde_json::json!({ "ok": false, "error": "Downloads disabled on View-Only spaces." }), &cors);
@@ -4644,7 +5045,7 @@ fn handle_client<S: Read + Write>(
             let mut st = state.lock().unwrap();
             let mut sender_name = st.identity.device_name.clone();
             if !is_local {
-                let tok = extract_cookie(&cookie_hdr, "blueink_session").unwrap_or_default();
+                let tok = extract_auth_token(&head, &cookie_hdr).unwrap_or_default();
                 let h = hash_session_token(&tok);
                 let found = st
                     .paired_devices
@@ -4761,7 +5162,7 @@ fn handle_client<S: Read + Write>(
             let mut st = state.lock().unwrap();
             let mut sender_name = st.identity.device_name.clone();
             if !is_local {
-                let tok = extract_cookie(&cookie_hdr, "blueink_session").unwrap_or_default();
+                let tok = extract_auth_token(&head, &cookie_hdr).unwrap_or_default();
                 let h = hash_session_token(&tok);
                 let found = st
                     .paired_devices
@@ -6842,6 +7243,332 @@ pub fn spawn_anywhere_worker(state: Arc<Mutex<DaemonState>>) {
 
 /// Pushes a file directly to a peer's `/api/turbo/chunk` endpoint using `TCP_NODELAY`,
 /// `1 MiB` buffers, and up to 4 parallel TCP streams for files > 10 MiB.
+fn parse_lan_host_port(lan_url: &str) -> Result<(String, u16, String), String> {
+    let clean_base = lan_url.trim().trim_end_matches('/');
+    let (_, rest) = clean_base
+        .split_once("://")
+        .ok_or_else(|| "Invalid peer lanUrl".to_string())?;
+    let host_port = rest.split('/').next().unwrap_or(rest).to_string();
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(4310)),
+        None => (host_port.clone(), 80),
+    };
+    Ok((host, port, host_port))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_turbo_chunk_keepalive(
+    tcp: &mut TcpStream,
+    host_port: &str,
+    transfer_id: &str,
+    rel_path: &str,
+    space_id: &str,
+    offset: u64,
+    total_bytes: u64,
+    is_final: bool,
+    sender_name: &str,
+    auth_tok: &str,
+    payload: &[u8],
+) -> Result<(), String> {
+    let space_q = if space_id.is_empty() {
+        String::new()
+    } else {
+        format!("&space={}", pct_encode(space_id))
+    };
+    let path_q = format!(
+        "/api/turbo/chunk?transferId={}&relPath={}&offset={}&totalBytes={}&final={}&sender={}{}",
+        transfer_id,
+        pct_encode(rel_path),
+        offset,
+        total_bytes,
+        if is_final { "1" } else { "0" },
+        pct_encode(sender_name),
+        space_q
+    );
+    let auth_hdr = if auth_tok.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Cookie: blueink_session={}\r\nX-BlueInk-Device-Token: {}\r\n",
+            auth_tok, auth_tok
+        )
+    };
+    let hdr = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
+        path_q,
+        host_port,
+        payload.len(),
+        auth_hdr
+    );
+    tcp.write_all(hdr.as_bytes()).map_err(|e| e.to_string())?;
+    if !payload.is_empty() {
+        tcp.write_all(payload).map_err(|e| e.to_string())?;
+    }
+    tcp.flush().map_err(|e| e.to_string())?;
+    let mut resp = Vec::new();
+    let _ = tcp.read_to_end(&mut resp);
+    let status_line = String::from_utf8_lossy(&resp).lines().next().unwrap_or("").to_string();
+    if !status_line.contains("200") {
+        return Err(format!("Peer rejected chunk: {}", status_line));
+    }
+    Ok(())
+}
+
+/// Streams a local file straight to a peer PC's `/api/turbo/chunk` in 1 MiB slices with zero temp copy.
+#[allow(clippy::too_many_arguments)]
+fn push_stream_lan_zero_copy(
+    state: &Arc<Mutex<DaemonState>>,
+    lan_url: &str,
+    rel_path: &str,
+    space_id: &str,
+    total_bytes: u64,
+    sender_name: &str,
+    auth_tok: &str,
+    src_file: Option<(File, Option<u64>)>,
+) -> Result<u64, String> {
+    let Some((mut f, _)) = src_file else {
+        return Err("Missing source file".into());
+    };
+    let (host, port, host_port) = parse_lan_host_port(lan_url)?;
+    let addr = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS error: {}", e))?
+        .next()
+        .ok_or_else(|| "Peer unreachable".to_string())?;
+    let transfer_id = format!("zc_{}", random_short_code(8));
+    let tx_id = format!("turbo_tx_{}", transfer_id);
+    let fname = Path::new(rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .to_string();
+    upsert_active_transfer(state, &tx_id, &fname, "outgoing", &host, 0, total_bytes, "lan_turbo");
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut offset: u64 = 0;
+    loop {
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match f.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) => {
+                    finish_active_transfer(state, &tx_id);
+                    return Err(e.to_string());
+                }
+            }
+        }
+        let is_final = filled < buf.len() || offset + (filled as u64) >= total_bytes;
+        let mut tcp = connect_turbo_tcp(&addr)?;
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
+        send_turbo_chunk_keepalive(
+            &mut tcp,
+            &host_port,
+            &transfer_id,
+            rel_path,
+            space_id,
+            offset,
+            total_bytes,
+            is_final,
+            sender_name,
+            auth_tok,
+            &buf[..filled],
+        )
+        .map_err(|e| {
+            finish_active_transfer(state, &tx_id);
+            e
+        })?;
+        offset += filled as u64;
+        upsert_active_transfer(state, &tx_id, &fname, "outgoing", &host, offset, total_bytes, "lan_turbo");
+        if is_final {
+            break;
+        }
+    }
+    finish_active_transfer(state, &tx_id);
+    Ok(offset)
+}
+
+/// Zero-copy proxy: reads an incoming HTTP request body in 1 MiB slices and forwards each slice
+/// straight into the peer PC's `/api/turbo/chunk` without writing any temp file to phone storage.
+#[allow(clippy::too_many_arguments)]
+fn push_http_body_lan_zero_copy<R: Read>(
+    stream: &mut R,
+    head: &HttpHead,
+    state: &Arc<Mutex<DaemonState>>,
+    lan_url: &str,
+    rel_path: &str,
+    space_id: &str,
+    total_hint: u64,
+    sender_name: &str,
+    auth_tok: &str,
+) -> Result<u64, String> {
+    let (host, port, host_port) = parse_lan_host_port(lan_url)?;
+    let addr = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS error: {}", e))?
+        .next()
+        .ok_or_else(|| "Peer unreachable".to_string())?;
+    let transfer_id = format!("zc_{}", random_short_code(8));
+    let tx_id = format!("turbo_tx_{}", transfer_id);
+    let fname = Path::new(rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .to_string();
+    upsert_active_transfer(state, &tx_id, &fname, "outgoing", &host, 0, total_hint, "lan_turbo");
+
+    let content_len = head.content_length;
+    let is_chunked = head.is_chunked();
+    let mut init_pos = 0usize;
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut offset: u64 = 0;
+    let mut read_total: u64 = 0;
+    let mut eof = false;
+
+    if is_chunked {
+        let mut raw_leftover = head.initial_body.clone();
+        let mut read_line = |s: &mut R, leftover: &mut Vec<u8>| -> Result<String, String> {
+            loop {
+                if let Some(pos) = leftover.iter().position(|&b| b == b'\n') {
+                    let line = String::from_utf8_lossy(&leftover[..=pos]).to_string();
+                    leftover.drain(..=pos);
+                    return Ok(line);
+                }
+                let mut tmp = [0u8; 4096];
+                let n = s.read(&mut tmp).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    return Err("Unexpected EOF in chunked body".into());
+                }
+                leftover.extend_from_slice(&tmp[..n]);
+            }
+        };
+        let mut chunk_buf: Vec<u8> = Vec::with_capacity(1024 * 1024);
+        loop {
+            let sz_line = read_line(stream, &mut raw_leftover)?;
+            let sz_hex = sz_line.trim().split(';').next().unwrap_or("0");
+            let clen = usize::from_str_radix(sz_hex, 16).map_err(|_| "Invalid chunk size".to_string())?;
+            if clen == 0 {
+                let mut tcp = connect_turbo_tcp(&addr)?;
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+                let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
+                send_turbo_chunk_keepalive(
+                    &mut tcp,
+                    &host_port,
+                    &transfer_id,
+                    rel_path,
+                    space_id,
+                    offset,
+                    offset + chunk_buf.len() as u64,
+                    true,
+                    sender_name,
+                    auth_tok,
+                    &chunk_buf,
+                )?;
+                offset += chunk_buf.len() as u64;
+                break;
+            }
+            let mut rem = clen;
+            while rem > 0 {
+                if !raw_leftover.is_empty() {
+                    let take = rem.min(raw_leftover.len());
+                    chunk_buf.extend_from_slice(&raw_leftover[..take]);
+                    raw_leftover.drain(..take);
+                    rem -= take;
+                } else {
+                    let mut tmp = vec![0u8; rem.min(256 * 1024)];
+                    let n = stream.read(&mut tmp).map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        return Err("Truncated chunked upload".into());
+                    }
+                    chunk_buf.extend_from_slice(&tmp[..n]);
+                    rem -= n;
+                }
+                if chunk_buf.len() >= 1024 * 1024 {
+                    let mut tcp = connect_turbo_tcp(&addr)?;
+                    let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+                    let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
+                    send_turbo_chunk_keepalive(
+                        &mut tcp,
+                        &host_port,
+                        &transfer_id,
+                        rel_path,
+                        space_id,
+                        offset,
+                        total_hint.max(offset + chunk_buf.len() as u64),
+                        false,
+                        sender_name,
+                        auth_tok,
+                        &chunk_buf,
+                    )?;
+                    offset += chunk_buf.len() as u64;
+                    chunk_buf.clear();
+                    upsert_active_transfer(state, &tx_id, &fname, "outgoing", &host, offset, total_hint.max(offset), "lan_turbo");
+                }
+            }
+            let _ = read_line(stream, &mut raw_leftover)?;
+        }
+        finish_active_transfer(state, &tx_id);
+        return Ok(offset);
+    }
+
+    while !eof {
+        let mut filled = 0usize;
+        while filled < buf.len() && read_total < content_len {
+            let want = (content_len - read_total).min((buf.len() - filled) as u64) as usize;
+            if init_pos < head.initial_body.len() {
+                let take = want.min(head.initial_body.len() - init_pos);
+                buf[filled..filled + take].copy_from_slice(&head.initial_body[init_pos..init_pos + take]);
+                init_pos += take;
+                filled += take;
+                read_total += take as u64;
+            } else {
+                match stream.read(&mut buf[filled..filled + want]) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        filled += n;
+                        read_total += n as u64;
+                    }
+                    Err(e) => {
+                        finish_active_transfer(state, &tx_id);
+                        return Err(e.to_string());
+                    }
+                }
+            }
+        }
+        let is_final = read_total >= content_len || eof;
+        let mut tcp = connect_turbo_tcp(&addr)?;
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
+        send_turbo_chunk_keepalive(
+            &mut tcp,
+            &host_port,
+            &transfer_id,
+            rel_path,
+            space_id,
+            offset,
+            content_len.max(total_hint),
+            is_final,
+            sender_name,
+            auth_tok,
+            &buf[..filled],
+        )
+        .map_err(|e| {
+            finish_active_transfer(state, &tx_id);
+            e
+        })?;
+        offset += filled as u64;
+        upsert_active_transfer(state, &tx_id, &fname, "outgoing", &host, offset, content_len.max(total_hint), "lan_turbo");
+        if is_final {
+            break;
+        }
+    }
+    finish_active_transfer(state, &tx_id);
+    Ok(offset)
+}
+
 pub fn push_file_lan_turbo(
     state: &Arc<Mutex<DaemonState>>,
     lan_url: &str,
@@ -8344,6 +9071,227 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(recv_dir.join("nested_sync").join("turbo_test.bin")).unwrap(), payload);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_two_daemon_offline_lan_full_flow_zero_copy() {
+        let base = env::temp_dir().join(format!("blueink_2d_lan_{}", random_hex(4)));
+        let pc_recv = base.join("pc_recv");
+        let pc_share = base.join("pc_share");
+        let phone_recv = base.join("phone_recv");
+        fs::create_dir_all(&pc_recv).unwrap();
+        fs::create_dir_all(&pc_share).unwrap();
+        fs::create_dir_all(&phone_recv).unwrap();
+        fs::write(pc_share.join("hello.txt"), b"from-pc-shared-folder").unwrap();
+
+        let pc_state = Arc::new(Mutex::new(build_initial_state_with_store(0, false, pc_recv.clone(), None, false, None)));
+        let phone_state = Arc::new(Mutex::new(build_initial_state_with_store(0, false, phone_recv.clone(), None, false, None)));
+        let space_id = {
+            let mut st = pc_state.lock().unwrap();
+            st.received_dir = pc_recv.clone();
+            st.identity = DeviceIdentity::from_secret_bytes("Desk-PC", st.identity.secret_bytes());
+            let sid = "sp_docs".to_string();
+            st.spaces.push(SharedSpace {
+                id: sid.clone(),
+                name: "Docs".into(),
+                root_path: pc_share.to_string_lossy().to_string(),
+                permission: "drop_two_way".into(),
+                created_unix: unix_now(),
+            });
+            sid
+        };
+        {
+            let mut st = phone_state.lock().unwrap();
+            st.received_dir = phone_recv.clone();
+            st.identity = DeviceIdentity::from_secret_bytes("Pixel-Phone", st.identity.secret_bytes());
+        }
+
+        let pc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let pc_port = pc_listener.local_addr().unwrap().port();
+        let pc_url = format!("http://127.0.0.1:{}", pc_port);
+        let pc_srv = Arc::clone(&pc_state);
+        thread::spawn(move || {
+            for inc in pc_listener.incoming().flatten() {
+                let peer = inc.peer_addr().ok();
+                let st = Arc::clone(&pc_srv);
+                thread::spawn(move || serve_tcp_connection(inc, peer, st, None));
+            }
+        });
+
+        let phone_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let phone_port = phone_listener.local_addr().unwrap().port();
+        let phone_url = format!("http://127.0.0.1:{}", phone_port);
+        let phone_srv = Arc::clone(&phone_state);
+        thread::spawn(move || {
+            for inc in phone_listener.incoming().flatten() {
+                let peer = inc.peer_addr().ok();
+                let st = Arc::clone(&phone_srv);
+                thread::spawn(move || serve_tcp_connection(inc, peer, st, None));
+            }
+        });
+
+        // 1. Phone initiates offline LAN pairing to PC
+        let (c1, j1) = relay::http_json_request(
+            "POST",
+            &format!("{}/api/mobile/connect-lan", phone_url),
+            None,
+            Some(&serde_json::json!({ "lanUrl": pc_url, "deviceName": "Pixel-Phone" })),
+        )
+        .unwrap();
+        assert_eq!(c1, 200);
+        assert_eq!(j1["status"], "pending");
+        let req_id = j1["reqId"].as_str().unwrap().to_string();
+
+        // 2. PC accepts pairing request (and shares sp_docs)
+        let (c2, j2) = relay::http_json_request(
+            "POST",
+            &format!("{}/api/pair/respond", pc_url),
+            None,
+            Some(&serde_json::json!({ "reqId": req_id, "accept": true })),
+        )
+        .unwrap();
+        assert_eq!(c2, 200);
+        let dev_id = j2["device"]["id"].as_str().unwrap().to_string();
+        {
+            let mut st = pc_state.lock().unwrap();
+            if let Some(d) = st.paired_devices.iter_mut().find(|x| x.id == dev_id) {
+                d.allowed_folder_ids.push(space_id.clone());
+            }
+        }
+
+        // 3. Phone polls until accepted and captures session token
+        let (c3, j3) = relay::http_json_request(
+            "GET",
+            &format!("{}/api/mobile/poll-lan?lanUrl={}", phone_url, pct_encode(&pc_url)),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(c3, 200);
+        assert_eq!(j3["status"], "accepted");
+        assert_eq!(j3["authenticated"], true);
+
+        // 4. Phone pushes a file + nested folder file with ZERO .turbo_stage full pre-copy
+        let nested_payload = b"nested-zero-copy-payload-123456".repeat(200);
+        let (c4, _, _) = relay::http_request_raw(
+            "POST",
+            &format!(
+                "{}/api/mobile/push-lan?lanUrl={}&relPath={}&totalBytes={}",
+                phone_url,
+                pct_encode(&pc_url),
+                pct_encode("Project/docs/report.bin"),
+                nested_payload.len()
+            ),
+            &[("Content-Type", "application/octet-stream")],
+            Some(&nested_payload),
+        )
+        .unwrap();
+        assert_eq!(c4, 200);
+        assert!(!phone_recv.join(".turbo_stage").exists(), "Zero-copy push must NOT create .turbo_stage!");
+        assert_eq!(fs::read(pc_recv.join("Project").join("docs").join("report.bin")).unwrap(), nested_payload);
+
+        // 5. PC queues an offer for Phone -> Phone polls PC inbox & downloads via /api/mobile/lan-proxy + lan-download
+        let offer_bytes = b"hello-from-pc-inbox".to_vec();
+        let offer_path = pc_recv.join("pc_out.txt");
+        fs::write(&offer_path, &offer_bytes).unwrap();
+        {
+            let mut st = pc_state.lock().unwrap();
+            st.outbound_offers.push(OutboundOffer {
+                offer_id: "off_1".into(),
+                device_id: dev_id.clone(),
+                file_name: "pc_out.txt".into(),
+                file_path: offer_path,
+                size_bytes: offer_bytes.len() as u64,
+                mime: "text/plain".into(),
+                created_unix: unix_now(),
+                status: "pending".into(),
+                burn_after_read: false,
+                delete_file_on_burn: false,
+            });
+        }
+        let (c5, j5) = relay::http_json_request(
+            "POST",
+            &format!("{}/api/mobile/lan-proxy", phone_url),
+            None,
+            Some(&serde_json::json!({ "lanUrl": pc_url, "method": "GET", "path": "/api/device/inbox" })),
+        )
+        .unwrap();
+        assert_eq!(c5, 200);
+        assert_eq!(j5["offers"].as_array().unwrap().len(), 1);
+        let (c6, _, dl_bytes) = relay::http_request_raw(
+            "GET",
+            &format!(
+                "{}/api/mobile/lan-download?lanUrl={}&path={}",
+                phone_url,
+                pct_encode(&pc_url),
+                pct_encode("/api/device/offer/off_1")
+            ),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(c6, 200);
+        assert_eq!(dl_bytes, offer_bytes);
+
+        // 6. Phone browses PC shared spaces and files via /api/mobile/lan-proxy
+        let (c7, j7) = relay::http_json_request(
+            "POST",
+            &format!("{}/api/mobile/lan-proxy", phone_url),
+            None,
+            Some(&serde_json::json!({ "lanUrl": pc_url, "method": "GET", "path": "/api/spaces" })),
+        )
+        .unwrap();
+        assert_eq!(c7, 200);
+        assert_eq!(j7["spaces"].as_array().unwrap()[0]["id"], space_id);
+
+        // 7. Phone sends clipboard & https:// handoff URL to PC (and rejects javascript:)
+        let (c8, j8) = relay::http_json_request(
+            "POST",
+            &format!("{}/api/mobile/lan-proxy", phone_url),
+            None,
+            Some(&serde_json::json!({
+                "lanUrl": pc_url,
+                "method": "POST",
+                "path": "/api/clipboard",
+                "body": { "text": "synced-from-phone" }
+            })),
+        )
+        .unwrap();
+        assert_eq!(c8, 200);
+        assert_eq!(j8["ok"], true);
+        assert_eq!(pc_state.lock().unwrap().clipboard, "synced-from-phone");
+
+        let (c_bad, _) = relay::http_json_request(
+            "POST",
+            &format!("{}/api/mobile/lan-proxy", phone_url),
+            None,
+            Some(&serde_json::json!({
+                "lanUrl": pc_url,
+                "method": "POST",
+                "path": "/api/handoff",
+                "body": { "url": "javascript:alert(1)" }
+            })),
+        )
+        .unwrap();
+        assert_eq!(c_bad, 400);
+
+        let (c9, j9) = relay::http_json_request(
+            "POST",
+            &format!("{}/api/mobile/lan-proxy", phone_url),
+            None,
+            Some(&serde_json::json!({
+                "lanUrl": pc_url,
+                "method": "POST",
+                "path": "/api/handoff",
+                "body": { "url": "https://blueink.redlineseal.com" }
+            })),
+        )
+        .unwrap();
+        assert_eq!(c9, 200);
+        assert_eq!(j9["ok"], true);
+        assert_eq!(pc_state.lock().unwrap().incoming_handoffs[0].url, "https://blueink.redlineseal.com");
 
         let _ = fs::remove_dir_all(&base);
     }

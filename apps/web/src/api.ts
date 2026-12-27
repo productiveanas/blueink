@@ -406,11 +406,43 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ name }),
     }),
-  mobileConnectLan: (payload: { lanUrl: string; pin?: string; deviceName?: string }) =>
-    reqJson<{ ok: boolean; reqId?: string; status?: string; error?: string }>('/api/mobile/connect-lan', {
+  mobileConnectLan: (payload: { lanUrl: string; pin?: string; deviceName?: string; peerName?: string }) =>
+    reqJson<{ ok: boolean; reqId?: string; status?: string; deviceName?: string; lanUrl?: string; authenticated?: boolean; error?: string }>('/api/mobile/connect-lan', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  mobilePollLan: (lanUrl: string) =>
+    reqJson<{ ok: boolean; status: string; deviceName?: string; lanUrl?: string; authenticated?: boolean; error?: string }>(
+      `/api/mobile/poll-lan?lanUrl=${encodeURIComponent(lanUrl)}`
+    ),
+  mobileLanProxy: <T = Record<string, unknown>>(payload: {
+    lanUrl: string;
+    method?: 'GET' | 'POST' | 'DELETE';
+    path: string;
+    body?: Record<string, unknown>;
+  }) =>
+    reqJson<T>('/api/mobile/lan-proxy', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  mobileLanDownloadUrl: (lanUrl: string, apiPath: string) =>
+    apiUrl(`/api/mobile/lan-download?lanUrl=${encodeURIComponent(lanUrl)}&path=${encodeURIComponent(apiPath)}`),
+  mobilePushLanUrl: (opts: {
+    lanUrl: string;
+    relPath: string;
+    sender: string;
+    totalBytes?: number;
+    space?: string;
+  }) => {
+    const qs = new URLSearchParams({
+      lanUrl: opts.lanUrl,
+      relPath: opts.relPath,
+      sender: opts.sender,
+    });
+    if (opts.totalBytes != null && opts.totalBytes >= 0) qs.set('totalBytes', String(opts.totalBytes));
+    if (opts.space) qs.set('space', opts.space);
+    return apiUrl(`/api/mobile/push-lan?${qs.toString()}`);
+  },
   getManifest: (space: string, relPath: string) =>
     reqJson<{ root_blake3_hex?: string; total_bytes?: number; blake3?: string; file_blake3?: string }>(
       `/api/manifest?space=${encodeURIComponent(space)}&path=${encodeURIComponent(relPath)}`

@@ -588,11 +588,30 @@ fn read_chunked_keepalive(conn: &mut PooledConn) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn perform_http_json_once(
+pub fn extract_set_cookie(headers: &str, cookie_name: &str) -> Option<String> {
+    let prefix = format!("{}=", cookie_name);
+    for line in headers.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        if !k.trim().eq_ignore_ascii_case("set-cookie") {
+            continue;
+        }
+        let first = v.split(';').next().unwrap_or("").trim();
+        if let Some(val) = first.strip_prefix(&prefix) {
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn perform_http_raw_once(
     conn: &mut PooledConn,
     req_bytes: &[u8],
     body_bytes: &[u8],
-) -> Result<(u16, serde_json::Value, bool), String> {
+) -> Result<(u16, String, Vec<u8>, bool), String> {
     use std::io::{Read, Write};
     conn.io.write_all(req_bytes).map_err(|e| format!("write error: {}", e))?;
     if !body_bytes.is_empty() {
@@ -608,11 +627,11 @@ fn perform_http_json_once(
         }
         let n = conn.io.read(&mut buf).map_err(|e| format!("read error: {}", e))?;
         if n == 0 {
-            return Err("Empty or truncated relay response".into());
+            return Err("Empty or truncated response".into());
         }
         conn.leftover.extend_from_slice(&buf[..n]);
         if conn.leftover.len() > 128 * 1024 {
-            return Err("Relay response headers too large".into());
+            return Err("Response headers too large".into());
         }
     };
     let headers_str = String::from_utf8_lossy(&conn.leftover[..header_end]).to_string();
@@ -648,9 +667,105 @@ fn perform_http_json_once(
         (rest, false)
     };
 
-    let json = serde_json::from_slice::<serde_json::Value>(&body)
+    Ok((status_code, headers_str, body, keep_alive))
+}
+
+/// Persistent HTTP/1.1 Keep-Alive raw client supporting custom headers (Cookie, X-BlueInk-Device-Token, etc.)
+/// and returning response headers alongside raw body bytes.
+pub fn http_request_raw(
+    method: &str,
+    url: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> Result<(u16, String, Vec<u8>), String> {
+    let (is_tls, host, port, path) = parse_http_url(url)?;
+    let body_bytes = body.unwrap_or(&[]);
+    let host_hdr = if (is_tls && port == 443) || (!is_tls && port == 80) {
+        host.clone()
+    } else {
+        format!("{}:{}", host, port)
+    };
+    let mut extras = String::new();
+    let mut has_content_type = false;
+    let mut has_accept = false;
+    for (k, v) in extra_headers {
+        if k.eq_ignore_ascii_case("content-type") {
+            has_content_type = true;
+        }
+        if k.eq_ignore_ascii_case("accept") {
+            has_accept = true;
+        }
+        extras.push_str(&format!("{}: {}\r\n", k, v));
+    }
+    let accept_hdr = if has_accept { "" } else { "Accept: */*\r\n" };
+    let ct_hdr = if has_content_type || body_bytes.is_empty() {
+        ""
+    } else {
+        "Content-Type: application/json\r\n"
+    };
+    let req = format!(
+        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: BlueInk/2.1.1\r\n{}{}{}Content-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+        method, path, host_hdr, accept_hdr, ct_hdr, extras, body_bytes.len()
+    );
+    let pool_key = (host.clone(), port, is_tls);
+
+    let pooled = {
+        relay_conn_pool()
+            .lock()
+            .ok()
+            .and_then(|mut map| map.get_mut(&pool_key).and_then(|v| v.pop()))
+    };
+    if let Some(mut conn) = pooled {
+        if let Ok((status, resp_hdrs, resp_body, keep)) = perform_http_raw_once(&mut conn, req.as_bytes(), body_bytes) {
+            if keep {
+                if let Ok(mut map) = relay_conn_pool().lock() {
+                    let list = map.entry(pool_key).or_default();
+                    if list.len() < 4 {
+                        list.push(conn);
+                    }
+                }
+            }
+            return Ok((status, resp_hdrs, resp_body));
+        }
+    }
+
+    let mut conn = open_relay_conn(&host, port, is_tls)?;
+    let (status, resp_hdrs, resp_body, keep) = perform_http_raw_once(&mut conn, req.as_bytes(), body_bytes)?;
+    if keep {
+        if let Ok(mut map) = relay_conn_pool().lock() {
+            let list = map.entry(pool_key).or_default();
+            if list.len() < 4 {
+                list.push(conn);
+            }
+        }
+    }
+    Ok((status, resp_hdrs, resp_body))
+}
+
+/// Persistent HTTP/1.1 Keep-Alive JSON client returning `(status_code, raw_response_headers, json_body)`.
+pub fn http_json_request_with_headers(
+    method: &str,
+    url: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&serde_json::Value>,
+) -> Result<(u16, String, serde_json::Value), String> {
+    let body_bytes = match body {
+        Some(v) => serde_json::to_vec(v).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    let mut hdrs: Vec<(&str, &str)> = Vec::with_capacity(extra_headers.len() + 2);
+    hdrs.push(("Accept", "application/json"));
+    hdrs.push(("Content-Type", "application/json"));
+    hdrs.extend_from_slice(extra_headers);
+    let (status_code, resp_hdrs, resp_body) = http_request_raw(
+        method,
+        url,
+        &hdrs,
+        if body_bytes.is_empty() { None } else { Some(&body_bytes) },
+    )?;
+    let json = serde_json::from_slice::<serde_json::Value>(&resp_body)
         .unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": format!("HTTP {}", status_code) }));
-    Ok((status_code, json, keep_alive))
+    Ok((status_code, resp_hdrs, json))
 }
 
 /// Persistent HTTP/1.1 Keep-Alive JSON client using cached pure-Rust `rustls` (`ring`)
@@ -662,57 +777,10 @@ pub fn http_json_request(
     secret: Option<&str>,
     body: Option<&serde_json::Value>,
 ) -> Result<(u16, serde_json::Value), String> {
-    let (is_tls, host, port, path) = parse_http_url(url)?;
-    let body_bytes = match body {
-        Some(v) => serde_json::to_vec(v).map_err(|e| e.to_string())?,
-        None => Vec::new(),
-    };
-    let host_hdr = if (is_tls && port == 443) || (!is_tls && port == 80) {
-        host.clone()
-    } else {
-        format!("{}:{}", host, port)
-    };
-    let sec_hdr = secret
-        .map(|s| format!("X-Relay-Secret: {}\r\n", s))
+    let hdrs: Vec<(&str, &str)> = secret
+        .map(|s| vec![("X-Relay-Secret", s)])
         .unwrap_or_default();
-    let req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: BlueInk/2.0.1\r\nAccept: application/json\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: keep-alive\r\n\r\n",
-        method, path, host_hdr, sec_hdr, body_bytes.len()
-    );
-    let pool_key = (host.clone(), port, is_tls);
-
-    // 1. Try reusing a live pooled Keep-Alive connection first
-    let pooled = {
-        relay_conn_pool()
-            .lock()
-            .ok()
-            .and_then(|mut map| map.get_mut(&pool_key).and_then(|v| v.pop()))
-    };
-    if let Some(mut conn) = pooled {
-        if let Ok((status, json, keep)) = perform_http_json_once(&mut conn, req.as_bytes(), &body_bytes) {
-            if keep {
-                if let Ok(mut map) = relay_conn_pool().lock() {
-                    let list = map.entry(pool_key).or_default();
-                    if list.len() < 4 {
-                        list.push(conn);
-                    }
-                }
-            }
-            return Ok((status, json));
-        }
-    }
-
-    // 2. Open fresh connection (and return it to pool if Keep-Alive stays open)
-    let mut conn = open_relay_conn(&host, port, is_tls)?;
-    let (status, json, keep) = perform_http_json_once(&mut conn, req.as_bytes(), &body_bytes)?;
-    if keep {
-        if let Ok(mut map) = relay_conn_pool().lock() {
-            let list = map.entry(pool_key).or_default();
-            if list.len() < 4 {
-                list.push(conn);
-            }
-        }
-    }
+    let (status, _resp_hdrs, json) = http_json_request_with_headers(method, url, &hdrs, body)?;
     Ok((status, json))
 }
 

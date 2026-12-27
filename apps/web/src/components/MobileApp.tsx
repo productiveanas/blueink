@@ -4,17 +4,23 @@ import {
   ArrowUpRight,
   Camera,
   Check,
+  ChevronRight,
   Clipboard,
   Copy,
   Download,
   ExternalLink,
+  File as FileIcon,
   Flame,
+  Folder,
+  FolderDown,
   FolderOpen,
   FolderUp,
+  Globe,
   Laptop,
   Lock,
   Mic,
   MicOff,
+  Plus,
   QrCode,
   RefreshCw,
   Send,
@@ -24,15 +30,52 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
-import { api, apiUrl, openExternalSafeUrl } from '../api';
+import { api, openExternalSafeUrl } from '../api';
 import type { ActiveTransfer, DaemonStatus, DiscoveredPeer } from '../types';
 import { BlueInkLogo } from './BlueInkLogo';
 import { QrScannerSheet } from './QrScannerSheet';
 import { formatBytes } from '../utils/format';
 import { safeCopyText } from '../utils/safeBrowser';
 import { startAcousticListener, type AcousticListener } from '../utils/acousticPair';
+import { bytesToBase64 } from '../utils/blueinkCrypto';
+import {
+  BlueInkRelayClient,
+  DEFAULT_RELAY_BASE,
+  loadSavedRelaySession,
+  type RelayFileEntry,
+  type RelayHandoff,
+  type RelayOffer,
+  type RelaySpace,
+} from '../utils/blueinkRelayClient';
 
-type MobileTab = 'connect' | 'send' | 'folders' | 'clipboard';
+type MobileTab = 'send' | 'folders' | 'clipboard' | 'devices';
+
+interface ConnectedPeerState {
+  mode: 'lan' | 'relay';
+  name: string;
+  lanUrl?: string;
+  verificationCode?: string;
+  transportLabel: 'Direct Wi-Fi' | 'Encrypted Relay';
+}
+
+interface LocalTxProgress {
+  id: string;
+  fileName: string;
+  direction: 'incoming' | 'outgoing';
+  bytesDone: number;
+  totalBytes: number;
+  speedBps: number;
+  transport: string;
+}
+
+interface ReceivedItem {
+  id: string;
+  fileName: string;
+  sizeBytes: number;
+  savedUri: string;
+  mime: string;
+  fromName: string;
+}
 
 interface MobileAppProps {
   status: DaemonStatus;
@@ -49,6 +92,8 @@ interface AndroidUpdateState {
   progress: number;
   error?: string;
 }
+
+const LAN_PEER_KEY = 'blueink_mobile_lan_peer_v1';
 
 function compareSemver(a: string, b: string): number {
   const pa = a.replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
@@ -78,17 +123,47 @@ function parseScannedQr(raw: string): { code?: string; lanUrl?: string; pin?: st
   return m ? { code: m[1] } : {};
 }
 
+function formatEta(done: number, total: number, bps: number): string {
+  if (!total || total <= done || bps <= 0) return '';
+  const secs = Math.max(1, Math.round((total - done) / bps));
+  if (secs < 60) return `${secs}s left`;
+  return `${Math.ceil(secs / 60)}m left`;
+}
+
 export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) {
-  const [tab, setTab] = useState<MobileTab>('connect');
+  const [tab, setTab] = useState<MobileTab>('send');
+  const [pairSheetOpen, setPairSheetOpen] = useState(false);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [hostSheetOpen, setHostSheetOpen] = useState(false);
+  const [encPopoverOpen, setEncPopoverOpen] = useState(false);
+
+  const [connectedPeer, setConnectedPeer] = useState<ConnectedPeerState | null>(null);
+  const [waitingLabel, setWaitingLabel] = useState<string | null>(null);
   const [codeInput, setCodeInput] = useState('');
+  const [manualIp, setManualIp] = useState('');
+  const [manualPin, setManualPin] = useState('');
   const [connectingLanFp, setConnectingLanFp] = useState<string | null>(null);
-  const [connectedLanPeer, setConnectedLanPeer] = useState<{ name: string; lanUrl: string } | null>(null);
-  const [clipText, setClipText] = useState(status.clipboard || '');
+
+  const [localTxs, setLocalTxs] = useState<LocalTxProgress[]>([]);
+  const [receivedItems, setReceivedItems] = useState<ReceivedItem[]>([]);
+  const [pendingHandoffs, setPendingHandoffs] = useState<RelayHandoff[]>([]);
+
+  // Connected PC Shared Folders state
+  const [pcSpaces, setPcSpaces] = useState<RelaySpace[]>([]);
+  const [activeSpaceId, setActiveSpaceId] = useState('');
+  const [folderSub, setFolderSub] = useState('');
+  const [pcFiles, setPcFiles] = useState<RelayFileEntry[]>([]);
+  const [foldersLoading, setFoldersLoading] = useState(false);
+
+  // Connected PC Clipboard / Burn / Handoff state
+  const [clipText, setClipText] = useState('');
+  const [pcRemoteClip, setPcRemoteClip] = useState('');
   const [clipBurn, setClipBurn] = useState(false);
+  const [lastBurnId, setLastBurnId] = useState('');
+  const [revealedBurn, setRevealedBurn] = useState('');
   const [handoffUrl, setHandoffUrl] = useState('');
+
   const [listening, setListening] = useState(false);
   const [bleEnabled, setBleEnabled] = useState(false);
   const [bleNearby, setBleNearby] = useState<{ fingerprintHex: string; pairCode: string; rssiDbm: number; closeRange: boolean } | null>(null);
@@ -96,12 +171,79 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [pendingSharePaths, setPendingSharePaths] = useState<{ path: string; name: string }[]>([]);
   const [hostCode, setHostCode] = useState('');
+
+  const relayRef = useRef<BlueInkRelayClient | null>(null);
+  const handledOffersRef = useRef<Set<string>>(new Set());
+  const lanPollTimerRef = useRef<number | null>(null);
   const listenerRef = useRef<AcousticListener | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderUploadInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
 
-  const myVersion = window.BlueInkAndroid?.getAppVersion?.() || status.version || '2.0.1';
+  const myVersion = window.BlueInkAndroid?.getAppVersion?.() || status.version || '2.1.1';
   const myDeviceName = window.BlueInkAndroid?.getDeviceName?.() || status.deviceName || 'Android Phone';
+
+  const upsertLocalTx = useCallback((tx: LocalTxProgress) => {
+    setLocalTxs((prev) => {
+      const rest = prev.filter((x) => x.id !== tx.id);
+      return [tx, ...rest];
+    });
+  }, []);
+
+  const removeLocalTx = useCallback((id: string) => {
+    setLocalTxs((prev) => prev.filter((x) => x.id !== id));
+  }, []);
+
+  // Save incoming file bytes directly to public Downloads/BlueInk on Android (or browser download fallback)
+  const saveReceivedBytes = useCallback(
+    (bytes: Uint8Array, fileName: string, mime: string, fromName: string) => {
+      let savedUri = '';
+      try {
+        if (window.BlueInkAndroid?.saveBase64ToDownloads) {
+          savedUri = window.BlueInkAndroid.saveBase64ToDownloads(fileName, mime || '*/*', bytesToBase64(bytes)) || '';
+        }
+      } catch {
+        savedUri = '';
+      }
+      if (!savedUri) {
+        const copy = new Uint8Array(bytes.byteLength);
+        copy.set(bytes);
+        const blob = new Blob([copy], { type: mime || 'application/octet-stream' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = fileName;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+      }
+      setReceivedItems((prev) => [
+        {
+          id: `rx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          fileName,
+          sizeBytes: bytes.byteLength,
+          savedUri,
+          mime: mime || '*/*',
+          fromName,
+        },
+        ...prev.slice(0, 29),
+      ]);
+      onToast(`Saved ${fileName} to Downloads/BlueInk`);
+    },
+    [onToast]
+  );
+
+  // Guard accidental refresh/pull-to-refresh during active transfers
+  const activeTransfers: ActiveTransfer[] = status.activeTransfers || [];
+  const hasActiveTx = activeTransfers.length > 0 || localTxs.length > 0;
+  useEffect(() => {
+    if (!hasActiveTx) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [hasActiveTx]);
 
   // Sync real prettified Android model name into local daemon once on mount
   useEffect(() => {
@@ -111,13 +253,58 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
     }
   }, [status.deviceName, onRefreshStatus]);
 
+  // Restore saved LAN or Relay session cleanly on app restart
+  useEffect(() => {
+    const savedLan = (() => {
+      try {
+        const raw = localStorage.getItem(LAN_PEER_KEY);
+        return raw ? (JSON.parse(raw) as { name: string; lanUrl: string }) : null;
+      } catch {
+        return null;
+      }
+    })();
+    if (savedLan?.lanUrl) {
+      api.mobilePollLan(savedLan.lanUrl).then((r) => {
+        if (r.data.ok && r.data.status === 'accepted' && r.data.authenticated) {
+          setConnectedPeer({
+            mode: 'lan',
+            name: r.data.deviceName || savedLan.name || 'Paired PC',
+            lanUrl: savedLan.lanUrl,
+            transportLabel: 'Direct Wi-Fi',
+          });
+        }
+      }).catch(() => {});
+      return;
+    }
+    const savedRelay = loadSavedRelaySession();
+    if (savedRelay) {
+      const client = new BlueInkRelayClient(savedRelay.relayUrl || DEFAULT_RELAY_BASE, {
+        onStatus: (st, detail) => {
+          if (st === 'connected') {
+            setConnectedPeer({
+              mode: 'relay',
+              name: detail || savedRelay.hostDeviceName || 'Paired PC',
+              verificationCode: client.verificationCode,
+              transportLabel: 'Encrypted Relay',
+            });
+          }
+        },
+        onHandoff: (ho) => setPendingHandoffs((prev) => [ho, ...prev.slice(0, 4)]),
+        onClipboard: (txt, burnId) => {
+          if (burnId) setLastBurnId(burnId);
+          else if (txt) setPcRemoteClip(txt);
+        },
+      });
+      relayRef.current = client;
+      client.resume(savedRelay);
+    }
+  }, []);
+
   // Listen for native Android BLE proximity handoff events (~30-50 cm)
   useEffect(() => {
     const onNearby = (ev: Event) => {
       const detail = (ev as CustomEvent<{ fingerprintHex: string; pairCode: string; rssiDbm: number; closeRange: boolean }>).detail;
-      if (detail?.pairCode) {
-        setBleNearby(detail);
-      }
+      if (detail?.pairCode) setBleNearby(detail);
     };
     const onBleStatus = (ev: Event) => {
       const detail = (ev as CustomEvent<{ enabled?: boolean; error?: string }>).detail;
@@ -132,21 +319,29 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
     };
   }, [onToast]);
 
-  // Guardrail 3: Handle Android system Back gesture gracefully
+  // Handle Android system Back gesture gracefully
   useEffect(() => {
     window.__blueinkHandleBack = () => {
       if (scannerOpen) { setScannerOpen(false); return true; }
+      if (encPopoverOpen) { setEncPopoverOpen(false); return true; }
+      if (pairSheetOpen) { setPairSheetOpen(false); return true; }
       if (settingsOpen) { setSettingsOpen(false); return true; }
       if (hostSheetOpen) { setHostSheetOpen(false); return true; }
-      if (tab !== 'connect') { setTab('connect'); return true; }
+      if (tab === 'folders' && folderSub) {
+        const parts = folderSub.split('/').filter(Boolean);
+        parts.pop();
+        setFolderSub(parts.join('/'));
+        return true;
+      }
+      if (tab !== 'send') { setTab('send'); return true; }
       return false;
     };
     return () => {
       delete window.__blueinkHandleBack;
     };
-  }, [scannerOpen, settingsOpen, hostSheetOpen, tab]);
+  }, [scannerOpen, encPopoverOpen, pairSheetOpen, settingsOpen, hostSheetOpen, tab, folderSub]);
 
-  // Guardrail 1: Check GitHub Releases latest APK + SHA256SUMS.txt
+  // In-app verified Android updater check
   const checkForAndroidUpdate = useCallback(async (silent = true) => {
     setCheckingUpdate(true);
     try {
@@ -157,7 +352,7 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
         if (!silent) onToast('Could not check for updates');
         return;
       }
-      const rel = await r.json() as {
+      const rel = (await r.json()) as {
         tag_name?: string;
         assets?: { name: string; browser_download_url: string }[];
       };
@@ -260,109 +455,584 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
 
   useEffect(() => () => {
     listenerRef.current?.stop();
+    relayRef.current?.stop(false);
+    if (lanPollTimerRef.current !== null) window.clearTimeout(lanPollTimerRef.current);
   }, []);
 
-  const handleConnectNearbyPeer = async (peer: DiscoveredPeer) => {
-    setConnectingLanFp(peer.fingerprint);
-    try {
-      const r = await api.mobileConnectLan({ lanUrl: peer.lan_url, deviceName: myDeviceName });
-      if (r.data.ok) {
-        setConnectedLanPeer({ name: peer.device_name, lanUrl: peer.lan_url });
-        onToast(`Connected request sent to ${peer.device_name}`);
-        setTab('send');
-      } else {
-        onToast(r.data.error || `Could not reach ${peer.device_name}`);
+  // Poll connected PC inbox (offers + handoffs + clipboard) across BOTH LAN and Relay
+  useEffect(() => {
+    if (!connectedPeer) return;
+    let cancelled = false;
+
+    const downloadIncomingOffer = async (offer: RelayOffer) => {
+      if (handledOffersRef.current.has(offer.offerId)) return;
+      handledOffersRef.current.add(offer.offerId);
+      const txId = `rx_${offer.offerId}`;
+      upsertLocalTx({
+        id: txId,
+        fileName: offer.fileName,
+        direction: 'incoming',
+        bytesDone: 0,
+        totalBytes: offer.sizeBytes || 0,
+        speedBps: 0,
+        transport: connectedPeer.transportLabel,
+      });
+      try {
+        if (connectedPeer.mode === 'lan' && connectedPeer.lanUrl) {
+          const started = Date.now();
+          const url = api.mobileLanDownloadUrl(connectedPeer.lanUrl, `/api/device/offer/${encodeURIComponent(offer.offerId)}`);
+          const res = await fetch(url);
+          if (!res.ok) throw new Error('Could not download file from PC');
+          const bytes = new Uint8Array(await res.arrayBuffer());
+          const elapsed = Math.max(0.1, (Date.now() - started) / 1000);
+          upsertLocalTx({
+            id: txId,
+            fileName: offer.fileName,
+            direction: 'incoming',
+            bytesDone: bytes.byteLength,
+            totalBytes: bytes.byteLength,
+            speedBps: bytes.byteLength / elapsed,
+            transport: connectedPeer.transportLabel,
+          });
+          saveReceivedBytes(bytes, offer.fileName, offer.mime || '*/*', connectedPeer.name);
+        } else if (relayRef.current?.connected) {
+          const dl = await relayRef.current.downloadFileToBytes(
+            { offerId: offer.offerId },
+            (done, total, bps) => {
+              upsertLocalTx({
+                id: txId,
+                fileName: offer.fileName,
+                direction: 'incoming',
+                bytesDone: done,
+                totalBytes: total,
+                speedBps: bps,
+                transport: 'Encrypted Relay',
+              });
+            }
+          );
+          saveReceivedBytes(dl.bytes, dl.fileName || offer.fileName, dl.mime || offer.mime, connectedPeer.name);
+        }
+      } catch (e) {
+        onToast(e instanceof Error ? e.message : 'Incoming transfer failed');
+      } finally {
+        removeLocalTx(txId);
       }
-    } finally {
-      setConnectingLanFp(null);
+    };
+
+    const tick = async () => {
+      if (cancelled) return;
+      try {
+        if (connectedPeer.mode === 'lan' && connectedPeer.lanUrl) {
+          const r = await api.mobileLanProxy<{
+            ok?: boolean;
+            offers?: RelayOffer[];
+            pendingHandoffs?: RelayHandoff[];
+          }>({
+            lanUrl: connectedPeer.lanUrl,
+            method: 'GET',
+            path: '/api/device/inbox',
+          });
+          if (r.data?.ok) {
+            const offers = Array.isArray(r.data.offers) ? r.data.offers : [];
+            const hos = Array.isArray(r.data.pendingHandoffs) ? r.data.pendingHandoffs : [];
+            if (hos.length > 0) setPendingHandoffs((prev) => [...hos, ...prev].slice(0, 6));
+            for (const o of offers) {
+              void downloadIncomingOffer(o);
+            }
+          }
+        } else if (connectedPeer.mode === 'relay' && relayRef.current?.connected) {
+          const inbox = await relayRef.current.pollInbox();
+          if (inbox.clipboardText) setPcRemoteClip(inbox.clipboardText);
+          if (inbox.handoffs.length > 0) setPendingHandoffs((prev) => [...inbox.handoffs, ...prev].slice(0, 6));
+          for (const o of inbox.offers) {
+            void downloadIncomingOffer(o);
+          }
+        }
+      } catch {
+        // transient hiccup
+      }
+      if (!cancelled) {
+        lanPollTimerRef.current = window.setTimeout(tick, connectedPeer.mode === 'lan' ? 2200 : 3500);
+      }
+    };
+    void tick();
+    return () => {
+      cancelled = true;
+      if (lanPollTimerRef.current !== null) window.clearTimeout(lanPollTimerRef.current);
+    };
+  }, [connectedPeer, upsertLocalTx, removeLocalTx, saveReceivedBytes, onToast]);
+
+  // Load PC shared folders whenever Folders tab is opened or path changes
+  const loadPcFolders = useCallback(
+    async (spaceOverride?: string, subOverride?: string) => {
+      if (!connectedPeer) return;
+      setFoldersLoading(true);
+      try {
+        const wantedSpace = spaceOverride !== undefined ? spaceOverride : activeSpaceId;
+        const wantedSub = subOverride !== undefined ? subOverride : folderSub;
+        if (connectedPeer.mode === 'lan' && connectedPeer.lanUrl) {
+          const spRes = await api.mobileLanProxy<{ ok?: boolean; spaces?: RelaySpace[] }>({
+            lanUrl: connectedPeer.lanUrl,
+            method: 'GET',
+            path: '/api/spaces',
+          });
+          const spaces = Array.isArray(spRes.data?.spaces) ? spRes.data.spaces : [];
+          setPcSpaces(spaces);
+          const pickId = wantedSpace && spaces.some((s) => s.id === wantedSpace) ? wantedSpace : spaces[0]?.id || '';
+          setActiveSpaceId(pickId);
+          if (pickId) {
+            const fRes = await api.mobileLanProxy<{ ok?: boolean; files?: Record<string, unknown>[]; entries?: Record<string, unknown>[] }>({
+              lanUrl: connectedPeer.lanUrl,
+              method: 'GET',
+              path: `/api/files?space=${encodeURIComponent(pickId)}&sub=${encodeURIComponent(wantedSub)}`,
+            });
+            const raw = Array.isArray(fRes.data?.files)
+              ? fRes.data.files
+              : Array.isArray(fRes.data?.entries)
+              ? fRes.data.entries
+              : [];
+            setPcFiles(
+              raw.map((o) => ({
+                name: String(o.name || ''),
+                path: String(o.path || o.relPath || o.name || ''),
+                isDir: Boolean(o.isDir ?? o.is_dir),
+                sizeBytes: Number(o.sizeBytes ?? o.size_bytes ?? o.size ?? 0),
+                modifiedUnix: Number(o.modifiedUnix ?? o.modified_unix ?? 0),
+              }))
+            );
+          } else {
+            setPcFiles([]);
+          }
+        } else if (connectedPeer.mode === 'relay' && relayRef.current?.connected) {
+          const spaces = await relayRef.current.listSpaces();
+          setPcSpaces(spaces);
+          const pickId = wantedSpace && spaces.some((s) => s.id === wantedSpace) ? wantedSpace : spaces[0]?.id || '';
+          setActiveSpaceId(pickId);
+          if (pickId) {
+            const files = await relayRef.current.listFiles(pickId, wantedSub);
+            setPcFiles(files);
+          } else {
+            setPcFiles([]);
+          }
+        }
+      } catch (e) {
+        onToast(e instanceof Error ? e.message : 'Could not load PC folders');
+      } finally {
+        setFoldersLoading(false);
+      }
+    },
+    [connectedPeer, activeSpaceId, folderSub, onToast]
+  );
+
+  useEffect(() => {
+    if (tab === 'folders' && connectedPeer) {
+      void loadPcFolders();
+    }
+  }, [tab, connectedPeer, activeSpaceId, folderSub, loadPcFolders]);
+
+  const disconnectPeer = () => {
+    relayRef.current?.stop(true);
+    relayRef.current = null;
+    try { localStorage.removeItem(LAN_PEER_KEY); } catch { /* ignore */ }
+    setConnectedPeer(null);
+    setPcSpaces([]);
+    setPcFiles([]);
+    setActiveSpaceId('');
+    setFolderSub('');
+    setWaitingLabel(null);
+    onToast('Disconnected');
+  };
+
+  // Direct Wi-Fi LAN pairing with polling until PC clicks Accept
+  const connectOverLan = async (lanUrl: string, peerName: string, pin?: string) => {
+    const cleanUrl = lanUrl.trim().replace(/\/+$/, '');
+    if (!/^https?:\/\//i.test(cleanUrl)) {
+      onToast('Enter a valid IP URL like http://192.168.1.25:4310');
+      return;
+    }
+    setWaitingLabel(pin ? `Pairing with ${peerName}…` : `Waiting for ${peerName} to accept…`);
+    try {
+      const r = await api.mobileConnectLan({ lanUrl: cleanUrl, pin: pin || undefined, deviceName: myDeviceName, peerName });
+      if (!r.data.ok) {
+        setWaitingLabel(null);
+        onToast(r.data.error || `Could not reach ${peerName}`);
+        return;
+      }
+      if (r.data.status === 'accepted' && r.data.authenticated) {
+        const name = r.data.deviceName || peerName;
+        try { localStorage.setItem(LAN_PEER_KEY, JSON.stringify({ name, lanUrl: cleanUrl })); } catch { /* ignore */ }
+        relayRef.current?.stop(true);
+        relayRef.current = null;
+        setConnectedPeer({ mode: 'lan', name, lanUrl: cleanUrl, transportLabel: 'Direct Wi-Fi' });
+        setWaitingLabel(null);
+        setPairSheetOpen(false);
+        setTab('send');
+        onToast(`Connected to ${name} over Wi-Fi`);
+        return;
+      }
+      // Poll /api/mobile/poll-lan every 800ms until PC accepts or declines
+      const deadline = Date.now() + 90_000;
+      while (Date.now() < deadline) {
+        await new Promise((res) => setTimeout(res, 800));
+        const pr = await api.mobilePollLan(cleanUrl);
+        if (pr.data.status === 'accepted' && pr.data.authenticated) {
+          const name = pr.data.deviceName || peerName;
+          try { localStorage.setItem(LAN_PEER_KEY, JSON.stringify({ name, lanUrl: cleanUrl })); } catch { /* ignore */ }
+          relayRef.current?.stop(true);
+          relayRef.current = null;
+          setConnectedPeer({ mode: 'lan', name, lanUrl: cleanUrl, transportLabel: 'Direct Wi-Fi' });
+          setWaitingLabel(null);
+          setPairSheetOpen(false);
+          setTab('send');
+          onToast(`Connected to ${name} over Wi-Fi`);
+          return;
+        }
+        if (pr.data.status === 'declined' || pr.data.status === 'expired') {
+          setWaitingLabel(null);
+          onToast(`${peerName} declined the request`);
+          return;
+        }
+      }
+      setWaitingLabel(null);
+      onToast('Timed out waiting for PC approval');
+    } catch {
+      setWaitingLabel(null);
+      onToast(`Could not reach ${peerName}`);
     }
   };
 
-  const handleConnectCode = async (rawCode: string, lanUrl?: string, pin?: string) => {
-    const clean = rawCode.replace(/\D/g, '').trim();
-    if (lanUrl) {
-      const r = await api.mobileConnectLan({ lanUrl, pin: pin || clean, deviceName: myDeviceName });
-      if (r.data.ok) {
-        setConnectedLanPeer({ name: 'Paired PC', lanUrl });
-        setTab('send');
-        onToast('Connected over Wi-Fi (LAN Turbo)');
-      } else {
-        onToast(r.data.error || 'Could not pair with PC');
-      }
-      return;
-    }
+  // 100% IN-APP E2EE Relay pairing (ZERO Chrome / external browser kick-out!)
+  const connectOverRelayInApp = async (rawCode: string) => {
+    const clean = rawCode.trim();
     if (!clean) {
       onToast('Enter a 6-digit pairing code');
       return;
     }
-    // Check if any discovered LAN peer exists; otherwise open paired relay companion flow directly
-    const r = await api.pairWithPin(clean);
-    if (r.data.ok) {
-      onRefreshStatus();
+    relayRef.current?.stop(true);
+    const client = new BlueInkRelayClient(DEFAULT_RELAY_BASE, {
+      onStatus: (st, detail) => {
+        if (st === 'waiting') setWaitingLabel(`Waiting for ${detail || 'computer'} to accept…`);
+        if (st === 'declined') setWaitingLabel(null);
+      },
+      onHandoff: (ho) => setPendingHandoffs((prev) => [ho, ...prev.slice(0, 4)]),
+      onClipboard: (txt, burnId) => {
+        if (burnId) setLastBurnId(burnId);
+        else if (txt) setPcRemoteClip(txt);
+      },
+    });
+    relayRef.current = client;
+    setWaitingLabel('Connecting securely…');
+    const res = await client.connect(clean, myDeviceName, 'android');
+    setWaitingLabel(null);
+    if (res.ok) {
+      try { localStorage.removeItem(LAN_PEER_KEY); } catch { /* ignore */ }
+      setConnectedPeer({
+        mode: 'relay',
+        name: res.hostDeviceName || 'Paired PC',
+        verificationCode: res.verificationCode,
+        transportLabel: 'Encrypted Relay',
+      });
+      setCodeInput('');
+      setPairSheetOpen(false);
       setTab('send');
-      onToast('Connected!');
-      return;
+      onToast(`Connected to ${res.hostDeviceName || 'computer'}`);
+    } else {
+      onToast(res.error || 'Could not connect with that code');
     }
-    // Open direct encrypted relay handoff for off-LAN 6-digit codes
-    openExternalSafeUrl(`https://blueink.redlineseal.com?code=${encodeURIComponent(clean)}`);
-    onToast(`Opening encrypted session ${clean}…`);
+  };
+
+  const handleConnectNearbyPeer = async (peer: DiscoveredPeer) => {
+    setConnectingLanFp(peer.fingerprint);
+    try {
+      await connectOverLan(peer.lan_url, peer.device_name);
+    } finally {
+      setConnectingLanFp(null);
+    }
   };
 
   const handleQrDetected = (raw: string) => {
     setScannerOpen(false);
     const parsed = parseScannedQr(raw);
     if (parsed.lanUrl) {
-      handleConnectCode(parsed.pin || '', parsed.lanUrl, parsed.pin);
+      void connectOverLan(parsed.lanUrl, 'Paired PC', parsed.pin);
     } else if (parsed.code) {
       setCodeInput(parsed.code);
-      handleConnectCode(parsed.code);
+      void connectOverRelayInApp(parsed.code);
     } else {
       onToast('Not a BlueInk QR code');
     }
   };
 
+  const handleUploadFiles = async (files: FileList | null, targetSpaceId?: string) => {
+    if (!files || !files.length) return;
+    if (!connectedPeer) {
+      onToast('Connect to a computer first');
+      setPairSheetOpen(true);
+      return;
+    }
+    const arr = Array.from(files);
+    let okCount = 0;
+    for (const f of arr) {
+      const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
+      const fullRel = targetSpaceId && folderSub ? `${folderSub}/${rel}` : rel;
+      const txId = `tx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const started = Date.now();
+      upsertLocalTx({
+        id: txId,
+        fileName: f.name,
+        direction: 'outgoing',
+        bytesDone: 0,
+        totalBytes: f.size,
+        speedBps: 0,
+        transport: connectedPeer.transportLabel,
+      });
+      try {
+        if (connectedPeer.mode === 'lan' && connectedPeer.lanUrl) {
+          const url = api.mobilePushLanUrl({
+            lanUrl: connectedPeer.lanUrl,
+            relPath: fullRel,
+            sender: myDeviceName,
+            totalBytes: f.size,
+            space: targetSpaceId,
+          });
+          const res = await fetch(url, { method: 'POST', body: f });
+          if (!res.ok) throw new Error('Transfer failed');
+          const elapsed = Math.max(0.1, (Date.now() - started) / 1000);
+          upsertLocalTx({
+            id: txId,
+            fileName: f.name,
+            direction: 'outgoing',
+            bytesDone: f.size,
+            totalBytes: f.size,
+            speedBps: f.size / elapsed,
+            transport: 'Direct Wi-Fi',
+          });
+          okCount += 1;
+        } else if (connectedPeer.mode === 'relay' && relayRef.current?.connected) {
+          await relayRef.current.uploadFile(f, {
+            relPath: fullRel,
+            spaceId: targetSpaceId,
+            onProgress: (done, total, bps) => {
+              upsertLocalTx({
+                id: txId,
+                fileName: f.name,
+                direction: 'outgoing',
+                bytesDone: done,
+                totalBytes: total,
+                speedBps: bps,
+                transport: 'Encrypted Relay',
+              });
+            },
+          });
+          okCount += 1;
+        }
+      } catch (e) {
+        onToast(e instanceof Error ? e.message : `Failed to send ${f.name}`);
+      } finally {
+        removeLocalTx(txId);
+      }
+    }
+    onRefreshStatus();
+    if (targetSpaceId) void loadPcFolders();
+    if (okCount > 0) onToast(`Sent ${okCount}/${arr.length} file(s) to ${connectedPeer.name}`);
+  };
+
   const handlePickAndSendFolder = () => {
-    if (connectedLanPeer && window.BlueInkAndroid?.pickFolderAndPush) {
+    if (connectedPeer?.mode === 'lan' && connectedPeer.lanUrl && window.BlueInkAndroid?.pickFolderAndPush) {
       window.BlueInkAndroid.pickFolderAndPush(
-        JSON.stringify({ mode: 'lan_push', lanUrl: connectedLanPeer.lanUrl, sender: myDeviceName })
+        JSON.stringify({ mode: 'lan_push', lanUrl: connectedPeer.lanUrl, sender: myDeviceName })
       );
       return;
     }
-    const targetDev = status.devices.find((d) => d.online) || status.devices[0];
-    if (targetDev && window.BlueInkAndroid?.pickFolderAndSend) {
-      window.BlueInkAndroid.pickFolderAndSend(targetDev.id);
+    if (!connectedPeer) {
+      onToast('Connect to a computer first');
+      setPairSheetOpen(true);
       return;
     }
-    onToast('Connect to a computer first to send a folder');
-    setTab('connect');
+    // WebView / Relay fallback picker
+    folderUploadInputRef.current?.click();
   };
 
-  const handleUploadPickedFiles = async (files: FileList | null) => {
-    if (!files || !files.length) return;
-    const arr = Array.from(files);
-    if (connectedLanPeer) {
-      let okCount = 0;
-      for (const f of arr) {
-        const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
-        const url = apiUrl(`/api/mobile/push-lan?lanUrl=${encodeURIComponent(connectedLanPeer.lanUrl)}&relPath=${encodeURIComponent(rel)}&sender=${encodeURIComponent(myDeviceName)}`);
-        const res = await fetch(url, { method: 'POST', body: f }).catch(() => null);
-        if (res?.ok) okCount += 1;
+  const handleDownloadPcFile = async (entry: RelayFileEntry) => {
+    if (!connectedPeer || !activeSpaceId) return;
+    const txId = `dl_${entry.path}`;
+    upsertLocalTx({
+      id: txId,
+      fileName: entry.name,
+      direction: 'incoming',
+      bytesDone: 0,
+      totalBytes: entry.sizeBytes,
+      speedBps: 0,
+      transport: connectedPeer.transportLabel,
+    });
+    try {
+      if (connectedPeer.mode === 'lan' && connectedPeer.lanUrl) {
+        const dlPath = `/api/download?space=${encodeURIComponent(activeSpaceId)}&path=${encodeURIComponent(entry.path)}`;
+        const res = await fetch(api.mobileLanDownloadUrl(connectedPeer.lanUrl, dlPath));
+        if (!res.ok) throw new Error('Download failed');
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        saveReceivedBytes(bytes, entry.name, res.headers.get('content-type') || '*/*', connectedPeer.name);
+      } else if (connectedPeer.mode === 'relay' && relayRef.current?.connected) {
+        const dl = await relayRef.current.downloadFileToBytes(
+          { spaceId: activeSpaceId, relPath: entry.path },
+          (done, total, bps) => {
+            upsertLocalTx({
+              id: txId,
+              fileName: entry.name,
+              direction: 'incoming',
+              bytesDone: done,
+              totalBytes: total,
+              speedBps: bps,
+              transport: 'Encrypted Relay',
+            });
+          }
+        );
+        saveReceivedBytes(dl.bytes, dl.fileName || entry.name, dl.mime, connectedPeer.name);
       }
-      onRefreshStatus();
-      onToast(`Sent ${okCount}/${arr.length} file(s) via LAN Turbo`);
-      return;
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : 'Download failed');
+    } finally {
+      removeLocalTx(txId);
     }
-    const target = status.devices.find((d) => d.online) || status.devices[0];
-    if (!target) {
+  };
+
+  const handleDownloadFolderZip = async () => {
+    if (!connectedPeer || !activeSpaceId) return;
+    const zipLabel = `${folderSub.split('/').filter(Boolean).pop() || pcSpaces.find((s) => s.id === activeSpaceId)?.name || 'folder'}.zip`;
+    const txId = `zip_${Date.now()}`;
+    upsertLocalTx({
+      id: txId,
+      fileName: zipLabel,
+      direction: 'incoming',
+      bytesDone: 0,
+      totalBytes: 0,
+      speedBps: 0,
+      transport: connectedPeer.transportLabel,
+    });
+    try {
+      if (connectedPeer.mode === 'lan' && connectedPeer.lanUrl) {
+        const zipPath = `/api/download/zip?space=${encodeURIComponent(activeSpaceId)}&path=${encodeURIComponent(folderSub)}`;
+        const res = await fetch(api.mobileLanDownloadUrl(connectedPeer.lanUrl, zipPath));
+        if (!res.ok) throw new Error('Could not download folder ZIP');
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        saveReceivedBytes(bytes, zipLabel, 'application/zip', connectedPeer.name);
+      } else if (connectedPeer.mode === 'relay' && relayRef.current?.connected) {
+        onToast('Preparing folder ZIP on PC…');
+        const prep = await relayRef.current.prepareFolderZip(activeSpaceId, folderSub);
+        const dl = await relayRef.current.downloadFileToBytes(
+          { offerId: prep.offerId },
+          (done, total, bps) => {
+            upsertLocalTx({
+              id: txId,
+              fileName: prep.fileName,
+              direction: 'incoming',
+              bytesDone: done,
+              totalBytes: total,
+              speedBps: bps,
+              transport: 'Encrypted Relay',
+            });
+          }
+        );
+        saveReceivedBytes(dl.bytes, dl.fileName || prep.fileName, 'application/zip', connectedPeer.name);
+      }
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : 'Folder ZIP failed');
+    } finally {
+      removeLocalTx(txId);
+    }
+  };
+
+  const handleSendClipboardToPc = async () => {
+    if (!connectedPeer) {
       onToast('Connect to a computer first');
-      setTab('connect');
+      setPairSheetOpen(true);
       return;
     }
-    for (const f of arr) {
-      await api.sendRawFileToDevice(target.id, f);
+    const text = clipText.trim();
+    if (!text) return;
+    try {
+      if (connectedPeer.mode === 'lan' && connectedPeer.lanUrl) {
+        const r = await api.mobileLanProxy<{ ok?: boolean; burnId?: string; error?: string }>({
+          lanUrl: connectedPeer.lanUrl,
+          method: 'POST',
+          path: '/api/clipboard',
+          body: { text, burnAfterRead: clipBurn },
+        });
+        if (!r.data?.ok) throw new Error(r.data?.error || 'Could not send clipboard');
+      } else if (connectedPeer.mode === 'relay' && relayRef.current?.connected) {
+        const r = await relayRef.current.setClipboard(text, clipBurn);
+        if (r.ok === false) throw new Error(String(r.error || 'Could not send clipboard'));
+      }
+      if (clipBurn) {
+        setClipText('');
+        setClipBurn(false);
+        onToast(`One-time secret sent to ${connectedPeer.name}`);
+      } else {
+        onToast(`Clipboard sent to ${connectedPeer.name}`);
+      }
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : 'Failed to sync clipboard');
     }
-    onRefreshStatus();
-    onToast(`Queued ${arr.length} file(s) for ${target.name}`);
+  };
+
+  const handleRevealBurnSecret = async () => {
+    if (!lastBurnId || !connectedPeer) return;
+    try {
+      if (connectedPeer.mode === 'lan' && connectedPeer.lanUrl) {
+        const r = await api.mobileLanProxy<{ ok?: boolean; text?: string; error?: string }>({
+          lanUrl: connectedPeer.lanUrl,
+          method: 'POST',
+          path: `/api/burn/${encodeURIComponent(lastBurnId)}/read`,
+        });
+        if (r.data?.ok && r.data.text != null) {
+          setRevealedBurn(r.data.text);
+          setLastBurnId('');
+        } else {
+          onToast(r.data?.error || 'Secret already burned or expired');
+        }
+      } else if (relayRef.current?.connected) {
+        const r = await relayRef.current.readBurnSecret(lastBurnId);
+        if (r.ok && r.text != null) {
+          setRevealedBurn(String(r.text));
+          setLastBurnId('');
+        } else {
+          onToast(String(r.error || 'Secret already burned or expired'));
+        }
+      }
+    } catch {
+      onToast('Could not read secret');
+    }
+  };
+
+  const handleSendHandoffToPc = async () => {
+    if (!connectedPeer) {
+      onToast('Connect to a computer first');
+      setPairSheetOpen(true);
+      return;
+    }
+    const url = handoffUrl.trim();
+    if (!/^https?:\/\/\S+$/i.test(url)) {
+      onToast('Only http:// or https:// links are allowed');
+      return;
+    }
+    try {
+      if (connectedPeer.mode === 'lan' && connectedPeer.lanUrl) {
+        const r = await api.mobileLanProxy<{ ok?: boolean; error?: string }>({
+          lanUrl: connectedPeer.lanUrl,
+          method: 'POST',
+          path: '/api/handoff',
+          body: { url },
+        });
+        if (!r.data?.ok) throw new Error(r.data?.error || 'Rejected link');
+      } else if (relayRef.current?.connected) {
+        const r = await relayRef.current.sendHandoffUrl(url);
+        if (r.ok === false) throw new Error(String(r.error || 'Rejected link'));
+      }
+      setHandoffUrl('');
+      onToast(`Opened link on ${connectedPeer.name}`);
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : 'Failed to send link');
+    }
   };
 
   const handleToggleSoundListen = async () => {
@@ -381,7 +1051,7 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
         listenerRef.current = null;
         setListening(false);
         setCodeInput(det.code);
-        handleConnectCode(det.code);
+        void connectOverRelayInApp(det.code);
       },
       onError: (msg) => {
         listenerRef.current?.stop();
@@ -398,12 +1068,22 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
     if (r.data.ok) setHostCode(r.data.code);
   };
 
-  const activeTransfers: ActiveTransfer[] = status.activeTransfers || [];
+  const allLiveTxs: LocalTxProgress[] = [
+    ...localTxs,
+    ...activeTransfers.map((t) => ({
+      id: t.id,
+      fileName: t.fileName,
+      direction: (t.direction === 'incoming' ? 'incoming' : 'outgoing') as 'incoming' | 'outgoing',
+      bytesDone: t.bytesDone,
+      totalBytes: t.totalBytes,
+      speedBps: t.speedBps,
+      transport: t.transport === 'lan_turbo' ? 'Direct Wi-Fi' : t.transport,
+    })),
+  ];
+  const primaryActive = allLiveTxs[0] || null;
+  const activeSpaceObj = pcSpaces.find((s) => s.id === activeSpaceId);
+  const canUploadToActiveSpace = activeSpaceObj?.permission === 'drop_two_way';
   const peers = status.peers || [];
-  const primaryActive = activeTransfers[0] || null;
-  const activePct = primaryActive && primaryActive.totalBytes > 0
-    ? Math.min(100, Math.round((primaryActive.bytesDone / primaryActive.totalBytes) * 100))
-    : 0;
 
   return (
     <div
@@ -411,39 +1091,89 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
       style={{
         overscrollBehaviorY: 'contain',
         paddingTop: 'env(safe-area-inset-top)',
-        paddingBottom: 'calc(68px + env(safe-area-inset-bottom))',
+        paddingBottom: 'calc(72px + env(safe-area-inset-bottom))',
       }}
     >
-      {/* Compact native-feeling mobile header */}
+      {/* Hidden shared file/folder/camera inputs */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        hidden
+        onChange={(e) => {
+          void handleUploadFiles(e.target.files, tab === 'folders' && canUploadToActiveSpace ? activeSpaceId : undefined);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={folderUploadInputRef}
+        type="file"
+        multiple
+        hidden
+        {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+        onChange={(e) => {
+          void handleUploadFiles(e.target.files, tab === 'folders' && canUploadToActiveSpace ? activeSpaceId : undefined);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={cameraInputRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        hidden
+        onChange={(e) => {
+          void handleUploadFiles(e.target.files);
+          e.target.value = '';
+        }}
+      />
+
+      {/* Unified Calm Native Header */}
       <header className="mobile-header">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+        <div className="bi-header-brand">
           <BlueInkLogo size={28} />
-          <div style={{ minWidth: 0 }}>
-            <div style={{ fontWeight: 800, fontSize: '0.96rem', letterSpacing: '-0.02em', lineHeight: 1.1 }}>
-              Blue<span style={{ color: 'var(--accent-text)' }}>Ink</span>
-            </div>
-            <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-              {myDeviceName} · v{myVersion}
-            </div>
+          <div className="bi-brand-text">
+            <span className="bi-brand-name">Blue<span>Ink</span></span>
+            {connectedPeer ? (
+              <span className="bi-brand-sub">
+                <span className="bi-status-dot online" />
+                {connectedPeer.name} · {connectedPeer.transportLabel}
+              </span>
+            ) : (
+              <span className="bi-brand-sub">Not connected · v{myVersion}</span>
+            )}
           </div>
         </div>
-        <button
-          type="button"
-          className="icon-btn bordered"
-          aria-label="Settings"
-          onClick={() => setSettingsOpen(true)}
-        >
-          <Settings size={17} />
-        </button>
+        <div className="bi-header-actions">
+          {connectedPeer && (
+            <button
+              type="button"
+              className="enc-pill"
+              onClick={() => setEncPopoverOpen(true)}
+              aria-label="Encryption details"
+            >
+              <Lock size={11} />
+              <span>Encrypted</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="icon-btn bordered"
+            aria-label="Settings"
+            onClick={() => setSettingsOpen(true)}
+          >
+            <Settings size={17} />
+          </button>
+        </div>
       </header>
 
-      {/* Guardrail 1: In-app verified Android Update Banner */}
+      {/* In-app verified Android Update Banner */}
       {updateState?.available && (
         <div className="mobile-update-banner">
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+          <div className="bi-row-between">
             <div style={{ minWidth: 0 }}>
-              <div style={{ fontWeight: 750, fontSize: '0.84rem' }}>Update ready · v{updateState.version}</div>
-              <div style={{ fontSize: '0.72rem', opacity: 0.85 }}>
+              <div className="bi-banner-title">Update ready · v{updateState.version}</div>
+              <div className="bi-banner-sub">
                 {updateState.status === 'downloading'
                   ? `Downloading ${updateState.progress}%…`
                   : updateState.status === 'needs_permission'
@@ -468,95 +1198,465 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
             </button>
           </div>
           {updateState.status === 'downloading' && (
-            <div className="progress-track" style={{ marginTop: 6 }}>
+            <div className="progress-track">
               <div className="progress-fill" style={{ width: `${updateState.progress}%` }} />
             </div>
           )}
         </div>
       )}
 
-      {/* Compact live transfer bar visible from ANY tab */}
-      {primaryActive && (
-        <button
-          type="button"
-          className="mobile-live-strip"
-          onClick={() => setTab('send')}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, width: '100%' }}>
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0, fontSize: '0.78rem', fontWeight: 700 }}>
+      {/* Incoming Handoff Link Banner */}
+      {pendingHandoffs.length > 0 && (
+        <div className="mobile-handoff-banner">
+          <div className="bi-handoff-meta">
+            <ExternalLink size={15} />
+            <span className="bi-truncate">{pendingHandoffs[0].url}</span>
+          </div>
+          <div className="bi-inline-actions">
+            <button
+              type="button"
+              className="btn sm primary"
+              onClick={() => {
+                const ho = pendingHandoffs[0];
+                setPendingHandoffs((p) => p.slice(1));
+                void openExternalSafeUrl(ho.url);
+              }}
+            >
+              Open
+            </button>
+            <button type="button" className="icon-btn" onClick={() => setPendingHandoffs((p) => p.slice(1))} aria-label="Dismiss link">
+              <X size={15} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Waiting for PC approval indicator */}
+      {waitingLabel && (
+        <div className="mobile-waiting-bar">
+          <RefreshCw size={14} className="bi-spin" />
+          <span>{waitingLabel}</span>
+          <button
+            type="button"
+            className="btn sm"
+            onClick={() => {
+              relayRef.current?.stop(false);
+              setWaitingLabel(null);
+            }}
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+
+      {/* Persistent live transfer progress bar visible from any tab */}
+      {primaryActive && tab !== 'send' && (
+        <button type="button" className="mobile-live-strip" onClick={() => setTab('send')}>
+          <div className="bi-row-between" style={{ width: '100%' }}>
+            <span className="bi-live-name">
               {primaryActive.direction === 'incoming' ? <ArrowDownLeft size={14} color="#34d399" /> : <ArrowUpRight size={14} color="#60a5fa" />}
-              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{primaryActive.fileName}</span>
+              <span className="bi-truncate">{primaryActive.fileName}</span>
             </span>
-            <span className="tabular" style={{ fontSize: '0.72rem', fontWeight: 700, flexShrink: 0 }}>
-              {activePct}% · {formatBytes(primaryActive.speedBps)}/s
+            <span className="tabular bi-live-stat">
+              {primaryActive.totalBytes > 0 ? `${Math.min(100, Math.round((primaryActive.bytesDone / primaryActive.totalBytes) * 100))}%` : '…'} · {formatBytes(primaryActive.speedBps)}/s
             </span>
           </div>
           <div className="progress-track" style={{ width: '100%' }}>
-            <div className="progress-fill" style={{ width: `${activePct}%` }} />
+            <div
+              className="progress-fill"
+              style={{
+                width: `${primaryActive.totalBytes > 0 ? Math.min(100, Math.round((primaryActive.bytesDone / primaryActive.totalBytes) * 100)) : 20}%`,
+              }}
+            />
           </div>
         </button>
       )}
 
       <main className="mobile-scroll">
-        {/* TAB 1: CONNECT (Mobile-first client experience!) */}
-        {tab === 'connect' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            {connectedLanPeer && (
-              <div className="panel-card" style={{ borderColor: 'var(--ok)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-                  <div className="device-avatar online"><Laptop size={20} /></div>
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontWeight: 750, fontSize: '0.92rem' }}>{connectedLanPeer.name}</div>
-                    <div style={{ fontSize: '0.74rem', color: 'var(--ok-text)', fontWeight: 650 }}>Connected · LAN Turbo</div>
-                  </div>
+        {/* TAB 1: SEND & RECEIVE (Primary uncluttered workspace) */}
+        {tab === 'send' && (
+          <div className="bi-stack">
+            {!connectedPeer ? (
+              <div className="panel-card bi-empty-connect">
+                <div className="bi-empty-icon"><Wifi size={24} /></div>
+                <div className="bi-card-title">Connect to your computer</div>
+                <div className="bi-muted-copy">
+                  Share files, folders, and clipboard privately over Wi-Fi or encrypted relay — right inside this app.
                 </div>
-                <button type="button" className="btn sm" onClick={() => setConnectedLanPeer(null)}>Disconnect</button>
+                <button type="button" className="btn primary bi-touch-lg" onClick={() => setScannerOpen(true)}>
+                  <QrCode size={18} /> Scan Computer QR
+                </button>
+                <div className="bi-btn-grid-2">
+                  <button type="button" className="btn bi-touch" onClick={() => setPairSheetOpen(true)}>
+                    <Plus size={16} /> Enter Code / IP
+                  </button>
+                  <button type="button" className="btn bi-touch" onClick={() => setTab('devices')}>
+                    <Laptop size={16} /> Nearby ({peers.length})
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="drop-canvas">
+                <div className="bi-row-between" style={{ width: '100%' }}>
+                  <div className="bi-conn-chip">
+                    <Laptop size={15} />
+                    <span>{connectedPeer.name}</span>
+                  </div>
+                  <button type="button" className="btn sm" onClick={disconnectPeer}>Disconnect</button>
+                </div>
+                <button type="button" className="btn primary bi-touch-lg" style={{ width: '100%' }} onClick={() => fileInputRef.current?.click()}>
+                  <Upload size={18} /> Send Files or Photos
+                </button>
+                <div className="bi-btn-grid-2" style={{ width: '100%' }}>
+                  <button type="button" className="btn bi-touch" onClick={handlePickAndSendFolder}>
+                    <FolderUp size={17} /> Send Folder
+                  </button>
+                  <button type="button" className="btn bi-touch" onClick={() => cameraInputRef.current?.click()}>
+                    <Camera size={17} /> Take Photo
+                  </button>
+                </div>
               </div>
             )}
 
-            <div className="panel-card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div style={{ fontWeight: 800, fontSize: '1.05rem' }}>Connect to a Computer</div>
-              <button
-                type="button"
-                className="btn primary"
-                style={{ height: 50, fontSize: '0.95rem', width: '100%' }}
-                onClick={() => setScannerOpen(true)}
-              >
-                <QrCode size={19} /> Scan QR Code
-              </button>
-
-              <form
-                onSubmit={(e) => { e.preventDefault(); handleConnectCode(codeInput); }}
-                style={{ display: 'flex', gap: 8 }}
-              >
-                <input
-                  className="text-input mono"
-                  inputMode="numeric"
-                  maxLength={6}
-                  placeholder="6-digit code"
-                  value={codeInput}
-                  onChange={(e) => setCodeInput(e.target.value.replace(/\D/g, ''))}
-                  style={{ flex: 1, height: 46, textAlign: 'center', fontSize: '1.1rem', letterSpacing: '0.18em' }}
-                />
-                <button type="submit" className="btn" style={{ height: 46, padding: '0 18px', fontWeight: 700 }}>
-                  Join
+            {pendingSharePaths.length > 0 && (
+              <div className="panel-card bi-row-between" style={{ borderColor: 'var(--accent)' }}>
+                <span style={{ fontSize: '0.84rem', fontWeight: 700 }}>{pendingSharePaths.length} shared file(s) ready</span>
+                <button
+                  type="button"
+                  className="btn sm primary"
+                  onClick={async () => {
+                    const target = status.devices[0];
+                    if (target) {
+                      await api.sendPathsToDevice(target.id, pendingSharePaths.map((x) => x.path));
+                      setPendingSharePaths([]);
+                      onRefreshStatus();
+                      onToast(`Queued for ${target.name}`);
+                    } else {
+                      setPairSheetOpen(true);
+                    }
+                  }}
+                >
+                  Send Now
                 </button>
-              </form>
+              </div>
+            )}
 
-              <button
-                type="button"
-                className={`btn ${listening ? 'primary' : ''}`}
-                style={{ height: 44, width: '100%' }}
-                onClick={handleToggleSoundListen}
-              >
-                {listening ? <MicOff size={16} /> : <Mic size={16} />}
-                {listening ? 'Listening… Tap to stop' : 'Listen for Nearby Sound'}
+            {/* Live Transfer Progress Tiles */}
+            {allLiveTxs.map((tx) => {
+              const pct = tx.totalBytes > 0 ? Math.min(100, Math.round((tx.bytesDone / tx.totalBytes) * 100)) : 0;
+              const eta = formatEta(tx.bytesDone, tx.totalBytes, tx.speedBps);
+              return (
+                <div key={tx.id} className="transfer-tile">
+                  <div className="bi-row-between">
+                    <span className="bi-tx-name">
+                      {tx.direction === 'incoming' ? <ArrowDownLeft size={15} color="#34d399" /> : <ArrowUpRight size={15} color="#60a5fa" />}
+                      <span className="bi-truncate">{tx.fileName}</span>
+                    </span>
+                    <span className="status-pill accent tabular">{pct}%</span>
+                  </div>
+                  <div className="bi-tx-meta tabular">
+                    {tx.direction === 'incoming' ? 'Receiving' : 'Sending'} · {formatBytes(tx.bytesDone)} / {formatBytes(tx.totalBytes)} · {formatBytes(tx.speedBps)}/s{eta ? ` · ${eta}` : ''}
+                  </div>
+                  <div className="progress-track">
+                    <div className="progress-fill" style={{ width: `${pct}%` }} />
+                  </div>
+                </div>
+              );
+            })}
+
+            {/* Received & Saved Files */}
+            <div className="panel-card bi-stack-sm">
+              <div className="bi-section-label">Recent Transfers</div>
+              {receivedItems.length === 0 && status.transfers.length === 0 ? (
+                <div className="bi-muted-copy">
+                  Incoming files save automatically to <strong>Downloads/BlueInk</strong>.
+                </div>
+              ) : (
+                <>
+                  {receivedItems.map((it) => (
+                    <div key={it.id} className="folder-row">
+                      <div className="bi-row-main">
+                        <FileIcon size={17} color="var(--ok-text)" />
+                        <div style={{ minWidth: 0 }}>
+                          <div className="bi-row-title bi-truncate">{it.fileName}</div>
+                          <div className="bi-row-sub">From {it.fromName} · {formatBytes(it.sizeBytes)} · Saved</div>
+                        </div>
+                      </div>
+                      {it.savedUri && window.BlueInkAndroid?.openSavedFile && (
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => window.BlueInkAndroid?.openSavedFile?.(it.savedUri, it.mime)}
+                        >
+                          Open
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  {status.transfers.slice(0, 10).map((tr) => (
+                    <div key={tr.id} className="folder-row">
+                      <div className="bi-row-main">
+                        <FileIcon size={16} color="var(--text-muted)" />
+                        <div style={{ minWidth: 0 }}>
+                          <div className="bi-row-title bi-truncate">{tr.file_name}</div>
+                          <div className="bi-row-sub">
+                            {tr.direction === 'received' ? 'From' : 'To'} {tr.device_name} · {formatBytes(tr.size_bytes)}
+                          </div>
+                        </div>
+                      </div>
+                      {tr.direction === 'received' && window.BlueInkAndroid?.openSavedFile && (
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => {
+                            const saved = window.BlueInkAndroid?.saveToPublicDownloads?.(tr.saved_path, tr.file_name, '*/*');
+                            window.BlueInkAndroid?.openSavedFile?.(saved || tr.saved_path, '*/*');
+                          }}
+                        >
+                          Open
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* TAB 2: PC SHARED FOLDERS (Full interactive browser over LAN & Encrypted Relay) */}
+        {tab === 'folders' && (
+          <div className="bi-stack">
+            {!connectedPeer ? (
+              <div className="panel-card bi-empty-connect">
+                <div className="bi-empty-icon"><FolderOpen size={24} /></div>
+                <div className="bi-card-title">Shared PC Folders</div>
+                <div className="bi-muted-copy">
+                  Connect to a computer to browse its shared folders, download files or ZIPs, and upload directly.
+                </div>
+                <button type="button" className="btn primary bi-touch" onClick={() => setPairSheetOpen(true)}>
+                  Connect to Computer
+                </button>
+              </div>
+            ) : (
+              <>
+                {/* Space Selector */}
+                <div className="panel-card bi-stack-sm">
+                  <div className="bi-row-between">
+                    <div className="bi-section-label">{connectedPeer.name} Folders</div>
+                    <button type="button" className="icon-btn" onClick={() => void loadPcFolders()} aria-label="Refresh folders">
+                      <RefreshCw size={15} className={foldersLoading ? 'bi-spin' : ''} />
+                    </button>
+                  </div>
+                  {pcSpaces.length === 0 ? (
+                    <div className="bi-muted-copy">
+                      No folders are shared with this phone yet. On your computer, open this device&apos;s settings and allow a folder.
+                    </div>
+                  ) : (
+                    <>
+                      <div className="bi-pill-scroll">
+                        {pcSpaces.map((sp) => (
+                          <button
+                            key={sp.id}
+                            type="button"
+                            className={`bi-space-pill ${activeSpaceId === sp.id ? 'active' : ''}`}
+                            onClick={() => { setActiveSpaceId(sp.id); setFolderSub(''); }}
+                          >
+                            <Folder size={13} /> {sp.name}
+                          </button>
+                        ))}
+                      </div>
+
+                      {/* Breadcrumb & Folder Actions */}
+                      <div className="bi-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                        <div className="bi-breadcrumb">
+                          <button type="button" className="bi-crumb" onClick={() => setFolderSub('')}>
+                            {activeSpaceObj?.name || 'Root'}
+                          </button>
+                          {folderSub.split('/').filter(Boolean).map((seg, i, arr) => {
+                            const target = arr.slice(0, i + 1).join('/');
+                            return (
+                              <span key={target} className="bi-crumb-wrap">
+                                <ChevronRight size={13} />
+                                <button type="button" className="bi-crumb" onClick={() => setFolderSub(target)}>
+                                  {seg}
+                                </button>
+                              </span>
+                            );
+                          })}
+                        </div>
+                        <div className="bi-inline-actions">
+                          {activeSpaceObj?.permission !== 'view_only' && (
+                            <button type="button" className="btn sm" onClick={handleDownloadFolderZip}>
+                              <FolderDown size={14} /> ZIP
+                            </button>
+                          )}
+                          {canUploadToActiveSpace && (
+                            <button type="button" className="btn sm primary" onClick={() => fileInputRef.current?.click()}>
+                              <Upload size={14} /> Upload
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Entries List */}
+                      <div className="bi-stack-xs">
+                        {foldersLoading && pcFiles.length === 0 ? (
+                          <div className="bi-muted-copy">Loading folder contents…</div>
+                        ) : pcFiles.length === 0 ? (
+                          <div className="bi-muted-copy">This folder is empty.</div>
+                        ) : (
+                          pcFiles.map((entry) => (
+                            <div key={entry.path} className="folder-row">
+                              <button
+                                type="button"
+                                className="bi-row-main bi-row-btn"
+                                onClick={() => {
+                                  if (entry.isDir) setFolderSub(entry.path);
+                                  else void handleDownloadPcFile(entry);
+                                }}
+                              >
+                                {entry.isDir ? <Folder size={18} color="var(--accent-text)" /> : <FileIcon size={17} color="var(--text-secondary)" />}
+                                <div style={{ minWidth: 0, textAlign: 'left' }}>
+                                  <div className="bi-row-title bi-truncate">{entry.name}</div>
+                                  <div className="bi-row-sub">
+                                    {entry.isDir ? 'Folder' : formatBytes(entry.sizeBytes)}
+                                  </div>
+                                </div>
+                              </button>
+                              {!entry.isDir && activeSpaceObj?.permission !== 'view_only' && (
+                                <button type="button" className="icon-btn bordered" onClick={() => void handleDownloadPcFile(entry)} aria-label={`Download ${entry.name}`}>
+                                  <Download size={15} />
+                                </button>
+                              )}
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* TAB 3: CLIPBOARD, BURN-AFTER-READ & HANDOFF (Always routes to connected PC) */}
+        {tab === 'clipboard' && (
+          <div className="bi-stack">
+            {!connectedPeer && (
+              <div className="panel-card bi-row-between">
+                <span className="bi-muted-copy">Connect to a PC to sync clipboard &amp; open links there.</span>
+                <button type="button" className="btn sm primary" onClick={() => setPairSheetOpen(true)}>Connect</button>
+              </div>
+            )}
+
+            <div className="panel-card bi-stack-sm">
+              <div className="bi-section-label">
+                {connectedPeer ? `Send to ${connectedPeer.name} Clipboard` : 'Clipboard & Secret'}
+              </div>
+              <textarea
+                className="text-input"
+                rows={4}
+                value={clipText}
+                onChange={(e) => setClipText(e.target.value)}
+                placeholder="Paste text, notes, or a one-time secret…"
+              />
+              <div className="bi-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                <label className="bi-burn-toggle" style={{ color: clipBurn ? 'var(--warn-text)' : 'var(--text-secondary)' }}>
+                  <input type="checkbox" checked={clipBurn} onChange={(e) => setClipBurn(e.target.checked)} />
+                  <Flame size={14} /> Burn After Read (5m)
+                </label>
+                <div className="bi-inline-actions">
+                  <button type="button" className="btn sm" onClick={() => { safeCopyText(clipText); onToast('Copied'); }}>
+                    <Copy size={13} /> Copy
+                  </button>
+                  <button type="button" className="btn sm primary bi-touch-sm" onClick={() => void handleSendClipboardToPc()}>
+                    <Send size={13} /> Send
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {lastBurnId && (
+              <div className="panel-card bi-row-between" style={{ borderColor: 'var(--warn)' }}>
+                <span style={{ fontSize: '0.84rem', fontWeight: 650 }}>One-time secret waiting</span>
+                <button type="button" className="btn sm primary" onClick={() => void handleRevealBurnSecret()}>
+                  <Flame size={13} /> Reveal &amp; Burn
+                </button>
+              </div>
+            )}
+
+            {revealedBurn && (
+              <div className="panel-card bi-stack-sm" style={{ borderColor: 'var(--ok)' }}>
+                <div className="bi-row-between">
+                  <span className="bi-section-label">One-Time Secret (Burned)</span>
+                  <button type="button" className="btn sm" onClick={() => setRevealedBurn('')}>Hide</button>
+                </div>
+                <pre className="mono bi-secret-box">{revealedBurn}</pre>
+                <button type="button" className="btn sm" onClick={() => { safeCopyText(revealedBurn); onToast('Copied'); }}>
+                  <Copy size={13} /> Copy
+                </button>
+              </div>
+            )}
+
+            {pcRemoteClip && (
+              <div className="panel-card bi-stack-sm">
+                <div className="bi-row-between">
+                  <span className="bi-section-label">From {connectedPeer?.name || 'PC'}</span>
+                  <button type="button" className="btn sm" onClick={() => { safeCopyText(pcRemoteClip); onToast('Copied'); }}>
+                    <Copy size={13} /> Copy
+                  </button>
+                </div>
+                <div className="bi-remote-clip">{pcRemoteClip}</div>
+              </div>
+            )}
+
+            <div className="panel-card bi-stack-sm">
+              <div className="bi-section-label">Open Link on {connectedPeer?.name || 'PC'}</div>
+              <div className="bi-inline-form">
+                <input
+                  className="text-input"
+                  type="url"
+                  placeholder="https://…"
+                  value={handoffUrl}
+                  onChange={(e) => setHandoffUrl(e.target.value)}
+                  style={{ flex: 1 }}
+                />
+                <button type="button" className="btn primary bi-touch-sm" onClick={() => void handleSendHandoffToPc()} aria-label="Open link on PC">
+                  <ExternalLink size={16} />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 4: DEVICES & PAIRING */}
+        {tab === 'devices' && (
+          <div className="bi-stack">
+            <div className="panel-card bi-stack-sm">
+              <div className="bi-row-between">
+                <span className="bi-section-label">Connect to a Computer</span>
+                <button type="button" className="btn sm primary" onClick={() => setPairSheetOpen(true)}>
+                  <Plus size={14} /> Pair
+                </button>
+              </div>
+              <button type="button" className="btn primary bi-touch-lg" style={{ width: '100%' }} onClick={() => setScannerOpen(true)}>
+                <QrCode size={18} /> Scan Computer QR
               </button>
-
+              <div className="bi-btn-grid-2">
+                <button type="button" className={`btn bi-touch ${listening ? 'primary' : ''}`} onClick={() => void handleToggleSoundListen()}>
+                  {listening ? <MicOff size={15} /> : <Mic size={15} />}
+                  {listening ? 'Stop Sound' : 'Nearby Sound'}
+                </button>
+                <button type="button" className="btn bi-touch" onClick={() => void openHostMode()}>
+                  <Smartphone size={15} /> Show Code
+                </button>
+              </div>
               <button
                 type="button"
-                className={`btn ${bleEnabled ? 'primary' : ''}`}
-                style={{ height: 42, width: '100%' }}
+                className={`btn bi-touch ${bleEnabled ? 'primary' : ''}`}
+                style={{ width: '100%' }}
                 onClick={() => {
                   const next = !bleEnabled;
                   if (next) {
@@ -577,20 +1677,14 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
                 }}
               >
                 <Wifi size={15} />
-                {bleEnabled ? 'Close-Range BLE Active (~40 cm)' : 'Enable Close-Range BLE (~40 cm)'}
+                {bleEnabled ? 'Close-Range BLE Active' : 'Enable Close-Range BLE'}
               </button>
               {bleNearby && (
                 <div className="nearby-peer-card" style={{ borderColor: 'var(--ok)' }}>
-                  <div className="device-avatar online" style={{ width: 36, height: 36 }}>
-                    <Smartphone size={16} />
-                  </div>
+                  <div className="device-avatar online" style={{ width: 36, height: 36 }}><Smartphone size={16} /></div>
                   <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ fontWeight: 700, fontSize: '0.84rem' }}>
-                      {bleNearby.closeRange ? 'Device right next to you' : 'Nearby BlueInk device'}
-                    </div>
-                    <div className="mono" style={{ fontSize: '0.71rem', color: 'var(--text-muted)' }}>
-                      Code {bleNearby.pairCode} · {bleNearby.rssiDbm} dBm
-                    </div>
+                    <div className="bi-row-title">{bleNearby.closeRange ? 'Device right next to you' : 'Nearby BlueInk device'}</div>
+                    <div className="mono bi-row-sub">Code {bleNearby.pairCode} · {bleNearby.rssiDbm} dBm</div>
                   </div>
                   <button
                     type="button"
@@ -598,7 +1692,7 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
                     onClick={() => {
                       const code = bleNearby.pairCode;
                       setBleNearby(null);
-                      handleConnectCode(code);
+                      void connectOverRelayInApp(code);
                     }}
                   >
                     Connect
@@ -607,19 +1701,16 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
               )}
             </div>
 
-            {/* Nearby on Wi-Fi via MulticastLock */}
-            <div className="panel-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 750, fontSize: '0.86rem' }}>
-                  <Wifi size={15} color="var(--accent-text)" /> Nearby on this Wi-Fi
-                </span>
+            <div className="panel-card bi-stack-sm">
+              <div className="bi-row-between">
+                <span className="bi-section-label">Nearby on this Wi-Fi</span>
                 <button type="button" className="icon-btn" onClick={() => onRefreshStatus()} aria-label="Refresh nearby">
                   <RefreshCw size={14} />
                 </button>
               </div>
               {peers.length === 0 ? (
-                <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
-                  Open BlueInk on your computer (same Wi-Fi or USB tether) and it will appear here automatically.
+                <div className="bi-muted-copy">
+                  Open BlueInk on your computer on the same Wi-Fi or hotspot. If your router blocks discovery, tap <strong>Pair</strong> to enter its IP directly.
                 </div>
               ) : (
                 peers.map((p) => (
@@ -628,14 +1719,14 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
                       {/android|ios/i.test(p.os_label) ? <Smartphone size={18} /> : <Laptop size={18} />}
                     </div>
                     <div style={{ minWidth: 0, flex: 1 }}>
-                      <div style={{ fontWeight: 700, fontSize: '0.88rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.device_name}</div>
-                      <div style={{ fontSize: '0.73rem', color: 'var(--text-muted)' }}>{p.os_label} · Same Wi-Fi</div>
+                      <div className="bi-row-title bi-truncate">{p.device_name}</div>
+                      <div className="bi-row-sub">{p.os_label} · Direct Wi-Fi</div>
                     </div>
                     <button
                       type="button"
                       className="btn sm primary"
                       disabled={connectingLanFp === p.fingerprint}
-                      onClick={() => handleConnectNearbyPeer(p)}
+                      onClick={() => void handleConnectNearbyPeer(p)}
                     >
                       {connectingLanFp === p.fingerprint ? 'Pairing…' : 'Connect'}
                     </button>
@@ -644,207 +1735,24 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
               )}
             </div>
 
-            <button type="button" className="btn" style={{ height: 44, width: '100%' }} onClick={openHostMode}>
-              <Smartphone size={15} /> Receive on This Phone (Show Code)
-            </button>
-
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6, fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-              <Lock size={11} color="var(--ok-text)" />
-              <span>End-to-end encrypted · Saves to Downloads/BlueInk</span>
-            </div>
-          </div>
-        )}
-
-        {/* TAB 2: SEND & RECEIVE */}
-        {tab === 'send' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <input ref={fileInputRef} type="file" multiple hidden onChange={(e) => { handleUploadPickedFiles(e.target.files); e.target.value = ''; }} />
-            <input ref={cameraInputRef} type="file" accept="image/*" capture="environment" hidden onChange={(e) => { handleUploadPickedFiles(e.target.files); e.target.value = ''; }} />
-
-            <div className="panel-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <div style={{ fontWeight: 800, fontSize: '1rem' }}>
-                Send to {connectedLanPeer?.name || status.devices[0]?.name || 'Device'}
-              </div>
-              <button type="button" className="btn primary" style={{ height: 50, width: '100%' }} onClick={() => fileInputRef.current?.click()}>
-                <Upload size={18} /> Choose Files or Photos
-              </button>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                <button type="button" className="btn" style={{ height: 48 }} onClick={handlePickAndSendFolder}>
-                  <FolderUp size={17} /> Send Folder
-                </button>
-                <button type="button" className="btn" style={{ height: 48 }} onClick={() => cameraInputRef.current?.click()}>
-                  <Camera size={17} /> Take Photo
-                </button>
-              </div>
-            </div>
-
-            {pendingSharePaths.length > 0 && (
-              <div className="panel-card" style={{ borderColor: 'var(--accent)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-                <div style={{ fontSize: '0.82rem', fontWeight: 650 }}>
-                  {pendingSharePaths.length} shared file(s) ready
+            {connectedPeer && (
+              <div className="panel-card bi-row-between" style={{ borderColor: 'var(--ok)' }}>
+                <div className="bi-row-main">
+                  <div className="device-avatar online" style={{ width: 38, height: 38 }}><Laptop size={18} /></div>
+                  <div>
+                    <div className="bi-row-title">{connectedPeer.name}</div>
+                    <div className="bi-row-sub" style={{ color: 'var(--ok-text)' }}>{connectedPeer.transportLabel}</div>
+                  </div>
                 </div>
-                <button
-                  type="button"
-                  className="btn sm primary"
-                  onClick={async () => {
-                    const target = status.devices[0];
-                    if (target) {
-                      await api.sendPathsToDevice(target.id, pendingSharePaths.map((x) => x.path));
-                      setPendingSharePaths([]);
-                      onRefreshStatus();
-                      onToast(`Queued for ${target.name}`);
-                    } else {
-                      onToast('Connect a device first');
-                    }
-                  }}
-                >
-                  Send Now
-                </button>
+                <button type="button" className="btn sm" onClick={disconnectPeer}>Disconnect</button>
               </div>
             )}
-
-            {activeTransfers.map((tx) => {
-              const pct = tx.totalBytes > 0 ? Math.min(100, Math.round((tx.bytesDone / tx.totalBytes) * 100)) : 0;
-              return (
-                <div key={tx.id} className="panel-card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'center' }}>
-                    <strong style={{ fontSize: '0.86rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{tx.fileName}</strong>
-                    <span className="status-pill accent tabular">{pct}%</span>
-                  </div>
-                  <div style={{ fontSize: '0.73rem', color: 'var(--text-secondary)' }} className="tabular">
-                    {tx.direction === 'incoming' ? 'Receiving' : 'Sending'} · {formatBytes(tx.bytesDone)} / {formatBytes(tx.totalBytes)} · {formatBytes(tx.speedBps)}/s
-                  </div>
-                  <div className="progress-track">
-                    <div className="progress-fill" style={{ width: `${pct}%` }} />
-                  </div>
-                </div>
-              );
-            })}
-
-            <div className="panel-card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <div style={{ fontWeight: 750, fontSize: '0.86rem' }}>Recent Transfers</div>
-              {status.transfers.length === 0 ? (
-                <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
-                  Received files save automatically to <strong>Downloads/BlueInk</strong>.
-                </div>
-              ) : (
-                status.transfers.slice(0, 12).map((tr) => (
-                  <div key={tr.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '8px 0', borderBottom: '1px solid var(--border)' }}>
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: '0.84rem', fontWeight: 650, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{tr.file_name}</div>
-                      <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-                        {tr.direction === 'received' ? 'From' : 'To'} {tr.device_name} · {formatBytes(tr.size_bytes)}
-                      </div>
-                    </div>
-                    {tr.direction === 'received' && window.BlueInkAndroid?.openSavedFile && (
-                      <button
-                        type="button"
-                        className="btn sm"
-                        onClick={() => {
-                          const saved = window.BlueInkAndroid?.saveToPublicDownloads?.(tr.saved_path, tr.file_name, '*/*');
-                          window.BlueInkAndroid?.openSavedFile?.(saved || tr.saved_path, '*/*');
-                        }}
-                      >
-                        Open
-                      </button>
-                    )}
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* TAB 3: PC FOLDERS */}
-        {tab === 'folders' && (
-          <div className="panel-card" style={{ textAlign: 'center', display: 'flex', flexDirection: 'column', gap: 10, alignItems: 'center', padding: '28px 18px' }}>
-            <FolderOpen size={30} color="var(--accent-text)" />
-            <div style={{ fontWeight: 750, fontSize: '0.96rem' }}>Browse Shared PC Folders</div>
-            <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-              {connectedLanPeer
-                ? `Connected to ${connectedLanPeer.name}. Files you share from this phone push straight to your PC.`
-                : 'Pair with a computer on the Connect tab to browse shared folders, download ZIPs, or upload directly.'}
-            </div>
-            <button type="button" className="btn primary" onClick={handlePickAndSendFolder}>
-              <FolderUp size={15} /> Send a Phone Folder
-            </button>
-          </div>
-        )}
-
-        {/* TAB 4: CLIPBOARD & HANDOFF */}
-        {tab === 'clipboard' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <div className="panel-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <div style={{ fontWeight: 750, fontSize: '0.92rem' }}>Clipboard &amp; One-Time Secret</div>
-              <textarea
-                className="text-input"
-                rows={4}
-                value={clipText}
-                onChange={(e) => setClipText(e.target.value)}
-                placeholder="Paste text, notes, or a one-time secret…"
-              />
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.78rem', color: clipBurn ? 'var(--warn-text)' : 'var(--text-secondary)' }}>
-                  <input type="checkbox" checked={clipBurn} onChange={(e) => setClipBurn(e.target.checked)} />
-                  <Flame size={13} /> Burn After Read (5m)
-                </label>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <button type="button" className="btn sm" onClick={() => { safeCopyText(clipText); onToast('Copied'); }}>
-                    <Copy size={13} /> Copy
-                  </button>
-                  <button
-                    type="button"
-                    className="btn sm primary"
-                    onClick={async () => {
-                      const r = await api.sendClipboard(clipText, clipBurn);
-                      if (r.data.ok) {
-                        if (clipBurn) { setClipText(''); setClipBurn(false); }
-                        onRefreshStatus();
-                        onToast(clipBurn ? 'One-time secret sent' : 'Clipboard synced');
-                      }
-                    }}
-                  >
-                    <Send size={13} /> Send
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div className="panel-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <div style={{ fontWeight: 750, fontSize: '0.92rem' }}>Open Link on PC</div>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <input
-                  className="text-input"
-                  type="url"
-                  placeholder="https://…"
-                  value={handoffUrl}
-                  onChange={(e) => setHandoffUrl(e.target.value)}
-                  style={{ flex: 1 }}
-                />
-                <button
-                  type="button"
-                  className="btn primary"
-                  onClick={async () => {
-                    const target = status.devices.find((d) => d.online) || status.devices[0];
-                    if (!target) { onToast('Connect a PC first'); return; }
-                    const r = await api.sendHandoffUrl(target.id, handoffUrl.trim());
-                    if (r.data.ok) { setHandoffUrl(''); onToast(`Sent link to ${target.name}`); }
-                    else onToast(r.data.error || 'Enter a valid http(s) link');
-                  }}
-                >
-                  <ExternalLink size={15} />
-                </button>
-              </div>
-            </div>
           </div>
         )}
       </main>
 
-      {/* Clean Mobile Bottom 4-Tab Bar */}
+      {/* Clean Unified Bottom Nav (4 tabs, >= 48px touch targets) */}
       <nav className="mobile-bottom-tabs" aria-label="Primary">
-        <button type="button" className={tab === 'connect' ? 'active' : ''} onClick={() => setTab('connect')}>
-          <Wifi size={19} /><span>Connect</span>
-        </button>
         <button type="button" className={tab === 'send' ? 'active' : ''} onClick={() => setTab('send')}>
           <Send size={19} /><span>Send</span>
         </button>
@@ -854,50 +1762,143 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
         <button type="button" className={tab === 'clipboard' ? 'active' : ''} onClick={() => setTab('clipboard')}>
           <Clipboard size={19} /><span>Clipboard</span>
         </button>
+        <button type="button" className={tab === 'devices' ? 'active' : ''} onClick={() => setTab('devices')}>
+          <Laptop size={19} /><span>Devices</span>
+        </button>
       </nav>
 
       {/* Full-bleed Camera QR Scanner Sheet */}
       <QrScannerSheet open={scannerOpen} onClose={() => setScannerOpen(false)} onDetected={handleQrDetected} />
 
+      {/* Secondary Pairing Sheet (6-digit Code + Offline Wi-Fi IP/PIN) */}
+      {pairSheetOpen && (
+        <div className="mobile-sheet-backdrop" onClick={() => setPairSheetOpen(false)}>
+          <div className="mobile-sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="bi-row-between">
+              <strong>Connect by Code or IP</strong>
+              <button type="button" className="icon-btn" onClick={() => setPairSheetOpen(false)}><X size={17} /></button>
+            </div>
+            <div className="bi-stack-xs">
+              <label className="bi-field-label"><Globe size={13} /> 6-Digit Pairing Code (In-App Encrypted)</label>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void connectOverRelayInApp(codeInput);
+                }}
+                className="bi-inline-form"
+              >
+                <input
+                  className="text-input mono"
+                  inputMode="numeric"
+                  maxLength={6}
+                  placeholder="123456"
+                  value={codeInput}
+                  onChange={(e) => setCodeInput(e.target.value.replace(/\D/g, ''))}
+                  style={{ flex: 1, textAlign: 'center', fontSize: '1.1rem', letterSpacing: '0.18em' }}
+                />
+                <button type="submit" className="btn primary bi-touch-sm">Join</button>
+              </form>
+            </div>
+            <div className="bi-divider" />
+            <div className="bi-stack-xs">
+              <label className="bi-field-label"><Wifi size={13} /> Offline Wi-Fi / Hotspot IP</label>
+              <input
+                className="text-input mono"
+                placeholder="http://192.168.1.25:4310"
+                value={manualIp}
+                onChange={(e) => setManualIp(e.target.value)}
+              />
+              <div className="bi-inline-form">
+                <input
+                  className="text-input mono"
+                  inputMode="numeric"
+                  maxLength={6}
+                  placeholder="PIN (optional)"
+                  value={manualPin}
+                  onChange={(e) => setManualPin(e.target.value.replace(/\D/g, ''))}
+                  style={{ flex: 1 }}
+                />
+                <button
+                  type="button"
+                  className="btn bi-touch-sm"
+                  onClick={() => {
+                    const url = manualIp.trim().startsWith('http') ? manualIp.trim() : `http://${manualIp.trim()}`;
+                    void connectOverLan(url, manualIp.trim(), manualPin.trim() || undefined);
+                  }}
+                >
+                  Connect
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Encryption Verification Popover */}
+      {encPopoverOpen && connectedPeer && (
+        <div className="mobile-sheet-backdrop" onClick={() => setEncPopoverOpen(false)}>
+          <div className="mobile-sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="bi-row-between">
+              <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <Lock size={15} color="var(--ok-text)" /> End-to-End Encrypted
+              </strong>
+              <button type="button" className="icon-btn" onClick={() => setEncPopoverOpen(false)}><X size={17} /></button>
+            </div>
+            <div className="bi-muted-copy">
+              Connected to <strong>{connectedPeer.name}</strong> via <strong>{connectedPeer.transportLabel}</strong>.
+            </div>
+            {connectedPeer.verificationCode ? (
+              <div className="bi-sas-card">
+                <span className="bi-section-label">Verification Code</span>
+                <span className="mono bi-sas-digits">{connectedPeer.verificationCode}</span>
+                <span className="bi-row-sub">Matches the code shown on your computer.</span>
+              </div>
+            ) : (
+              <div className="bi-muted-copy">Direct local Wi-Fi link with zero cloud servers.</div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Host / Receive Code Sheet */}
       {hostSheetOpen && (
         <div className="mobile-sheet-backdrop" onClick={() => setHostSheetOpen(false)}>
           <div className="mobile-sheet" onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div className="bi-row-between">
               <strong>Receive on This Phone</strong>
               <button type="button" className="icon-btn" onClick={() => setHostSheetOpen(false)}><X size={17} /></button>
             </div>
-            <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-              Enter this 6-digit code on another phone or computer to send files straight to this phone:
+            <div className="bi-muted-copy">
+              Enter this 6-digit code on another device to send files straight to this phone:
             </div>
             <div className="pair-code-digits" style={{ textAlign: 'center', margin: '8px 0' }}>
               {hostCode ? `${hostCode.slice(0, 3)} ${hostCode.slice(3)}` : '…'}
             </div>
-            <button type="button" className="btn" style={{ width: '100%' }} onClick={() => { if (hostCode) { safeCopyText(hostCode); onToast('Code copied'); } }}>
+            <button type="button" className="btn bi-touch" style={{ width: '100%' }} onClick={() => { if (hostCode) { safeCopyText(hostCode); onToast('Code copied'); } }}>
               <Check size={14} /> Copy Code
             </button>
           </div>
         </div>
       )}
 
-      {/* Mobile Settings Sheet */}
+      {/* Settings & In-App Updater Sheet */}
       {settingsOpen && (
         <div className="mobile-sheet-backdrop" onClick={() => setSettingsOpen(false)}>
           <div className="mobile-sheet" onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div className="bi-row-between">
               <strong>Settings</strong>
               <button type="button" className="icon-btn" onClick={() => setSettingsOpen(false)}><X size={17} /></button>
             </div>
             <div className="perm-row">
               <div>
-                <div style={{ fontWeight: 700, fontSize: '0.86rem' }}>{myDeviceName}</div>
-                <div style={{ fontSize: '0.73rem', color: 'var(--text-secondary)' }}>BlueInk Android v{myVersion}</div>
+                <div className="bi-row-title">{myDeviceName}</div>
+                <div className="bi-row-sub">BlueInk Android v{myVersion}</div>
               </div>
-              <button type="button" className="btn sm" disabled={checkingUpdate} onClick={() => checkForAndroidUpdate(false)}>
+              <button type="button" className="btn sm" disabled={checkingUpdate} onClick={() => void checkForAndroidUpdate(false)}>
                 {checkingUpdate ? 'Checking…' : 'Check Updates'}
               </button>
             </div>
-            <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+            <div className="bi-muted-copy">
               Received files save to <strong>Downloads/BlueInk</strong>. App updates verify SHA-256 and install cleanly in place.
             </div>
           </div>

@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   build-web:
     runs-on: ubuntu-latest
@@ -57,6 +61,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          key: release-${{ matrix.os }}
           workspaces: |
             apps/desktop/src-tauri -> target
             . -> target
@@ -104,6 +109,7 @@ jobs:
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
         with:
+          key: release-android
           workspaces: "apps/desktop/src-tauri -> target"
       - name: Initialize & patch Android project
         run: |
