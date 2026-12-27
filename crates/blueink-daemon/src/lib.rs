@@ -7374,9 +7374,8 @@ fn push_stream_lan_zero_copy(
             auth_tok,
             &buf[..filled],
         )
-        .map_err(|e| {
+        .inspect_err(|_| {
             finish_active_transfer(state, &tx_id);
-            e
         })?;
         offset += filled as u64;
         upsert_active_transfer(state, &tx_id, &fname, "outgoing", &host, offset, total_bytes, "lan_turbo");
@@ -7555,9 +7554,8 @@ fn push_http_body_lan_zero_copy<R: Read>(
             auth_tok,
             &buf[..filled],
         )
-        .map_err(|e| {
+        .inspect_err(|_| {
             finish_active_transfer(state, &tx_id);
-            e
         })?;
         offset += filled as u64;
         upsert_active_transfer(state, &tx_id, &fname, "outgoing", &host, offset, content_len.max(total_hint), "lan_turbo");
