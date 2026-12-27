@@ -72,6 +72,44 @@ Grab the latest build directly from **[BlueInk Releases](https://github.com/prod
 
 ---
 
+## How BlueInk Compares
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/comparison-matrix-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/comparison-matrix-light.svg" />
+    <img src="assets/comparison-matrix-dark.svg" alt="BlueInk v2.1.3 Capability Comparison Matrix" width="100%" />
+  </picture>
+</p>
+
+*Verified December 2026 from public product documentation and BlueInk `v2.1.3` release assets. Legend: ✅ Full · 🟡 Partial / Platform-limited · — Not supported.*
+
+| Capability | **BlueInk `v2.1.3`** | Apple AirDrop | LocalSend | PairDrop | Blip |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Windows, macOS, Linux & Android | ✅ | — *(Apple only)* | ✅ | 🟡 *(Web/PWA)* | ✅ |
+| Zero-install browser peer | ✅ | — | 🟡 *(Web send)* | ✅ | — |
+| Zero account / sign-in required | ✅ | 🟡 *(Apple ID)* | ✅ | ✅ | — *(Account)* |
+| Offline Wi-Fi, hotspot & USB tether | ✅ | ✅ | ✅ | 🟡 *(Signaling)* | 🟡 *(Signaling)* |
+| Cross-network / mobile data E2EE | ✅ | 🟡 *(Post-tap)* | — *(LAN only)* | ✅ | ✅ |
+| Auto LAN → Encrypted Relay fallback | ✅ | 🟡 *(Apple only)* | — | 🟡 *(ICE)* | ✅ |
+| Nested folder transfers | ✅ | ✅ | ✅ | 🟡 *(Browser zip)* | ✅ |
+| Text & screenshot clipboard sync | ✅ | 🟡 *(Apple only)* | 🟡 *(Text only)* | 🟡 *(Text only)* | — |
+| Write-only Blind Drop Box link | ✅ | — | — | — | — |
+| Burn-After-Read one-time secrets | ✅ | — | — | — | — |
+| Instant URL handoff (“Open on PC”) | ✅ | 🟡 *(Apple only)* | — | — | — |
+| Open source & self-hostable relay | ✅ *(MIT)* | — | 🟡 *(MIT, LAN)* | ✅ *(GPL-3)* | — |
+| CLI, Auto-Sync Folders & hooks | ✅ | — | — | — | — |
+| App Store / Play Store listing | 🟡 *(Signed `.apk`)* | ✅ *(Built-in)* | ✅ | — *(PWA)* | ✅ |
+
+> **Honest Trade-Offs — When to Pick Each**
+> - **Pick Apple AirDrop** if every device you own is Apple and you want OS-level background discovery without opening an app.
+> - **Pick LocalSend** if you only need same-Wi-Fi sharing and want instant Apple App Store / Google Play Store installation.
+> - **Pick PairDrop** for quick one-off browser-to-browser drops with zero desktop setup.
+> - **Pick Blip** if you prefer a managed cloud-assisted app across app stores and don't mind creating an account.
+> - **Pick BlueInk** if you mix Windows, Mac, Linux, Android, and browsers with **no account sign-in**, need sharing to work both **offline on Wi-Fi/hotspots and across networks via E2EE relay**, or want **Blind Drop Boxes, Burn-After-Read secrets, Screenshot Clipboard Sync, CLI, and a self-hosted relay**.
+
+---
+
 ## How to Use (By Role)
 
 ### Everyday Users
