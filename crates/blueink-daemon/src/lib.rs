@@ -5235,6 +5235,12 @@ fn handle_client<S: Read + Write>(
                     }
                 }
 
+                let sender_dev_name = st.identity.device_name.clone();
+                let mut new_handoffs: Vec<HandoffItem> = Vec::new();
+                let mut new_burns: Vec<BurnSecret> = Vec::new();
+                let mut new_offers: Vec<OutboundOffer> = Vec::new();
+                let mut new_history: Vec<TransferRecord> = Vec::new();
+
                 for it in &mut st.outbox_packages[idx].items {
                     if it.status == "sent" {
                         continue;
@@ -5270,17 +5276,14 @@ fn handle_client<S: Read + Write>(
                         "url" => {
                             if let Some(ref u) = it.url {
                                 if !effective_dev_id.is_empty() {
-                                    st.outbound_handoffs.insert(
-                                        0,
-                                        HandoffItem {
-                                            id: format!("ho_{}", random_short_code(8)),
-                                            url: u.clone(),
-                                            device_id: effective_dev_id.clone(),
-                                            sender_name: st.identity.device_name.clone(),
-                                            auto_open: false,
-                                            created_unix: now,
-                                        },
-                                    );
+                                    new_handoffs.push(HandoffItem {
+                                        id: format!("ho_{}", random_short_code(8)),
+                                        url: u.clone(),
+                                        device_id: effective_dev_id.clone(),
+                                        sender_name: sender_dev_name.clone(),
+                                        auto_open: false,
+                                        created_unix: now,
+                                    });
                                 }
                                 released.push(serde_json::json!({
                                     "id": it.id,
@@ -5297,16 +5300,13 @@ fn handle_client<S: Read + Write>(
                             if let Some(ref txt) = it.text {
                                 if pkg.burn_after_read {
                                     let bid = format!("brn_{}", random_short_code(10));
-                                    st.burn_secrets.insert(
-                                        bid.clone(),
-                                        BurnSecret {
-                                            id: bid.clone(),
-                                            text: txt.clone(),
-                                            sender_name: st.identity.device_name.clone(),
-                                            created_unix: now,
-                                            expires_unix: now + 300,
-                                        },
-                                    );
+                                    new_burns.push(BurnSecret {
+                                        id: bid.clone(),
+                                        text: txt.clone(),
+                                        sender_name: sender_dev_name.clone(),
+                                        created_unix: now,
+                                        expires_unix: now + 300,
+                                    });
                                     released.push(serde_json::json!({
                                         "id": it.id,
                                         "kind": "text",
@@ -5362,7 +5362,7 @@ fn handle_client<S: Read + Write>(
                                 } else {
                                     effective_dev_id.clone()
                                 };
-                                st.outbound_offers.push(OutboundOffer {
+                                new_offers.push(OutboundOffer {
                                     offer_id: offer_id.clone(),
                                     device_id: dev_tag.clone(),
                                     file_name: offer_name.clone(),
@@ -5374,20 +5374,17 @@ fn handle_client<S: Read + Write>(
                                     burn_after_read: pkg.burn_after_read,
                                     delete_file_on_burn: is_temp,
                                 });
-                                st.transfer_history.insert(
-                                    0,
-                                    TransferRecord {
-                                        id: offer_id.clone(),
-                                        direction: "sent".into(),
-                                        device_id: dev_tag,
-                                        device_name: dev_name_for_hist.clone(),
-                                        file_name: offer_name.clone(),
-                                        saved_path: sp.clone(),
-                                        size_bytes: offer_size,
-                                        status: "pending".into(),
-                                        created_unix: now,
-                                    },
-                                );
+                                new_history.push(TransferRecord {
+                                    id: offer_id.clone(),
+                                    direction: "sent".into(),
+                                    device_id: dev_tag,
+                                    device_name: dev_name_for_hist.clone(),
+                                    file_name: offer_name.clone(),
+                                    saved_path: sp.clone(),
+                                    size_bytes: offer_size,
+                                    status: "pending".into(),
+                                    created_unix: now,
+                                });
                                 released.push(serde_json::json!({
                                     "id": it.id,
                                     "kind": it.kind,
@@ -5404,6 +5401,19 @@ fn handle_client<S: Read + Write>(
                         }
                         _ => {}
                     }
+                }
+
+                for ho in new_handoffs.into_iter().rev() {
+                    st.outbound_handoffs.insert(0, ho);
+                }
+                for bs in new_burns {
+                    st.burn_secrets.insert(bs.id.clone(), bs);
+                }
+                if !new_offers.is_empty() {
+                    st.outbound_offers.extend(new_offers);
+                }
+                for h in new_history.into_iter().rev() {
+                    st.transfer_history.insert(0, h);
                 }
 
                 st.outbox_packages[idx].pickup_released_items = released.clone();
