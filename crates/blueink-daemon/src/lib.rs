@@ -5303,9 +5303,8 @@ fn handle_client<S: Read + Write>(
                                             id: bid.clone(),
                                             text: txt.clone(),
                                             sender_name: st.identity.device_name.clone(),
-                                            device_id: effective_dev_id.clone(),
+                                            created_unix: now,
                                             expires_unix: now + 300,
-                                            consumed: false,
                                         },
                                     );
                                     released.push(serde_json::json!({
@@ -6635,7 +6634,7 @@ fn handle_anywhere_rpc(
     let now = unix_now();
 
     // Update heartbeat on every RPC from this relay device
-    let (dev_id, dev_name, allow_clip, allowed_ids) = {
+    let (dev_id, dev_name, allow_clip, allowed_ids, was_offline) = {
         let mut st = state.lock().unwrap();
         if let Some(d) = st
             .paired_devices
@@ -8149,6 +8148,7 @@ fn anywhere_worker_tick(state: &Arc<Mutex<DaemonState>>, poll_pending_now: bool)
                                 let mut st = state.lock().unwrap();
                                 let key = st.anywhere.keypair.derive_session_key(&gpk, &pphrase);
                                 let vcode = derive_verification_code(&key);
+                                let guest_pub_copy = ghex.clone();
                                 st.pickup_sessions.insert(
                                     req.req_id.clone(),
                                     PickupRelaySession {
@@ -8170,7 +8170,7 @@ fn anywhere_worker_tick(state: &Arc<Mutex<DaemonState>>, poll_pending_now: bool)
                                         device_name: req.device_name.clone(),
                                         os_label: req.os_label.clone(),
                                         session_id: Some(req.req_id.clone()),
-                                        guest_pub_hex: Some(st.pickup_sessions[&req.req_id].guest_pub_hex.clone()),
+                                        guest_pub_hex: Some(guest_pub_copy),
                                         verification_code: Some(vcode),
                                         caller_lan_url: None,
                                         requested_unix: unix_now(),

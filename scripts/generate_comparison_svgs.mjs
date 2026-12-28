@@ -128,7 +128,7 @@ function buildSvg(mode) {
   const p = THEMES[mode];
   const stats = computeStats();
   const W = 960;
-  const H = 820;
+  const VER = TOOLS[0].sub;
 
   const fontSans = "'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif";
   const fontMono = "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace";
@@ -150,7 +150,7 @@ function buildSvg(mode) {
       const fillPart = p.partialFill;
       const countText = s.partial > 0 ? `${s.full} full · ${s.partial} partial` : `${s.full} full`;
       return `<g>
-        <text x="64" y="${y + 11}" font-family="${fontSans}" font-size="13" font-weight="${s.highlight ? '800' : '600'}" fill="${s.highlight ? p.text : p.text2}">${esc(s.label)}${s.highlight ? ' v2.1.3' : ''}</text>
+        <text x="64" y="${y + 11}" font-family="${fontSans}" font-size="13" font-weight="${s.highlight ? '800' : '600'}" fill="${s.highlight ? p.text : p.text2}">${esc(s.label)}${s.highlight ? ` ${esc(VER)}` : ''}</text>
         <rect x="${barStartX}" y="${y}" width="${barMaxW}" height="${barH}" rx="7" fill="${p.barTrack}"/>
         ${fullW > 0 ? `<rect x="${barStartX}" y="${y}" width="${fullW}" height="${barH}" rx="7" fill="${fillFull}"/>` : ''}
         ${partW > 0 ? `<rect x="${barStartX + Math.max(0, fullW - 2)}" y="${y}" width="${partW + 2}" height="${barH}" rx="4" fill="${fillPart}" opacity="0.88"/>` : ''}
@@ -159,13 +159,14 @@ function buildSvg(mode) {
     })
     .join('\n');
 
-  // 14-row matrix layout
+  // Dynamic matrix height (prevents row/footer overlap as rows grow)
   const tblX = 40;
   const tblY = 298;
   const tblW = 880;
   const hdrH = 54;
   const rowH = 30;
   const tblH = hdrH + ROWS.length * rowH + 6;
+  const H = tblY + tblH + 54;
   const colStarts = [380, 488, 596, 704, 812];
   const colW = 108;
 
@@ -195,7 +196,7 @@ function buildSvg(mode) {
     </g>`;
   }).join('\n');
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc('BlueInk v2.1.3 Capability Comparison Matrix')}">
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc(`BlueInk ${VER} Capability Comparison Matrix`)}">
   <defs>
     <linearGradient id="bi-mark-${mode}" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#2563EB"/>
@@ -215,8 +216,8 @@ function buildSvg(mode) {
     <circle cx="28.5" cy="33.0" r="2.0" fill="#2563EB"/>
     <path d="M22.0 28.2L26.7 25.8M22.0 30.3L26.7 32.0" stroke="#2563EB" stroke-width="1.6" stroke-linecap="round"/>
 
-    <text x="64" y="22" font-family="${fontSans}" font-size="22" font-weight="800" fill="${p.text}" letter-spacing="-0.4">BlueInk v2.1.3 — Capability Comparison</text>
-    <text x="64" y="42" font-family="${fontSans}" font-size="13" font-weight="500" fill="${p.muted}">14 publicly verifiable capabilities · No synthetic scores · Verified Dec 2026</text>
+    <text x="64" y="22" font-family="${fontSans}" font-size="22" font-weight="800" fill="${p.text}" letter-spacing="-0.4">BlueInk ${esc(VER)} — Capability Comparison</text>
+    <text x="64" y="42" font-family="${fontSans}" font-size="13" font-weight="500" fill="${p.muted}">${TOTAL} publicly verifiable capabilities · No synthetic scores · Verified Dec 2026</text>
   </g>
 
   <!-- Inline Legend -->
@@ -242,8 +243,8 @@ function buildSvg(mode) {
   ${rowsMarkup}
 
   <!-- Footer -->
-  <text x="40" y="${H - 28}" font-family="${fontSans}" font-size="11.5" font-weight="500" fill="${p.muted}">Verified Dec 2026 from public product documentation and BlueInk v2.1.3 release assets. Usage scenarios in README.md.</text>
-  <text x="${W - 40}" y="${H - 28}" text-anchor="end" font-family="${fontMono}" font-size="11" font-weight="600" fill="${p.accent}">blueink.redlineseal.com</text>
+  <text x="40" y="${H - 26}" font-family="${fontSans}" font-size="11.5" font-weight="500" fill="${p.muted}">Verified Dec 2026 from public product documentation and BlueInk ${esc(VER)} release assets. Usage scenarios in README.md.</text>
+  <text x="${W - 40}" y="${H - 26}" text-anchor="end" font-family="${fontMono}" font-size="11" font-weight="600" fill="${p.accent}">blueink.redlineseal.com</text>
 </svg>
 `;
 }

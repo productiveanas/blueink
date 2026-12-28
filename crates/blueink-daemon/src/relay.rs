@@ -455,7 +455,7 @@ fn handle_relay_conn(mut stream: TcpStream, store: Arc<Mutex<RelayStore>>) {
                     return;
                 }
                 match crate::stream_io::stream_body_to_file(&mut stream, &head.initial_body, expected_len, &dest_path, expected_len + 1) {
-                    Ok(n) if n == expected_len => {
+                    Ok((n, _)) if n == expected_len => {
                         let resp = serde_json::json!({ "ok": true, "blobId": blob_id, "bytes": n });
                         write_http_bytes(&mut stream, "200 OK", "application/json", &serde_json::to_vec(&resp).unwrap(), cors);
                     }
