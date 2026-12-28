@@ -7,6 +7,6 @@ UpgradeBehavior: install
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/productiveanas/blueink/releases/download/v2.2.1/BlueInk_2.2.1_x64-setup.exe
-    InstallerSha256: 0B57A63767FFD2A3C024C6624A0C86A419D2F917648E04324201028FF88A5866
+    InstallerSha256: 63AFA3113F8EBBC373470A0B7E2C2E3F592417B6861696E24620DB0F46B817DD
 ManifestType: installer
 ManifestVersion: 1.6.0

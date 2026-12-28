@@ -1,6 +1,6 @@
 cask "blueink" do
   version "2.2.1"
-  sha256 "a56775eda0863774d955d2e3131cdd751f16dc520daf0a1e485d50c5c4d3b3d9"
+  sha256 "886c43999078c83517adbe3bafa22f348d954fe0b7433a14761871ad8b0dbf70"
 
   url "https://github.com/productiveanas/blueink/releases/download/v#{version}/BlueInk_#{version}_aarch64.dmg"
   name "BlueInk"
