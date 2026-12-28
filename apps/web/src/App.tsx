@@ -843,8 +843,8 @@ export default function App() {
     { id: 'share-folder', label: 'Share a Folder', action: () => handleAddFolderOpen() },
     { id: 'nav-devices', label: 'Go to Devices', action: () => setTab('devices') },
     { id: 'nav-transfers', label: 'Go to Transfers', action: () => setTab('transfers') },
-    { id: 'nav-outbox', label: 'Go to Outbox / Send Later', action: () => setTab('outbox') },
-    { id: 'act-send-later', label: 'Create Pickup Link / Send Later', action: () => setSendLaterOpen(true) },
+    { id: 'nav-outbox', label: 'Go to Waiting & Share Links', action: () => setTab('outbox') },
+    { id: 'act-send-later', label: 'Send Offline / Create Share Link', action: () => setSendLaterOpen(true) },
     { id: 'nav-clipboard', label: 'Go to Clipboard', action: () => setTab('clipboard') },
     { id: 'nav-folders', label: 'Go to Shared Folders', action: () => setTab('folders') },
     ...(isTauriDesktop()
@@ -993,8 +993,8 @@ export default function App() {
               <div className="nav-btn-left"><Send size={16} /><span>Transfers</span></div>
               {status.transfers.length > 0 && <span className="count-badge">{status.transfers.length}</span>}
             </button>
-            <button type="button" title="Outbox" className={`nav-btn ${tab === 'outbox' ? 'active' : ''}`} onClick={() => { setTab('outbox'); setRailOpen(false); }}>
-              <div className="nav-btn-left"><Clock size={16} /><span>Outbox</span></div>
+            <button type="button" title="Waiting" className={`nav-btn ${tab === 'outbox' ? 'active' : ''}`} onClick={() => { setTab('outbox'); setRailOpen(false); }}>
+              <div className="nav-btn-left"><Clock size={16} /><span>Waiting</span></div>
               {(status.outboxCount || 0) > 0 && (
                 <span className={`count-badge ${(status.outboxReadyCount || 0) > 0 ? 'accent' : ''}`}>
                   {status.outboxCount}
@@ -1080,7 +1080,7 @@ export default function App() {
             <Menu size={17} />
           </button>
           <span style={{ fontWeight: 800, fontSize: '0.96rem' }}>
-            {tab === 'devices' ? 'Devices' : tab === 'transfers' ? 'Transfers' : tab === 'outbox' ? 'Outbox' : tab === 'clipboard' ? 'Clipboard' : 'Shared Folders'}
+            {tab === 'devices' ? 'Devices' : tab === 'transfers' ? 'Transfers' : tab === 'outbox' ? 'Waiting' : tab === 'clipboard' ? 'Clipboard' : 'Shared Folders'}
           </span>
           <button type="button" className="btn sm primary" onClick={() => handleOpenPair(pairMode)}>
             <Plus size={14} /> Pair
@@ -1138,6 +1138,7 @@ export default function App() {
               acousticListening={acousticListening}
               onToggleAcousticListen={handleToggleAcousticListen}
               onPairDevice={() => handleOpenPair(pairMode)}
+              onOpenSendLater={() => setSendLaterOpen(true)}
               onConnectPeer={handleConnectLanPeer}
               onSendFiles={handleSendFiles}
               onSendFolder={handleSendFolder}
@@ -2029,6 +2030,9 @@ export default function App() {
         <button type="button" className={tab === 'transfers' ? 'active' : ''} onClick={() => setTab('transfers')}>
           <Send size={18} /><span>Transfers</span>
         </button>
+        <button type="button" className={tab === 'outbox' ? 'active' : ''} onClick={() => setTab('outbox')}>
+          <Clock size={18} /><span>Waiting</span>
+        </button>
         <button type="button" className={tab === 'clipboard' ? 'active' : ''} onClick={() => setTab('clipboard')}>
           <Clipboard size={18} /><span>Clipboard</span>
         </button>
@@ -2046,7 +2050,12 @@ export default function App() {
         onCreated={(pkg) => {
           setOutboxPackages((prev) => [pkg, ...prev]);
           setTab('outbox');
-          showToast(pkg.pickupUrl ? 'Pickup link ready — share it anytime' : 'Queued in Outbox');
+          if (pkg.pickupUrl) {
+            void safeCopyText(pkg.pickupUrl);
+            showToast('Share link created & copied');
+          } else {
+            showToast('Saved to Waiting');
+          }
           refreshStatus();
         }}
         onToast={showToast}

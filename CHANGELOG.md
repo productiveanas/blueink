@@ -2,6 +2,14 @@
 
 All notable changes to BlueInk follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.2.1] - 2026-12-28
+### Fixed
+- **Browser & WebView CORS Preflight for 24h Share Links (`redlineseal` API + Web/Desktop/Android):** Added `X-Delete-Token` and `PUT` to the early `/relay/*` CORS handler so creating, finalizing, and canceling 24h private links never fails with `Failed to fetch` on Web, Desktop, or Android; checked `/complete` HTTP status explicitly.
+- **Always-Accessible Send Offline / Share Link Navigation (`MobileApp.tsx`, `BlueInkConnectView.jsx`, `App.tsx`, `DevicesView.tsx`):** Made **Send Offline / Share Link** reachable both while disconnected and while actively connected on Android (Home + embedded **Waiting & Share Links** panel in Activity tab), Web (Connected Workspace header + persisted **Active Links** manager with QR & Cancel), and Desktop (Devices header + narrow-window bottom nav).
+- **Unified Modern UI & Plain Function-First Wording (`OutboxView.tsx`, `SendLaterModal.tsx`, `ApprovalSheet.tsx`, `BlueInkWebHoldModal.jsx`, `BlueInkPickupView.jsx`):** Fixed non-existent CSS class mismatches across all 3 platforms, added drag-and-drop file chips, QR code preview, and clear everyday copy (*"Waiting"*, *"Send Offline"*, *"24h private link"*, *"Send when online"*, *"One-time download"*, *"Cancel Link"*).
+- **Android Native Local Staging (`SendLaterModal.tsx`):** Wired `BlueInkAndroid.pickFilesForOutbox()` / `pickFolderForOutbox()` (`blueink-outbox-staged` event) so Android *"Send when online"* transfers preserve real disk paths across app restarts.
+- **Multi-File One-Time Downloads (`BlueInkPickupView.jsx`):** Claims all blob URLs once per pickup visit and fires `/ack` only after every file in the package is saved, so multi-file one-time links never burn after file #1.
+
 ## [2.2.0] - 2026-12-28
 ### Added
 - **Offline Outbox & Selective Release (`outbox.rs`, `OutboxView.tsx`, `ApprovalSheet.tsx`):** Sending to an offline paired device now queues items locally instead of failing (zero cloud copy, unlimited size, `BLAKE3` change/missing detection). When the device reconnects over Wi-Fi, hotspot, or encrypted relay, BlueInk fires a native OS notification and opens a checklist so you choose exactly which items to send (or opt into per-device auto-delivery).

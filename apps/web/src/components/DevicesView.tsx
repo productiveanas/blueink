@@ -30,6 +30,7 @@ interface DevicesViewProps {
   acousticListening?: boolean;
   onToggleAcousticListen?: () => void;
   onPairDevice: () => void;
+  onOpenSendLater?: () => void;
   onConnectPeer: (peer: DiscoveredPeer) => void;
   onSendFiles: (device: PairedDevice, files?: FileList | null) => void;
   onSendFolder?: (device: PairedDevice) => void;
@@ -51,6 +52,7 @@ export function DevicesView({
   acousticListening = false,
   onToggleAcousticListen,
   onPairDevice,
+  onOpenSendLater,
   onConnectPeer,
   onSendFiles,
   onSendFolder,
@@ -130,6 +132,11 @@ export function DevicesView({
               <button type="button" className="btn primary lg" onClick={onPairDevice}>
                 <Plus size={16} /> Pair Device
               </button>
+              {onOpenSendLater && (
+                <button type="button" className="btn lg" onClick={onOpenSendLater}>
+                  <Link2 size={16} /> Send Offline / Share Link
+                </button>
+              )}
               {listenBtn}
             </div>
           )}
@@ -148,6 +155,11 @@ export function DevicesView({
         {isHostPc && (
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             {listenBtn}
+            {onOpenSendLater && (
+              <button type="button" className="btn" onClick={onOpenSendLater}>
+                <Link2 size={15} /> Send Offline
+              </button>
+            )}
             <button type="button" className="btn primary" onClick={onPairDevice}>
               <Plus size={15} /> Pair Device
             </button>

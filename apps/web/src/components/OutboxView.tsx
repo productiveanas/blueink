@@ -10,6 +10,7 @@ interface OutboxViewProps {
   onOpenApproval: (pkg: OutboxPackage) => void;
   onDelete: (id: string) => Promise<void>;
   onToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+  compact?: boolean;
 }
 
 export function OutboxView({
@@ -18,6 +19,7 @@ export function OutboxView({
   onOpenApproval,
   onDelete,
   onToast,
+  compact = false,
 }: OutboxViewProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -30,7 +32,7 @@ export function OutboxView({
     if (!pkg.pickupUrl) return;
     await safeCopyText(pkg.pickupUrl);
     setCopiedId(pkg.id);
-    onToast('Pickup link copied', 'success');
+    onToast('Link copied', 'success');
     setTimeout(() => setCopiedId((cur) => (cur === pkg.id ? null : cur)), 1800);
   };
 
@@ -52,173 +54,156 @@ export function OutboxView({
     const totalLabel = pkg.totalBytes > 0 ? formatBytes(pkg.totalBytes) : `${itemCount} item${itemCount === 1 ? '' : 's'}`;
 
     return (
-      <div
-        key={pkg.id}
-        className="bi-card"
-        style={{
-          padding: 16,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 10,
-          borderColor: isReady ? 'var(--accent)' : undefined,
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 }}>
-          <div style={{ minWidth: 0 }}>
-            <div style={{ fontWeight: 600, fontSize: 15, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+      <div key={pkg.id} className={`outbox-card ${isReady ? 'ready' : ''}`}>
+        <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 10 }}>
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div className="device-name" style={{ fontSize: '0.95rem' }}>
               {pkg.label}
             </div>
-            <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 2 }}>
+            <div style={{ fontSize: '0.77rem', color: 'var(--text-secondary)', marginTop: 3 }}>
               {pkg.targetKind === 'first_time_pickup'
-                ? 'First-time pickup link'
+                ? 'Private share link'
                 : `For ${pkg.targetDeviceName || 'Paired device'}`}{' '}
               · {itemCount} item{itemCount === 1 ? '' : 's'} · {totalLabel}
             </div>
           </div>
           <span
-            className="bi-pill"
-            style={{
-              fontSize: 11,
-              whiteSpace: 'nowrap',
-              color: isReady ? '#2563eb' : isExpired ? '#ef4444' : isDone ? '#10b981' : 'var(--text-muted)',
-            }}
+            className={`status-pill ${
+              isReady ? 'accent' : isDone ? 'ok' : isExpired ? 'danger' : ''
+            }`}
           >
-            {isReady
-              ? 'Ready to send'
-              : isDone
-              ? 'Delivered'
-              : isExpired
-              ? 'Expired'
-              : 'Waiting'}
+            {isReady ? 'Ready to send' : isDone ? 'Sent' : isExpired ? 'Expired' : 'Waiting'}
           </span>
         </div>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-          <span className="bi-pill" style={{ fontSize: 11 }}>
+          <span className="status-pill">
             {isHold ? <Lock size={11} /> : <Clock size={11} />}
-            {isHold ? '24h encrypted hold' : 'Waiting on your device'}
+            {isHold ? '24h private link' : 'Waiting on this device'}
           </span>
           {pkg.burnAfterRead && (
-            <span className="bi-pill" style={{ fontSize: 11, color: '#f59e0b' }}>
-              <Flame size={11} /> Burn after read
+            <span className="status-pill warn">
+              <Flame size={11} /> One-time download
             </span>
           )}
           {pkg.releasePolicy === 'auto_deliver' && (
-            <span className="bi-pill" style={{ fontSize: 11 }}>
-              Hands-off pickup
+            <span className="status-pill">
+              {isHold ? 'Download right away' : 'Auto-send when online'}
             </span>
           )}
         </div>
 
         {pkg.pendingRequester && isReady && (
-          <div
-            style={{
-              fontSize: 12.5,
-              padding: '8px 10px',
-              borderRadius: 10,
-              background: 'rgba(37, 99, 235, 0.1)',
-              color: 'var(--text)',
-            }}
-          >
-            <strong>{pkg.pendingRequester.deviceName}</strong> is ready to receive
-            {pkg.pendingRequester.verificationCode ? ` · ${pkg.pendingRequester.verificationCode}` : ''}
+          <div className="outbox-requester-banner">
+            <span>
+              <strong>{pkg.pendingRequester.deviceName}</strong> is ready to receive
+            </span>
+            {pkg.pendingRequester.verificationCode && (
+              <span className="mono" style={{ fontWeight: 700, fontSize: '0.75rem' }}>
+                {pkg.pendingRequester.verificationCode}
+              </span>
+            )}
           </div>
         )}
 
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 2 }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, paddingTop: 2 }}>
           {isReady && (
-            <button type="button" className="bi-btn bi-btn-primary" onClick={() => onOpenApproval(pkg)}>
-              <Send size={14} /> Review &amp; Send
+            <button type="button" className="btn sm primary" onClick={() => onOpenApproval(pkg)}>
+              <Send size={13} /> Review &amp; Send
             </button>
           )}
           {pkg.pickupUrl && !isDone && !isExpired && (
-            <button type="button" className="bi-btn" onClick={() => copyLink(pkg)}>
-              {copiedId === pkg.id ? <Check size={14} /> : <Copy size={14} />}
-              {copiedId === pkg.id ? 'Copied' : 'Copy pickup link'}
+            <button type="button" className="btn sm" onClick={() => copyLink(pkg)}>
+              {copiedId === pkg.id ? <Check size={13} /> : <Copy size={13} />}
+              {copiedId === pkg.id ? 'Copied' : 'Copy Link'}
             </button>
           )}
           <button
             type="button"
-            className="bi-btn"
+            className="btn sm danger-ghost"
             disabled={busyId === pkg.id}
             onClick={() => handleDelete(pkg)}
-            title={isHold ? 'Delete encrypted hold now' : 'Remove from outbox'}
+            title={isHold ? 'Cancel link and delete now' : 'Remove from waiting list'}
           >
-            <Trash2 size={14} /> {isHold && !isDone && !isExpired ? 'Delete hold' : 'Remove'}
+            <Trash2 size={13} /> {isHold && !isDone && !isExpired ? 'Cancel Link' : 'Remove'}
           </button>
         </div>
       </div>
     );
   };
 
+  if (compact) {
+    return (
+      <div className="panel-card bi-stack-sm">
+        <div className="bi-row-between">
+          <span className="bi-section-label">
+            Waiting &amp; Share Links{ready.length + waiting.length > 0 ? ` (${ready.length + waiting.length})` : ''}
+          </span>
+          <button type="button" className="btn sm primary" onClick={onOpenSendLater}>
+            <Plus size={13} /> New Link
+          </button>
+        </div>
+        {packages.length === 0 ? (
+          <div className="bi-muted-copy">
+            No waiting files or active links. Create a 24-hour private link or queue files for an offline device anytime.
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {[...ready, ...waiting, ...history.slice(0, 4)].map(renderCard)}
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
+    <div className="devices-stack">
+      <div className="section-bar">
         <div>
-          <h1 style={{ margin: 0, fontSize: 22, fontWeight: 700 }}>Outbox</h1>
-          <p style={{ margin: '4px 0 0', fontSize: 13.5, color: 'var(--text-muted)' }}>
-            Queue files, folders, notes, or links for offline devices or first-time pickups.
+          <h2 className="section-title">Waiting</h2>
+          <p className="section-sub">
+            Send files to offline devices or create a private 24-hour share link for anyone.
           </p>
         </div>
-        <button type="button" className="bi-btn bi-btn-primary" onClick={onOpenSendLater}>
-          <Plus size={15} /> Send Later / Pickup Link
+        <button type="button" className="btn primary" onClick={onOpenSendLater}>
+          <Plus size={15} /> Send Offline
         </button>
       </div>
 
       {packages.length === 0 ? (
-        <div
-          className="bi-card"
-          style={{
-            padding: '44px 20px',
-            textAlign: 'center',
-            display: 'flex',
-            flexDirection: 'column',
-            alignItems: 'center',
-            gap: 10,
-          }}
-        >
-          <Link2 size={28} style={{ opacity: 0.5 }} />
-          <div style={{ fontWeight: 600, fontSize: 15 }}>Nothing waiting right now</div>
-          <div style={{ fontSize: 13, color: 'var(--text-muted)', maxWidth: 420 }}>
-            Send to an offline device and it queues here automatically. Or create a private pickup link for someone new.
+        <div className="empty-state device-empty">
+          <div className="empty-icon-ring">
+            <Link2 size={26} color="var(--accent-text)" />
           </div>
-          <button type="button" className="bi-btn bi-btn-primary" style={{ marginTop: 6 }} onClick={onOpenSendLater}>
-            <Plus size={15} /> Create Pickup Link
+          <h3>Nothing waiting right now</h3>
+          <p>
+            Send to an offline device and it waits here until they reconnect — or create a private 24-hour link anyone can open in a browser.
+          </p>
+          <button type="button" className="btn primary lg" onClick={onOpenSendLater}>
+            <Plus size={16} /> Send Offline / Create Link
           </button>
         </div>
       ) : (
-        <>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
           {ready.length > 0 && (
             <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <div style={{ fontSize: 12, fontWeight: 700, letterSpacing: '0.04em', textTransform: 'uppercase', color: '#2563eb' }}>
-                Ready to Approve ({ready.length})
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(290px, 1fr))', gap: 12 }}>
-                {ready.map(renderCard)}
-              </div>
+              <div className="outbox-section-head accent">Ready to Send ({ready.length})</div>
+              <div className="outbox-grid">{ready.map(renderCard)}</div>
             </section>
           )}
           {waiting.length > 0 && (
             <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <div style={{ fontSize: 12, fontWeight: 700, letterSpacing: '0.04em', textTransform: 'uppercase', color: 'var(--text-muted)' }}>
-                Waiting ({waiting.length})
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(290px, 1fr))', gap: 12 }}>
-                {waiting.map(renderCard)}
-              </div>
+              <div className="outbox-section-head">Waiting ({waiting.length})</div>
+              <div className="outbox-grid">{waiting.map(renderCard)}</div>
             </section>
           )}
           {history.length > 0 && (
             <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <div style={{ fontSize: 12, fontWeight: 700, letterSpacing: '0.04em', textTransform: 'uppercase', color: 'var(--text-muted)' }}>
-                Recent ({history.length})
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(290px, 1fr))', gap: 12 }}>
-                {history.map(renderCard)}
-              </div>
+              <div className="outbox-section-head">Recent ({history.length})</div>
+              <div className="outbox-grid">{history.map(renderCard)}</div>
             </section>
           )}
-        </>
+        </div>
       )}
     </div>
   );

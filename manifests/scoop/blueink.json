@@ -1,11 +1,11 @@
 {
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "Send files, folders, and clipboard text across your devices over local Wi-Fi, hotspot, or encrypted relay.",
   "homepage": "https://blueink.redlineseal.com",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/productiveanas/blueink/releases/download/v2.2.0/blueink-cli-windows-x64.exe#/blueink.exe",
+      "url": "https://github.com/productiveanas/blueink/releases/download/v2.2.1/blueink-cli-windows-x64.exe#/blueink.exe",
       "hash": "49ec46c167af81ae28531f6655becf1fe3d5d770f28b6c4dde8f17507e00e849"
     }
   },

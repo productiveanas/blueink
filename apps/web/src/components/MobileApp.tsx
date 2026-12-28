@@ -18,6 +18,7 @@ import {
   FolderUp,
   Home,
   Laptop,
+  Link2,
   Lock,
   Mic,
   MicOff,
@@ -37,6 +38,7 @@ import { api, openExternalSafeUrl } from '../api';
 import type { ActiveTransfer, DaemonStatus, DiscoveredPeer, OutboxPackage, PendingConsentRequest } from '../types';
 import { SendLaterModal } from './SendLaterModal';
 import { ApprovalSheet } from './ApprovalSheet';
+import { OutboxView } from './OutboxView';
 import type { ToastTone } from './ToastHost';
 import { BlueInkLogo } from './BlueInkLogo';
 import { QrScannerSheet } from './QrScannerSheet';
@@ -222,7 +224,7 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
   const folderUploadInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
 
-  const myVersion = window.BlueInkAndroid?.getAppVersion?.() || status.version || '2.1.3';
+  const myVersion = window.BlueInkAndroid?.getAppVersion?.() || status.version || '2.2.1';
   const myDeviceName = window.BlueInkAndroid?.getDeviceName?.() || status.deviceName || 'Android Phone';
 
   const toggleTheme = () => {
@@ -1634,8 +1636,13 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
                     <span>More ways to connect</span>
                   </button>
                   <button type="button" className="btn bi-touch" style={{ width: '100%' }} onClick={() => setSendLaterOpen(true)}>
-                    <Send size={15} />
-                    <span>Send Later / Pickup Link</span>
+                    <Link2 size={15} />
+                    <span>
+                      Send Offline / Share Link
+                      {outboxPackages.filter((p) => p.status === 'waiting' || p.status === 'ready_for_approval').length > 0
+                        ? ` (${outboxPackages.filter((p) => p.status === 'waiting' || p.status === 'ready_for_approval').length})`
+                        : ''}
+                    </span>
                   </button>
                 </div>
               </>
@@ -1660,6 +1667,15 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
                     <Camera size={17} /> Take Photo
                   </button>
                 </div>
+                <button type="button" className="btn bi-touch" style={{ width: '100%' }} onClick={() => setSendLaterOpen(true)}>
+                  <Link2 size={16} />
+                  <span>
+                    Send Offline / Share Link
+                    {outboxPackages.filter((p) => p.status === 'waiting' || p.status === 'ready_for_approval').length > 0
+                      ? ` (${outboxPackages.filter((p) => p.status === 'waiting' || p.status === 'ready_for_approval').length})`
+                      : ''}
+                  </span>
+                </button>
               </div>
             )}
 
@@ -1998,9 +2014,23 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
           </div>
         )}
 
-        {/* TAB 4: ACTIVITY (Transfer history + Paired / Nearby devices) */}
+        {/* TAB 4: ACTIVITY (Waiting & Links + Transfer history + Paired / Nearby devices) */}
         {tab === 'activity' && (
           <div className="bi-stack">
+            <OutboxView
+              compact
+              packages={outboxPackages}
+              onOpenSendLater={() => setSendLaterOpen(true)}
+              onOpenApproval={(pkg) => setApprovalPkg(pkg)}
+              onDelete={async (id) => {
+                await api.deleteOutbox(id);
+                seenReadyRef.current.delete(id);
+                await refreshOutbox();
+                await onRefreshStatus();
+                onToast('Removed', 'info');
+              }}
+              onToast={onToast}
+            />
             <div className="panel-card bi-stack-sm">
               <div className="bi-section-label">Transfer History</div>
               {receivedItems.length === 0 && status.transfers.length === 0 ? (
@@ -2156,7 +2186,9 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
         <button type="button" className={tab === 'activity' ? 'active' : ''} onClick={() => setTab('activity')}>
           <span className="mobile-tab-pill"><Activity size={19} /></span>
           <span>Activity</span>
-          {allLiveTxs.length > 0 && <span className="mobile-tab-badge" aria-hidden="true" />}
+          {(allLiveTxs.length > 0 || outboxPackages.some((p) => p.status === 'ready_for_approval')) && (
+            <span className="mobile-tab-badge" aria-hidden="true" />
+          )}
         </button>
       </nav>
 
@@ -2388,9 +2420,9 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
           setOutboxPackages((prev) => [pkg, ...prev]);
           if (pkg.pickupUrl) {
             safeCopyText(pkg.pickupUrl);
-            onToast('Pickup link created & copied', 'success');
+            onToast('Share link created & copied', 'success');
           } else {
-            onToast('Queued in Outbox', 'success');
+            onToast('Saved to Waiting', 'success');
           }
           void onRefreshStatus();
         }}

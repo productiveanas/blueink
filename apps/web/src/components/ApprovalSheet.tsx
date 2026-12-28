@@ -67,24 +67,15 @@ export function ApprovalSheet({ pkg, onClose, onApprove, onDecline }: ApprovalSh
   return (
     <NativeDialog open={Boolean(pkg)} onClose={onClose} title="Choose what to send">
       <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-        <div
-          className="bi-card"
-          style={{
-            padding: 12,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 10,
-          }}
-        >
+        <div className="outbox-requester-banner">
           <div>
-            <div style={{ fontWeight: 600, fontSize: 14.5 }}>{requesterName}</div>
-            <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-              {isFirstTimer ? 'First-time pickup request' : 'Back online — waiting items ready'}
+            <div style={{ fontWeight: 700, fontSize: '0.9rem' }}>{requesterName}</div>
+            <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', marginTop: 2 }}>
+              {isFirstTimer ? 'Opened your share link' : 'Back online — waiting items ready'}
             </div>
           </div>
           {vcode && (
-            <span className="bi-pill" style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5 }}>
+            <span className="status-pill accent mono">
               <Lock size={11} /> {vcode}
             </span>
           )}
@@ -94,65 +85,66 @@ export function ApprovalSheet({ pkg, onClose, onApprove, onDecline }: ApprovalSh
           {pkg.items.map((it) => {
             const missing = it.status === 'missing';
             const modified = it.status === 'modified';
+            const checked = selected.has(it.id);
             return (
               <label
                 key={it.id}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 10,
-                  padding: '10px 12px',
-                  borderRadius: 10,
-                  border: '1px solid var(--border)',
-                  opacity: missing ? 0.5 : 1,
-                  cursor: missing ? 'not-allowed' : 'pointer',
-                }}
+                className={`outbox-checklist-row ${checked ? 'checked' : ''} ${missing ? 'missing' : ''}`}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
                   <input
                     type="checkbox"
                     disabled={missing}
-                    checked={selected.has(it.id)}
+                    checked={checked}
                     onChange={() => toggle(it.id)}
                   />
                   <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 13.5, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    <div style={{ fontSize: '0.85rem', fontWeight: 650, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                       {it.name}
                     </div>
-                    <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                    <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>
                       {it.kind.toUpperCase()} {it.sizeBytes > 0 ? `· ${formatBytes(it.sizeBytes)}` : ''}
                       {missing ? ' · File moved or deleted' : ''}
                       {modified ? ' · File changed since queued' : ''}
                     </div>
                   </div>
                 </div>
-                {(missing || modified) && <AlertTriangle size={15} color="#f59e0b" />}
+                {(missing || modified) && <AlertTriangle size={15} color="var(--warn-text)" />}
               </label>
             );
           })}
         </div>
 
         {isFirstTimer && (
-          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
-            <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
-            Remember &ldquo;{requesterName}&rdquo; as a paired device for future drops
-          </label>
+          <div className="perm-row">
+            <div>
+              <div style={{ fontWeight: 650, fontSize: '0.82rem' }}>Remember &ldquo;{requesterName}&rdquo;</div>
+              <div style={{ fontSize: '0.73rem', color: 'var(--text-secondary)' }}>Save as a paired device for future drops</div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              className="toggle-switch"
+              aria-checked={remember}
+              aria-label="Remember device"
+              onClick={() => setRemember((v) => !v)}
+            />
+          </div>
         )}
 
-        <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-          <button type="button" className="bi-btn" disabled={busy} onClick={handleDecline}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, paddingTop: 2 }}>
+          <button type="button" className="btn danger-ghost" disabled={busy} onClick={() => void handleDecline()}>
             Decline
           </button>
           <div style={{ display: 'flex', gap: 8 }}>
-            <button type="button" className="bi-btn" disabled={busy} onClick={onClose}>
+            <button type="button" className="btn" disabled={busy} onClick={onClose}>
               Keep Waiting
             </button>
             <button
               type="button"
-              className="bi-btn bi-btn-primary"
+              className="btn primary"
               disabled={busy || selected.size === 0}
-              onClick={handleSend}
+              onClick={() => void handleSend()}
             >
               <Send size={14} /> Send Selected ({selected.size})
             </button>
