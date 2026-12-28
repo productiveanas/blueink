@@ -10,7 +10,7 @@ fs.mkdirSync(assetsDir, { recursive: true });
 // Strictly factual, publicly verifiable capabilities (Dec 2026).
 // Values: 'full' | 'partial' | 'no'
 const TOOLS = [
-  { id: 'blueink', label: 'BlueInk', sub: 'v2.1.3', highlight: true },
+  { id: 'blueink', label: 'BlueInk', sub: 'v2.2.0', highlight: true },
   { id: 'airdrop', label: 'AirDrop', sub: 'Apple' },
   { id: 'localsend', label: 'LocalSend', sub: 'OSS' },
   { id: 'pairdrop', label: 'PairDrop', sub: 'Web' },
@@ -27,6 +27,7 @@ const ROWS = [
   { label: 'Nested folder transfers', values: { blueink: 'full', airdrop: 'full', localsend: 'full', pairdrop: 'partial', blip: 'full' } },
   { label: 'Text & screenshot clipboard sync', values: { blueink: 'full', airdrop: 'partial', localsend: 'partial', pairdrop: 'partial', blip: 'no' } },
   { label: 'Write-only Blind Drop Box link', values: { blueink: 'full', airdrop: 'no', localsend: 'no', pairdrop: 'no', blip: 'no' } },
+  { label: 'Offline outbox & pickup links (24h E2EE)', values: { blueink: 'full', airdrop: 'no', localsend: 'no', pairdrop: 'no', blip: 'partial' } },
   { label: 'Burn-After-Read one-time secrets', values: { blueink: 'full', airdrop: 'no', localsend: 'no', pairdrop: 'no', blip: 'no' } },
   { label: 'Instant URL handoff (“Open on PC”)', values: { blueink: 'full', airdrop: 'partial', localsend: 'no', pairdrop: 'no', blip: 'no' } },
   { label: 'Open source & self-hostable relay', values: { blueink: 'full', airdrop: 'no', localsend: 'partial', pairdrop: 'full', blip: 'no' } },

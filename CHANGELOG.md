@@ -2,6 +2,14 @@
 
 All notable changes to BlueInk follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.2.0] - 2026-12-28
+### Added
+- **Offline Outbox & Selective Release (`outbox.rs`, `OutboxView.tsx`, `ApprovalSheet.tsx`):** Sending to an offline paired device now queues items locally instead of failing (zero cloud copy, unlimited size, `BLAKE3` change/missing detection). When the device reconnects over Wi-Fi, hotspot, or encrypted relay, BlueInk fires a native OS notification and opens a checklist so you choose exactly which items to send (or opt into per-device auto-delivery).
+- **First-Time Pickup Links (`/pickup/<code>`, `BlueInkPickupView.jsx`):** Share a private pickup link with someone who has never connected before. Zero filenames or previews are exposed before you approve and check which items drop; optionally remember them as a paired device for future transfers.
+- **24-Hour Encrypted Hold (`BIH1` Chunked Streaming AEAD):** Opt-in *"Ready while I'm offline · 24h encrypted hold"* encrypts each file client-side in `1 MiB` `ChaCha20-Poly1305` chunks with per-file isolated keys (`hold_crypto.rs`, `blueinkHoldCrypto.ts`, `blueinkHoldCrypto.js` — byte-for-byte Rust ↔ JS parity). Supports both sender-approved key release and hands-off `#k=` fragment pickup links (scrubbed immediately from the URL bar with `Referrer-Policy: no-referrer`), Burn-After-Read (`maxDownloads=1`), instant `deleteToken` revoke, and strict billing caps (`50 MiB/package`, `2 GiB/UTC day` global, `24h` S3 lifecycle auto-expiry).
+- **Self-Hosted Encrypted Hold Parity (`blueink relay --hold-dir`):** Self-hosters can run the exact same `/relay/hold/*` API locally with zero cloud storage required.
+- **Android Outbox Persistence & Native Alerts (`MainActivity.kt`, `src-tauri/src/lib.rs`):** Enabled the `tauri-plugin-notification` watcher on Android, added persistable SAF folder & multi-file staging (`outbox_stage/<packageId>/`) so queued items survive app restarts, and added tap-to-open native notifications.
+
 ## [2.1.3] - 2026-12-27
 ### Fixed
 - **Real UDP Sender IP Discovery (`discovery.rs`):** Captures `(n, src_addr)` from `recv_from` and prefers the real private IPv4 sender address as primary `lan_url` (keeping advertised `beacon.lan_url` as `fallback_lan_url`) so stale/virtual adapters never cause Direct Wi-Fi timeouts.

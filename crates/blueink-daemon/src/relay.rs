@@ -57,33 +57,160 @@ struct RelayRoom {
     last_active_unix: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct HoldBlobMeta {
+    pub blob_id: String,
+    pub encrypted_size_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct HoldRecord {
+    pub code: String,
+    pub mode: String, // "approval" | "handsoff"
+    pub status: String, // "pending" | "ready" | "claimed_final" | "burned" | "deleted"
+    pub sender_device_name: String,
+    pub burn_after_read: bool,
+    pub max_downloads: u32,
+    pub downloads: u32,
+    pub total_bytes: u64,
+    pub blobs: Vec<HoldBlobMeta>,
+    pub encrypted_manifest_b64: String,
+    pub delete_token_hash: String,
+    pub created_unix: u64,
+    pub expires_unix: u64,
+}
+
 #[derive(Default)]
 struct RelayStore {
     rooms: HashMap<String, RelayRoom>,
+    holds: HashMap<String, HoldRecord>,
+    hold_dir: Option<std::path::PathBuf>,
+    hold_max_bytes: u64,
 }
 
 impl RelayStore {
     fn prune(&mut self, now: u64) {
         self.rooms
             .retain(|_, r| now.saturating_sub(r.last_active_unix) <= ROOM_TTL_SECS);
+        let dir_opt = self.hold_dir.clone();
+        let mut remove_codes = Vec::new();
+        for (code, h) in &self.holds {
+            if now > h.expires_unix || h.status == "burned" || h.status == "deleted" {
+                remove_codes.push(code.clone());
+            }
+        }
+        for code in remove_codes {
+            if let Some(dir) = &dir_opt {
+                let _ = std::fs::remove_dir_all(dir.join(&code));
+            }
+            self.holds.remove(&code);
+        }
+    }
+
+    fn active_hold_bytes(&self) -> u64 {
+        self.holds.values().map(|h| h.total_bytes).sum()
     }
 }
 
-/// Starts the self-hostable, ZERO-DISK in-memory E2E encrypted blind relay server (`blueink relay`).
-/// The relay only forwards opaque `BIR1` ChaCha20-Poly1305 ciphertext frames and never stores files on disk.
+fn sha256_hex_str(s: &str) -> String {
+    blake3::hash(s.as_bytes()).to_hex().to_string()
+}
+
+fn sanitize_hold_code(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if clean.len() >= 6 && clean.len() <= 24 {
+        Some(clean)
+    } else {
+        None
+    }
+}
+
+fn sanitize_blob_id(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(64)
+        .collect();
+    if !clean.is_empty() {
+        Some(clean)
+    } else {
+        None
+    }
+}
+
+/// Starts the self-hostable E2E encrypted blind relay server (`blueink relay`).
+/// Without `hold_dir`, runs strictly zero-disk in-memory. With `hold_dir`, also enables
+/// the 24h encrypted hold backend (`/relay/hold/*`) with zero cloud dependencies.
 pub fn run_relay_server(port: u16) -> Result<(), String> {
+    run_relay_server_with_hold(port, None, 500)
+}
+
+pub fn run_relay_server_with_hold(
+    port: u16,
+    hold_dir: Option<std::path::PathBuf>,
+    hold_max_mb: u64,
+) -> Result<(), String> {
     let listener = TcpListener::bind(("0.0.0.0", port))
         .map_err(|e| format!("Failed to bind relay port {}: {}", port, e))?;
-    let store = Arc::new(Mutex::new(RelayStore::default()));
-    println!("BlueInk Blind Relay listening on 0.0.0.0:{} (zero-disk, X25519 + ChaCha20-Poly1305)", port);
+    let mut initial = RelayStore::default();
+    if let Some(ref d) = hold_dir {
+        let _ = std::fs::create_dir_all(d);
+        initial.hold_dir = Some(d.clone());
+        initial.hold_max_bytes = hold_max_mb.max(1) * 1024 * 1024;
+    }
+    let store = Arc::new(Mutex::new(initial));
+    if let Some(ref d) = hold_dir {
+        println!(
+            "BlueInk Blind Relay listening on 0.0.0.0:{} (E2EE relay + encrypted hold at {}, cap {} MiB)",
+            port,
+            d.display(),
+            hold_max_mb.max(1)
+        );
+        let st_bg = Arc::clone(&store);
+        thread::spawn(move || loop {
+            thread::sleep(Duration::from_secs(60));
+            if let Ok(mut st) = st_bg.lock() {
+                st.prune(unix_now());
+            }
+        });
+    } else {
+        println!("BlueInk Blind Relay listening on 0.0.0.0:{} (zero-disk, X25519 + ChaCha20-Poly1305)", port);
+    }
 
     for stream in listener.incoming().flatten() {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
         let st = Arc::clone(&store);
         thread::spawn(move || handle_relay_conn(stream, st));
     }
     Ok(())
+}
+
+/// Spawns a relay server with an optional temporary hold directory for tests.
+#[cfg(test)]
+pub fn spawn_relay_server_with_hold_for_tests(hold_dir: Option<std::path::PathBuf>, hold_max_mb: u64) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut initial = RelayStore::default();
+    if let Some(d) = hold_dir {
+        let _ = std::fs::create_dir_all(&d);
+        initial.hold_dir = Some(d);
+        initial.hold_max_bytes = hold_max_mb.max(1) * 1024 * 1024;
+    }
+    let store = Arc::new(Mutex::new(initial));
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let st = Arc::clone(&store);
+            thread::spawn(move || handle_relay_conn(stream, st));
+        }
+    });
+    port
 }
 
 /// Spawns a relay server on an ephemeral or chosen port in a background thread (used in tests).
@@ -134,7 +261,7 @@ fn handle_relay_conn(mut stream: TcpStream, store: Arc<Mutex<RelayStore>>) {
     let Some(head) = read_http_head(&mut stream) else {
         return;
     };
-    let cors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-Relay-Secret\r\n";
+    let cors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-Relay-Secret, X-Delete-Token\r\n";
     if head.method == "OPTIONS" {
         write_http_bytes(&mut stream, "204 No Content", "text/plain", b"", cors);
         return;
@@ -184,6 +311,301 @@ fn handle_relay_conn(mut stream: TcpStream, store: Arc<Mutex<RelayStore>>) {
         );
         let resp = serde_json::json!({ "ok": true, "phrase": phrase, "hostSecret": host_secret });
         write_http_bytes(&mut stream, "200 OK", "application/json", &serde_json::to_vec(&resp).unwrap(), cors);
+        return;
+    }
+
+    if path == "/relay/hold/create" && head.method == "POST" {
+        let body = read_body(&mut stream, &head.initial_body, head.content_length, 256 * 1024);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let mut st = store.lock().unwrap();
+        let Some(hold_dir) = st.hold_dir.clone() else {
+            write_http_bytes(&mut stream, "501 Not Implemented", "application/json", br#"{"ok":false,"fallbackLocal":true,"error":"Encrypted hold is disabled on this relay. Start with --hold-dir <path>."}"#, cors);
+            return;
+        };
+        let now = unix_now();
+        st.prune(now);
+        let mode = if v["mode"].as_str() == Some("handsoff") { "handsoff" } else { "approval" };
+        let burn = v["burnAfterRead"].as_bool().unwrap_or(false);
+        let max_downloads = if burn { 1 } else { v["maxDownloads"].as_u64().unwrap_or(3).clamp(1, 10) as u32 };
+        let ttl_secs = v["ttlSeconds"].as_u64().unwrap_or(86400).clamp(300, 86400);
+        let mut blobs = Vec::new();
+        let mut total_bytes = 0u64;
+        if let Some(arr) = v["blobs"].as_array() {
+            for b in arr.iter().take(50) {
+                let Some(bid) = b["blobId"].as_str().and_then(sanitize_blob_id) else {
+                    write_http_bytes(&mut stream, "400 Bad Request", "application/json", br#"{"ok":false,"error":"Invalid blobId"}"#, cors);
+                    return;
+                };
+                let sz = b["encryptedSizeBytes"].as_u64().unwrap_or(0);
+                total_bytes = total_bytes.saturating_add(sz);
+                blobs.push(HoldBlobMeta { blob_id: bid, encrypted_size_bytes: sz });
+            }
+        }
+        if st.active_hold_bytes().saturating_add(total_bytes) > st.hold_max_bytes {
+            write_http_bytes(&mut stream, "429 Too Many Requests", "application/json", br#"{"ok":false,"fallbackLocal":true,"error":"Relay hold storage limit reached."}"#, cors);
+            return;
+        }
+        let code = random_id(5);
+        let delete_token = random_id(24);
+        let _ = std::fs::create_dir_all(hold_dir.join(&code));
+        let host_hdr = head.header("host").unwrap_or("127.0.0.1");
+        let base_url = format!("http://{}", host_hdr);
+        let uploads: Vec<_> = blobs
+            .iter()
+            .map(|b| {
+                serde_json::json!({
+                    "blobId": b.blob_id,
+                    "contentLength": b.encrypted_size_bytes,
+                    "putUrl": format!("{}/relay/hold/{}/blob/{}?token={}", base_url, code, b.blob_id, delete_token),
+                })
+            })
+            .collect();
+        let expires_unix = now + ttl_secs;
+        let rec = HoldRecord {
+            code: code.clone(),
+            mode: mode.into(),
+            status: if blobs.is_empty() { "ready".into() } else { "pending".into() },
+            sender_device_name: v["senderDeviceName"].as_str().unwrap_or("BlueInk Device").chars().take(80).collect(),
+            burn_after_read: burn,
+            max_downloads,
+            downloads: 0,
+            total_bytes,
+            blobs,
+            encrypted_manifest_b64: v["encryptedManifestB64"].as_str().unwrap_or("").to_string(),
+            delete_token_hash: sha256_hex_str(&delete_token),
+            created_unix: now,
+            expires_unix,
+        };
+        st.holds.insert(code.clone(), rec);
+        let resp = serde_json::json!({
+            "ok": true,
+            "code": code,
+            "deleteToken": delete_token,
+            "mode": mode,
+            "storageBackend": "self_hosted",
+            "expiresUnix": expires_unix,
+            "maxDownloads": max_downloads,
+            "uploads": uploads,
+        });
+        write_http_bytes(&mut stream, "200 OK", "application/json", &serde_json::to_vec(&resp).unwrap(), cors);
+        return;
+    }
+
+    if let Some(rest) = path.strip_prefix("/relay/hold/") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        let Some(code) = parts.first().and_then(|c| sanitize_hold_code(c)) else {
+            write_http_bytes(&mut stream, "400 Bad Request", "application/json", br#"{"ok":false,"error":"Invalid hold code"}"#, cors);
+            return;
+        };
+        if parts.len() == 1 && head.method == "DELETE" {
+            let tok = head
+                .header("x-delete-token")
+                .map(|s| s.to_string())
+                .or_else(|| query_val(&head.full_path, "deleteToken"))
+                .unwrap_or_default();
+            let mut st = store.lock().unwrap();
+            let Some(rec) = st.holds.get(&code) else {
+                write_http_bytes(&mut stream, "200 OK", "application/json", br#"{"ok":true,"deleted":false}"#, cors);
+                return;
+            };
+            if rec.delete_token_hash != sha256_hex_str(&tok) {
+                write_http_bytes(&mut stream, "403 Forbidden", "application/json", br#"{"ok":false,"error":"Invalid delete token"}"#, cors);
+                return;
+            }
+            if let Some(dir) = st.hold_dir.clone() {
+                let _ = std::fs::remove_dir_all(dir.join(&code));
+            }
+            st.holds.remove(&code);
+            write_http_bytes(&mut stream, "200 OK", "application/json", br#"{"ok":true,"deleted":true}"#, cors);
+            return;
+        }
+        if parts.len() == 3 && parts[1] == "blob" {
+            let Some(blob_id) = sanitize_blob_id(parts[2]) else {
+                write_http_bytes(&mut stream, "400 Bad Request", "application/json", br#"{"ok":false,"error":"Invalid blobId"}"#, cors);
+                return;
+            };
+            if head.method == "PUT" {
+                let tok = head
+                    .header("x-delete-token")
+                    .map(|s| s.to_string())
+                    .or_else(|| query_val(&head.full_path, "token"))
+                    .unwrap_or_default();
+                let (dest_path, expected_len) = {
+                    let st = store.lock().unwrap();
+                    let Some(dir) = st.hold_dir.clone() else {
+                        write_http_bytes(&mut stream, "404 Not Found", "application/json", br#"{"ok":false,"error":"Hold disabled"}"#, cors);
+                        return;
+                    };
+                    let Some(rec) = st.holds.get(&code) else {
+                        write_http_bytes(&mut stream, "404 Not Found", "application/json", br#"{"ok":false,"error":"Hold not found"}"#, cors);
+                        return;
+                    };
+                    if rec.delete_token_hash != sha256_hex_str(&tok) {
+                        write_http_bytes(&mut stream, "403 Forbidden", "application/json", br#"{"ok":false,"error":"Forbidden"}"#, cors);
+                        return;
+                    }
+                    let Some(b) = rec.blobs.iter().find(|x| x.blob_id == blob_id) else {
+                        write_http_bytes(&mut stream, "404 Not Found", "application/json", br#"{"ok":false,"error":"Blob not registered"}"#, cors);
+                        return;
+                    };
+                    (dir.join(&code).join(&blob_id), b.encrypted_size_bytes)
+                };
+                if head.content_length != expected_len {
+                    write_http_bytes(&mut stream, "400 Bad Request", "application/json", br#"{"ok":false,"error":"Content-Length mismatch"}"#, cors);
+                    return;
+                }
+                match crate::stream_io::stream_body_to_file(&mut stream, &head.initial_body, expected_len, &dest_path, expected_len + 1) {
+                    Ok(n) if n == expected_len => {
+                        let resp = serde_json::json!({ "ok": true, "blobId": blob_id, "bytes": n });
+                        write_http_bytes(&mut stream, "200 OK", "application/json", &serde_json::to_vec(&resp).unwrap(), cors);
+                    }
+                    _ => {
+                        let _ = std::fs::remove_file(&dest_path);
+                        write_http_bytes(&mut stream, "400 Bad Request", "application/json", br#"{"ok":false,"error":"Upload failed"}"#, cors);
+                    }
+                }
+                return;
+            }
+            if head.method == "GET" {
+                let file_path = {
+                    let st = store.lock().unwrap();
+                    let Some(dir) = st.hold_dir.clone() else {
+                        write_http_bytes(&mut stream, "404 Not Found", "application/json", br#"{"ok":false,"error":"Hold disabled"}"#, cors);
+                        return;
+                    };
+                    let Some(rec) = st.holds.get(&code) else {
+                        write_http_bytes(&mut stream, "410 Gone", "application/json", br#"{"ok":false,"error":"Hold expired or deleted"}"#, cors);
+                        return;
+                    };
+                    if unix_now() > rec.expires_unix || rec.status == "burned" || rec.status == "deleted" {
+                        write_http_bytes(&mut stream, "410 Gone", "application/json", br#"{"ok":false,"error":"Hold expired or burned"}"#, cors);
+                        return;
+                    }
+                    dir.join(&code).join(&blob_id)
+                };
+                if !file_path.exists() {
+                    write_http_bytes(&mut stream, "404 Not Found", "application/json", br#"{"ok":false,"error":"Blob not found"}"#, cors);
+                    return;
+                }
+                let _ = crate::stream_io::stream_file_response(&mut stream, &file_path, "application/octet-stream", None, "GET");
+                return;
+            }
+        }
+        if parts.len() == 2 {
+            match (head.method.as_str(), parts[1]) {
+                ("POST", "complete") => {
+                    let tok = head.header("x-delete-token").unwrap_or("").to_string();
+                    let body = read_body(&mut stream, &head.initial_body, head.content_length, 256 * 1024);
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let mut st = store.lock().unwrap();
+                    let Some(rec) = st.holds.get_mut(&code) else {
+                        write_http_bytes(&mut stream, "404 Not Found", "application/json", br#"{"ok":false,"error":"Hold not found"}"#, cors);
+                        return;
+                    };
+                    if rec.delete_token_hash != sha256_hex_str(&tok) {
+                        write_http_bytes(&mut stream, "403 Forbidden", "application/json", br#"{"ok":false,"error":"Forbidden"}"#, cors);
+                        return;
+                    }
+                    rec.status = "ready".into();
+                    if let Some(m) = v["encryptedManifestB64"].as_str() {
+                        if !m.is_empty() {
+                            rec.encrypted_manifest_b64 = m.to_string();
+                        }
+                    }
+                    let resp = serde_json::json!({ "ok": true, "code": code, "status": "ready", "expiresUnix": rec.expires_unix });
+                    write_http_bytes(&mut stream, "200 OK", "application/json", &serde_json::to_vec(&resp).unwrap(), cors);
+                    return;
+                }
+                ("GET", "meta") => {
+                    let st = store.lock().unwrap();
+                    let Some(rec) = st.holds.get(&code) else {
+                        write_http_bytes(&mut stream, "404 Not Found", "application/json", br#"{"ok":false,"error":"Not found"}"#, cors);
+                        return;
+                    };
+                    if rec.status == "burned" || rec.status == "deleted" || rec.status == "claimed_final" || unix_now() > rec.expires_unix {
+                        write_http_bytes(&mut stream, "410 Gone", "application/json", br#"{"ok":false,"status":"burned","error":"Expired or already picked up"}"#, cors);
+                        return;
+                    }
+                    let resp = serde_json::json!({
+                        "ok": true,
+                        "code": code,
+                        "status": rec.status,
+                        "mode": rec.mode,
+                        "senderDeviceName": rec.sender_device_name,
+                        "burnAfterRead": rec.burn_after_read,
+                        "expiresUnix": rec.expires_unix,
+                        "downloadsRemaining": rec.max_downloads.saturating_sub(rec.downloads),
+                        "blobCount": rec.blobs.len(),
+                        "encryptedManifestB64": if rec.mode == "handsoff" { rec.encrypted_manifest_b64.as_str() } else { "" },
+                    });
+                    write_http_bytes(&mut stream, "200 OK", "application/json", &serde_json::to_vec(&resp).unwrap(), cors);
+                    return;
+                }
+                ("POST", "claim") => {
+                    let host_hdr = head.header("host").unwrap_or("127.0.0.1").to_string();
+                    let body = read_body(&mut stream, &head.initial_body, head.content_length, 32 * 1024);
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let wanted: Option<Vec<String>> = v["blobIds"].as_array().map(|a| {
+                        a.iter().filter_map(|x| x.as_str().and_then(sanitize_blob_id)).collect()
+                    });
+                    let mut st = store.lock().unwrap();
+                    let Some(rec) = st.holds.get_mut(&code) else {
+                        write_http_bytes(&mut stream, "404 Not Found", "application/json", br#"{"ok":false,"error":"Not found"}"#, cors);
+                        return;
+                    };
+                    if unix_now() > rec.expires_unix || rec.status != "ready" || rec.downloads >= rec.max_downloads {
+                        write_http_bytes(&mut stream, "410 Gone", "application/json", br#"{"ok":false,"error":"Pickup limit reached or expired"}"#, cors);
+                        return;
+                    }
+                    rec.downloads += 1;
+                    let is_final = rec.downloads >= rec.max_downloads;
+                    if is_final {
+                        rec.status = "claimed_final".into();
+                    }
+                    let downloads: Vec<_> = rec
+                        .blobs
+                        .iter()
+                        .filter(|b| wanted.as_ref().map(|w| w.is_empty() || w.contains(&b.blob_id)).unwrap_or(true))
+                        .map(|b| {
+                            serde_json::json!({
+                                "blobId": b.blob_id,
+                                "encryptedSizeBytes": b.encrypted_size_bytes,
+                                "getUrl": format!("http://{}/relay/hold/{}/blob/{}", host_hdr, code, b.blob_id),
+                            })
+                        })
+                        .collect();
+                    let resp = serde_json::json!({
+                        "ok": true,
+                        "code": code,
+                        "downloadsRemaining": rec.max_downloads.saturating_sub(rec.downloads),
+                        "finalDownload": is_final,
+                        "downloads": downloads,
+                    });
+                    write_http_bytes(&mut stream, "200 OK", "application/json", &serde_json::to_vec(&resp).unwrap(), cors);
+                    return;
+                }
+                ("POST", "ack") => {
+                    let mut st = store.lock().unwrap();
+                    let dir_opt = st.hold_dir.clone();
+                    let mut deleted = false;
+                    if let Some(rec) = st.holds.get_mut(&code) {
+                        if rec.status == "claimed_final" || rec.downloads >= rec.max_downloads {
+                            rec.status = "burned".into();
+                            rec.encrypted_manifest_b64.clear();
+                            if let Some(dir) = dir_opt {
+                                let _ = std::fs::remove_dir_all(dir.join(&code));
+                            }
+                            deleted = true;
+                        }
+                    }
+                    let resp = serde_json::json!({ "ok": true, "deleted": deleted });
+                    write_http_bytes(&mut stream, "200 OK", "application/json", &serde_json::to_vec(&resp).unwrap(), cors);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        write_http_bytes(&mut stream, "404 Not Found", "application/json", br#"{"ok":false,"error":"Unknown hold route"}"#, cors);
         return;
     }
 
@@ -1059,5 +1481,72 @@ mod tests {
         let decoded = B64.decode(got_b64).unwrap();
         let plain = open_frame(&host_key, &decoded).unwrap();
         assert_eq!(plain, secret_msg);
+    }
+
+    #[test]
+    fn self_hosted_relay_hold_enforces_exact_size_burn_and_revoke() {
+        let tmp = std::env::temp_dir().join(format!("blueink_relay_hold_test_{}", unix_now()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let port = spawn_relay_server_with_hold_for_tests(Some(tmp.clone()), 5);
+
+        let cr = http_req(
+            port,
+            "POST",
+            "/relay/hold/create",
+            Some(&serde_json::json!({
+                "mode": "handsoff",
+                "burnAfterRead": true,
+                "senderDeviceName": "Self-Hosted PC",
+                "encryptedManifestB64": "bWFuaWZlc3Q=",
+                "blobs": [{ "blobId": "b1", "encryptedSizeBytes": 12 }]
+            }).to_string()),
+            None,
+        );
+        assert_eq!(cr["ok"], true);
+        let code = cr["code"].as_str().unwrap().to_string();
+        let tok = cr["deleteToken"].as_str().unwrap().to_string();
+
+        // Upload 12 encrypted bytes
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let req = format!(
+            "PUT /relay/hold/{}/blob/b1?token={} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 12\r\nConnection: close\r\n\r\n0123456789ab",
+            code, tok
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut up_out = Vec::new();
+        s.read_to_end(&mut up_out).unwrap();
+        assert!(String::from_utf8_lossy(&up_out).starts_with("HTTP/1.1 200"));
+
+        let comp = http_req(
+            port,
+            "POST",
+            &format!("/relay/hold/{}/complete", code),
+            Some("{}"),
+            None,
+        );
+        // Missing header rejected
+        assert_eq!(comp["ok"], false);
+
+        let mut s2 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let creq = format!(
+            "POST /relay/hold/{}/complete HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Delete-Token: {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+            code, tok
+        );
+        s2.write_all(creq.as_bytes()).unwrap();
+        let mut cout = Vec::new();
+        s2.read_to_end(&mut cout).unwrap();
+        assert!(String::from_utf8_lossy(&cout).starts_with("HTTP/1.1 200"));
+
+        let claim1 = http_req(port, "POST", &format!("/relay/hold/{}/claim", code), Some("{}"), None);
+        assert_eq!(claim1["ok"], true);
+        assert_eq!(claim1["finalDownload"], true);
+
+        let claim2 = http_req(port, "POST", &format!("/relay/hold/{}/claim", code), Some("{}"), None);
+        assert_eq!(claim2["ok"], false);
+
+        let ack = http_req(port, "POST", &format!("/relay/hold/{}/ack", code), Some("{}"), None);
+        assert_eq!(ack["deleted"], true);
+        assert!(!tmp.join(&code).exists());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

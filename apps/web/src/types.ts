@@ -244,6 +244,8 @@ export interface DaemonStatus {
   firewall: FirewallStatus | null;
   hooks?: AutomationHook[];
   syncRules?: SyncRule[];
+  outboxCount?: number;
+  outboxReadyCount?: number;
   bleEnabled?: boolean;
   webdavUrl: string;
   timeline: string[];
@@ -283,5 +285,54 @@ export interface UpdateInfo {
   error?: string;
 }
 
-export type ActiveTab = 'devices' | 'transfers' | 'clipboard' | 'folders';
+export type ActiveTab = 'devices' | 'transfers' | 'outbox' | 'clipboard' | 'folders';
+
+export type OutboxStorageMode = 'local' | 'encrypted_hold';
+export type OutboxTargetKind = 'paired_device' | 'first_time_pickup';
+export type OutboxReleasePolicy = 'ask_approval' | 'auto_deliver';
+
+export interface OutboxItem {
+  id: string;
+  kind: 'file' | 'folder' | 'text' | 'url';
+  name: string;
+  relPath: string;
+  sourcePath?: string | null;
+  sizeBytes: number;
+  mime?: string | null;
+  text?: string | null;
+  url?: string | null;
+  blobId?: string | null;
+  status: 'queued' | 'missing' | 'modified' | 'sent' | 'skipped' | string;
+}
+
+export interface PendingPickupRequester {
+  reqId: string;
+  deviceName: string;
+  osLabel: string;
+  sessionId?: string | null;
+  verificationCode?: string | null;
+  requestedUnix: number;
+}
+
+export interface OutboxPackage {
+  id: string;
+  label: string;
+  targetKind: OutboxTargetKind;
+  targetDeviceId?: string | null;
+  targetDeviceName?: string | null;
+  storageMode: OutboxStorageMode;
+  releasePolicy: OutboxReleasePolicy;
+  burnAfterRead: boolean;
+  pickupCode?: string | null;
+  pickupUrl?: string | null;
+  holdCode?: string | null;
+  hasHold?: boolean;
+  relayBaseUrl?: string | null;
+  items: OutboxItem[];
+  totalBytes: number;
+  status: 'waiting' | 'ready_for_approval' | 'sending' | 'completed' | 'cancelled' | 'expired' | string;
+  createdUnix: number;
+  expiresUnix?: number | null;
+  pendingRequester?: PendingPickupRequester | null;
+}
 export type ViewMode = 'grid' | 'list';

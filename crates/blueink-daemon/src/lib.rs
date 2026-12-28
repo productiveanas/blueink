@@ -8,6 +8,7 @@ pub mod discovery;
 pub mod hooks;
 pub mod mdns;
 pub mod network;
+pub mod outbox;
 pub mod relay;
 pub mod stream_io;
 
@@ -634,6 +635,8 @@ struct PersistedState {
     sync_rules: Vec<autosync::SyncRule>,
     #[serde(default)]
     lan_peers: HashMap<String, LanPeerSession>,
+    #[serde(default)]
+    outbox_packages: Vec<outbox::OutboxPackage>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -701,6 +704,139 @@ fn upsert_active_transfer(
     let elapsed_ms = now_ms.saturating_sub(entry.started_ms).max(100);
     entry.speed_bps = entry.bytes_done.saturating_mul(1000) / elapsed_ms;
     entry.updated_ms = now_ms;
+}
+
+fn handle_device_online_outbox(st: &mut DaemonState, dev_id: &str, dev_name: &str, now: u64, force_recheck: bool) -> bool {
+    let staged_dir = st.received_dir.join(".blueink-outbox");
+    let mut alerted = 0usize;
+    let mut auto_sent = 0usize;
+    let mut changed = false;
+    let sender_name = st.identity.device_name.clone();
+    let mut new_offers: Vec<OutboundOffer> = Vec::new();
+    let mut new_history: Vec<TransferRecord> = Vec::new();
+    let mut new_handoffs: Vec<HandoffItem> = Vec::new();
+
+    for pkg in &mut st.outbox_packages {
+        if pkg.target_device_id.as_deref() != Some(dev_id) || pkg.status != "waiting" {
+            continue;
+        }
+        if !force_recheck && now.saturating_sub(pkg.last_notified_unix) <= 60 {
+            continue;
+        }
+        if pkg.storage_mode == "local" && pkg.release_policy == "auto_deliver" {
+            outbox::refresh_outbox_integrity(pkg);
+            let mut pkg_sent = 0usize;
+            for it in &mut pkg.items {
+                if it.status == "sent" || it.status == "skipped" || it.status == "missing" {
+                    continue;
+                }
+                match it.kind.as_str() {
+                    "url" => {
+                        if let Some(ref u) = it.url {
+                            new_handoffs.push(HandoffItem {
+                                id: format!("ho_{}", random_short_code(8)),
+                                url: u.clone(),
+                                device_id: dev_id.to_string(),
+                                sender_name: sender_name.clone(),
+                                auto_open: false,
+                                created_unix: now,
+                            });
+                            it.status = "sent".into();
+                            pkg_sent += 1;
+                        }
+                    }
+                    "file" | "folder" => {
+                        if let Some(ref sp) = it.source_path {
+                            let pb = PathBuf::from(sp);
+                            if !pb.exists() {
+                                it.status = "missing".into();
+                                continue;
+                            }
+                            let (offer_path, offer_name, offer_size, offer_mime, is_temp) = if pb.is_dir() {
+                                let oid = format!("off_{}", random_short_code(10));
+                                let zn = format!("{}.zip", safe_filename(&it.name));
+                                let zp = staged_dir.join(format!("{}_{}", oid, zn));
+                                let _ = fs::create_dir_all(&staged_dir);
+                                match create_folder_zip_file(&pb, &zp) {
+                                    Ok(sz) => (zp, zn, sz, "application/zip".into(), true),
+                                    Err(_) => {
+                                        it.status = "missing".into();
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                let sz = pb.metadata().map(|m| m.len()).unwrap_or(it.size_bytes);
+                                let mime = guess_mime(&pb).to_string();
+                                (pb, it.name.clone(), sz, mime, false)
+                            };
+                            let offer_id = format!("off_{}", random_short_code(10));
+                            new_offers.push(OutboundOffer {
+                                offer_id: offer_id.clone(),
+                                device_id: dev_id.to_string(),
+                                file_name: offer_name.clone(),
+                                file_path: offer_path,
+                                size_bytes: offer_size,
+                                mime: offer_mime,
+                                created_unix: now,
+                                status: "pending".into(),
+                                burn_after_read: pkg.burn_after_read,
+                                delete_file_on_burn: is_temp,
+                            });
+                            new_history.push(TransferRecord {
+                                id: offer_id,
+                                direction: "sent".into(),
+                                device_id: dev_id.to_string(),
+                                device_name: dev_name.to_string(),
+                                file_name: offer_name,
+                                saved_path: sp.clone(),
+                                size_bytes: offer_size,
+                                status: "pending".into(),
+                                created_unix: now,
+                            });
+                            it.status = "sent".into();
+                            pkg_sent += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if pkg_sent > 0 {
+                pkg.status = "completed".into();
+                pkg.last_notified_unix = now;
+                auto_sent += pkg_sent;
+                changed = true;
+            }
+        } else {
+            pkg.status = "ready_for_approval".into();
+            pkg.last_notified_unix = now;
+            alerted += pkg.items.iter().filter(|i| i.status != "sent" && i.status != "skipped").count();
+            changed = true;
+        }
+    }
+    if !new_offers.is_empty() {
+        st.outbound_offers.extend(new_offers);
+    }
+    for h in new_history.into_iter().rev() {
+        st.transfer_history.insert(0, h);
+    }
+    st.transfer_history.truncate(120);
+    for ho in new_handoffs.into_iter().rev() {
+        st.outbound_handoffs.insert(0, ho);
+    }
+    if auto_sent > 0 {
+        st.notification_seq = st.notification_seq.wrapping_add(1);
+        st.last_notification = Some((
+            "Sending queued items".into(),
+            format!("Delivering {} item(s) to {}", auto_sent, dev_name),
+        ));
+    } else if alerted > 0 {
+        st.notification_seq = st.notification_seq.wrapping_add(1);
+        st.last_notification = Some((
+            format!("{} is back online", dev_name),
+            format!("{} queued item(s) ready — tap to choose what to send", alerted),
+        ));
+    }
+    changed
 }
 
 fn finish_active_transfer(state: &Arc<Mutex<DaemonState>>, id: &str) {
@@ -792,8 +928,23 @@ pub struct DaemonState {
     pub turbo_handles: HashMap<String, TurboFileHandle>,
     pub hooks: Vec<hooks::AutomationHook>,
     pub sync_rules: Vec<autosync::SyncRule>,
+    pub outbox_packages: Vec<outbox::OutboxPackage>,
+    pub pickup_sessions: HashMap<String, PickupRelaySession>,
     pub ble: ble_proximity::BleState,
     pub timeline: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PickupRelaySession {
+    pub package_id: String,
+    pub pickup_code: String,
+    pub key: [u8; 32],
+    pub last_guest_seq: u64,
+    pub device_name: String,
+    pub os_label: String,
+    pub verification_code: String,
+    pub guest_pub_hex: String,
+    pub created_unix: u64,
 }
 
 type TurboFileHandle = (Arc<Mutex<File>>, u64);
@@ -1176,6 +1327,7 @@ fn persist_state(st: &DaemonState) {
         hooks: st.hooks.clone(),
         sync_rules: st.sync_rules.clone(),
         lan_peers: st.lan_peers.clone(),
+        outbox_packages: st.outbox_packages.iter().take(120).cloned().collect(),
     };
     crypto_store::write_encrypted_state(path, &data, key);
 }
@@ -1430,6 +1582,7 @@ fn build_initial_state_with_store(
         hooks_loaded,
         sync_rules_loaded,
         lan_peers_loaded,
+        mut outbox_loaded,
         restored,
     ) = match loaded {
         Some(p) => {
@@ -1474,6 +1627,7 @@ fn build_initial_state_with_store(
                     p.hooks,
                     p.sync_rules,
                     p.lan_peers,
+                    Vec::new(),
                     true,
                 )
             } else {
@@ -1497,6 +1651,7 @@ fn build_initial_state_with_store(
                     p.hooks,
                     p.sync_rules,
                     p.lan_peers,
+                    p.outbox_packages,
                     true,
                 )
             }
@@ -1526,6 +1681,7 @@ fn build_initial_state_with_store(
                 Vec::new(),
                 Vec::new(),
                 HashMap::new(),
+                Vec::new(),
                 false,
             )
         }
@@ -1539,6 +1695,10 @@ fn build_initial_state_with_store(
 
     // Deduplicate any legacy duplicate devices on startup/load
     dedupe_paired_devices(&mut paired_devices);
+    outbox::prune_expired_outbox(&mut outbox_loaded);
+    for pkg in &mut outbox_loaded {
+        outbox::refresh_outbox_integrity(pkg);
+    }
 
     // Keep only folders that still exist on disk — ZERO folders are auto-exposed by default!
     spaces.retain(|s| Path::new(&s.root_path).is_dir());
@@ -1672,6 +1832,8 @@ fn build_initial_state_with_store(
         turbo_handles: HashMap::new(),
         hooks: hooks_loaded,
         sync_rules: sync_rules_loaded,
+        outbox_packages: outbox_loaded,
+        pickup_sessions: HashMap::new(),
         ble: ble_proximity::BleState::default(),
         timeline: vec![start_msg],
     };
@@ -2519,8 +2681,15 @@ fn handle_client<S: Read + Write>(
                         if guest_hex_norm.is_some() {
                             existing.guest_pub_hex = guest_hex_norm.clone();
                         }
+                        let was_offline = now.saturating_sub(existing.last_seen_unix) > DEVICE_ONLINE_TTL_SECS;
                         existing.last_seen_unix = now;
-                        existing.public_json(now)
+                        let pj = existing.public_json(now);
+                        let eid = existing.id.clone();
+                        let ename = existing.name.clone();
+                        if was_offline {
+                            handle_device_online_outbox(&mut st, &eid, &ename, now, true);
+                        }
+                        pj
                     } else {
                         let dev = PairedDevice {
                             id: format!("dev_{}", random_short_code(8)),
@@ -2578,7 +2747,13 @@ fn handle_client<S: Read + Write>(
                     if let Some(old_h) = old_hash_opt {
                         st.session_hashes.remove(&old_h);
                     }
+                    let was_offline = now.saturating_sub(st.paired_devices[idx].last_seen_unix) > DEVICE_ONLINE_TTL_SECS;
                     st.paired_devices[idx].last_seen_unix = now;
+                    let eid = st.paired_devices[idx].id.clone();
+                    let ename = st.paired_devices[idx].name.clone();
+                    if was_offline {
+                        handle_device_online_outbox(&mut st, &eid, &ename, now, true);
+                    }
                     st.paired_devices[idx].public_json(now)
                 } else {
                     let dev = PairedDevice {
@@ -3177,6 +3352,89 @@ fn handle_client<S: Read + Write>(
                 }
                 let now = unix_now();
                 let mut st = state.lock().unwrap();
+                let dev_is_online = st
+                    .paired_devices
+                    .iter()
+                    .find(|x| x.id == dev_id)
+                    .map(|x| now.saturating_sub(x.last_seen_unix) <= DEVICE_ONLINE_TTL_SECS)
+                    .unwrap_or(false);
+                let force_fail = v["failIfOffline"].as_bool().unwrap_or(false);
+                if !dev_is_online && !force_fail {
+                    let obx_items: Vec<outbox::OutboxItem> = prepared
+                        .into_iter()
+                        .map(|(offer_id, fname, _pb, size_bytes, mime, saved_path, _is_temp_zip)| {
+                            let is_dir = Path::new(&saved_path).is_dir();
+                            let (sz, mt, h) = if !is_dir {
+                                outbox::quick_file_hash(Path::new(&saved_path)).unwrap_or((size_bytes, 0, None))
+                            } else {
+                                (size_bytes, 0, None)
+                            };
+                            outbox::OutboxItem {
+                                id: offer_id,
+                                kind: if is_dir { "folder".into() } else { "file".into() },
+                                name: fname.clone(),
+                                rel_path: fname,
+                                source_path: Some(saved_path),
+                                blake3_hex: h,
+                                size_bytes: sz,
+                                modified_unix: Some(mt),
+                                mime: Some(mime),
+                                text: None,
+                                url: None,
+                                blob_id: None,
+                                file_dek_b64: None,
+                                status: "queued".into(),
+                            }
+                        })
+                        .collect();
+                    let pkg_id = outbox::generate_outbox_id();
+                    let item_count = obx_items.len();
+                    let pkg = outbox::OutboxPackage {
+                        id: pkg_id.clone(),
+                        label: if item_count == 1 {
+                            obx_items[0].name.clone()
+                        } else {
+                            format!("{} items for {}", item_count, dev_name)
+                        },
+                        target_kind: "paired_device".into(),
+                        target_device_id: Some(dev_id.clone()),
+                        target_device_name: Some(dev_name.clone()),
+                        storage_mode: "local".into(),
+                        release_policy: "ask_approval".into(),
+                        burn_after_read,
+                        pickup_code: None,
+                        pickup_url: None,
+                        hold_code: None,
+                        hold_delete_token: None,
+                        relay_base_url: None,
+                        pickup_host_secret: None,
+                        pickup_released_items: Vec::new(),
+                        items: obx_items,
+                        status: "waiting".into(),
+                        created_unix: now,
+                        expires_unix: None,
+                        pending_requester: None,
+                        last_notified_unix: 0,
+                        stage_dir: None,
+                    };
+                    st.outbox_packages.insert(0, pkg);
+                    st.outbox_packages.truncate(120);
+                    st.timeline.insert(0, format!("Queued {} item(s) for {} (waiting until online)", item_count, dev_name));
+                    st.timeline.truncate(20);
+                    persist_state(&st);
+                    write_json(
+                        &mut stream,
+                        "200 OK",
+                        &serde_json::json!({
+                            "ok": true,
+                            "queued": true,
+                            "outboxId": pkg_id,
+                            "message": format!("{} is offline — queued in Outbox until they reconnect.", dev_name),
+                        }),
+                        &cors,
+                    );
+                    return;
+                }
                 for (offer_id, fname, pb, size_bytes, mime, saved_path, is_temp_zip) in prepared {
                     st.outbound_offers.push(OutboundOffer {
                         offer_id: offer_id.clone(),
@@ -4712,6 +4970,519 @@ fn handle_client<S: Read + Write>(
             persist_state(&st);
             write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true }), &cors);
         }
+        ("GET", "/api/outbox") if is_local => {
+            let mut st = state.lock().unwrap();
+            outbox::prune_expired_outbox(&mut st.outbox_packages);
+            for pkg in &mut st.outbox_packages {
+                outbox::refresh_outbox_integrity(pkg);
+            }
+            let packages: Vec<serde_json::Value> =
+                st.outbox_packages.iter().map(outbox::public_outbox_json).collect();
+            let ready_approvals: Vec<serde_json::Value> = st
+                .outbox_packages
+                .iter()
+                .filter(|p| p.status == "ready_for_approval")
+                .map(outbox::public_outbox_json)
+                .collect();
+            write_json(
+                &mut stream,
+                "200 OK",
+                &serde_json::json!({ "ok": true, "packages": packages, "readyApprovals": ready_approvals }),
+                &cors,
+            );
+        }
+        ("POST", "/api/outbox") if is_local => {
+            let body = read_small_body(&mut stream, &head, 512 * 1024);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let target_kind = if v["targetKind"].as_str() == Some("first_time_pickup") {
+                "first_time_pickup".to_string()
+            } else {
+                "paired_device".to_string()
+            };
+            let storage_mode = if v["storageMode"].as_str() == Some("encrypted_hold") {
+                "encrypted_hold".to_string()
+            } else {
+                "local".to_string()
+            };
+            let release_policy = if v["releasePolicy"].as_str() == Some("auto_deliver") {
+                "auto_deliver".to_string()
+            } else {
+                "ask_approval".to_string()
+            };
+            let burn_after_read = v["burnAfterRead"].as_bool().unwrap_or(false);
+            let label = v["label"]
+                .as_str()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Queued package".into());
+            let target_device_id = v["targetDeviceId"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let target_device_name = v["targetDeviceName"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let hold_code = v["holdCode"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let hold_delete_token = v["holdDeleteToken"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let relay_base_url = v["relayBaseUrl"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let stage_dir = v["stageDir"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let now = unix_now();
+            let expires_unix = v["expiresUnix"]
+                .as_u64()
+                .or_else(|| v["ttlSeconds"].as_u64().map(|t| now + t.clamp(300, 7 * 86400)))
+                .or_else(|| if storage_mode == "encrypted_hold" { Some(now + 86400) } else { None });
+            let pkg_id = v["id"]
+                .as_str()
+                .map(|s| s.trim().to_string())
+                .filter(|s| s.starts_with("obx_") && s.len() <= 40)
+                .unwrap_or_else(outbox::generate_outbox_id);
+            let raw_items = v["items"].as_array().cloned().unwrap_or_default();
+            let mut items: Vec<outbox::OutboxItem> = Vec::new();
+            for (idx, rv) in raw_items.into_iter().enumerate() {
+                let kind = rv["kind"].as_str().unwrap_or("file").to_string();
+                let source_path = rv["sourcePath"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                let (mut size_bytes, mut modified_unix, mut blake3_hex) = (
+                    rv["sizeBytes"].as_u64().unwrap_or(0),
+                    None,
+                    None,
+                );
+                if storage_mode == "local" && kind == "file" {
+                    if let Some(ref sp) = source_path {
+                        if let Some((sz, mt, h)) = outbox::quick_file_hash(Path::new(sp)) {
+                            size_bytes = sz;
+                            modified_unix = Some(mt);
+                            blake3_hex = h;
+                        }
+                    }
+                }
+                if kind == "url" {
+                    let u = rv["url"].as_str().unwrap_or("");
+                    if validate_handoff_url(u).is_err() {
+                        write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Only http:// and https:// links are allowed." }), &cors);
+                        return;
+                    }
+                }
+                let item_id = rv["id"]
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("it_{}_{}", idx, random_short_code(6)));
+                let name = rv["name"]
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| match kind.as_str() {
+                        "url" => "Link".into(),
+                        "text" => "Note".into(),
+                        _ => "Item".into(),
+                    });
+                let rel_path = rv["relPath"]
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| name.clone());
+                items.push(outbox::OutboxItem {
+                    id: item_id,
+                    kind,
+                    name,
+                    rel_path,
+                    source_path,
+                    blake3_hex,
+                    size_bytes,
+                    modified_unix,
+                    mime: rv["mime"].as_str().map(|s| s.to_string()),
+                    text: rv["text"].as_str().map(|s| s.to_string()),
+                    url: rv["url"].as_str().map(|s| s.to_string()),
+                    blob_id: rv["blobId"].as_str().map(|s| s.to_string()),
+                    file_dek_b64: rv["fileDekB64"].as_str().map(|s| s.to_string()),
+                    status: "queued".into(),
+                });
+            }
+            if items.is_empty() {
+                write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": "Add at least one file, folder, note, or link." }), &cors);
+                return;
+            }
+            let pickup_code = if target_kind == "first_time_pickup" {
+                Some(hold_code.clone().unwrap_or_else(outbox::generate_pickup_code))
+            } else {
+                None
+            };
+            let manifest_frag = v["manifestKeyB64Url"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let pickup_url = pickup_code.as_ref().map(|pc| {
+                let base = format!("{}/pickup/{}", relay::guest_connect_base_url(), pc);
+                match manifest_frag {
+                    Some(ref frag) if storage_mode == "encrypted_hold" && release_policy == "auto_deliver" => {
+                        format!("{}#k={}", base, frag)
+                    }
+                    _ => base,
+                }
+            });
+            let mut pkg = outbox::OutboxPackage {
+                id: pkg_id,
+                label,
+                target_kind,
+                target_device_id,
+                target_device_name,
+                storage_mode,
+                release_policy,
+                burn_after_read,
+                pickup_code,
+                pickup_url,
+                hold_code,
+                hold_delete_token,
+                relay_base_url,
+                pickup_host_secret: None,
+                pickup_released_items: Vec::new(),
+                items,
+                status: "waiting".into(),
+                created_unix: now,
+                expires_unix,
+                pending_requester: None,
+                last_notified_unix: 0,
+                stage_dir,
+            };
+            outbox::refresh_outbox_integrity(&mut pkg);
+            let pub_json = outbox::public_outbox_json(&pkg);
+            let mut st = state.lock().unwrap();
+            st.outbox_packages.insert(0, pkg);
+            st.outbox_packages.truncate(120);
+            persist_state(&st);
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "package": pub_json }), &cors);
+        }
+        ("POST", p) if is_local && p.starts_with("/api/outbox/") && p.ends_with("/approve") => {
+            let pkg_id = p
+                .trim_start_matches("/api/outbox/")
+                .trim_end_matches("/approve")
+                .trim_end_matches('/')
+                .to_string();
+            let body = read_small_body(&mut stream, &head, 64 * 1024);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let selected_ids: HashSet<String> = v["selectedItemIds"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            let remember_device = v["rememberDevice"].as_bool().unwrap_or(false);
+            let override_dev_id = v["targetDeviceId"].as_str().map(|s| s.to_string()).filter(|s| !s.is_empty());
+
+            let (released_json, relay_info, pub_json, delivered_count) = {
+                let mut st = state.lock().unwrap();
+                let staged_dir = st.received_dir.join(".blueink-outbox");
+                let now = unix_now();
+                let Some(idx) = st.outbox_packages.iter().position(|x| x.id == pkg_id) else {
+                    write_json(&mut stream, "404 Not Found", &serde_json::json!({ "ok": false, "error": "Outbox package not found." }), &cors);
+                    return;
+                };
+                outbox::refresh_outbox_integrity(&mut st.outbox_packages[idx]);
+                let pkg = st.outbox_packages[idx].clone();
+                let target_dev_id = override_dev_id
+                    .or_else(|| pkg.target_device_id.clone())
+                    .unwrap_or_default();
+                let mut effective_dev_id = target_dev_id.clone();
+
+                if remember_device {
+                    if let Some(ref req_info) = pkg.pending_requester {
+                        let exists = st.paired_devices.iter().any(|d| {
+                            d.name.eq_ignore_ascii_case(&req_info.device_name)
+                                && d.os_label.eq_ignore_ascii_case(&req_info.os_label)
+                        });
+                        if !exists {
+                            let new_id = format!("dev_{}", random_short_code(8));
+                            st.paired_devices.push(PairedDevice {
+                                id: new_id.clone(),
+                                name: req_info.device_name.clone(),
+                                os_label: req_info.os_label.clone(),
+                                transport: "relay".into(),
+                                guest_pub_hex: req_info.guest_pub_hex.clone(),
+                                session_token_hash: None,
+                                relay_session_id: req_info.session_id.clone(),
+                                verification_code: req_info.verification_code.clone(),
+                                allow_clipboard: false,
+                                auto_open_links: false,
+                                allowed_folder_ids: Vec::new(),
+                                paired_unix: now,
+                                last_seen_unix: now,
+                            });
+                            if effective_dev_id.is_empty() {
+                                effective_dev_id = new_id;
+                            }
+                        }
+                    }
+                }
+
+                let mut released = Vec::new();
+                let mut delivered = 0usize;
+                let mut relay_send_target: Option<(String, String, String, [u8; 32])> = None;
+                let mut dev_name_for_hist = pkg
+                    .target_device_name
+                    .clone()
+                    .or_else(|| pkg.pending_requester.as_ref().map(|r| r.device_name.clone()))
+                    .unwrap_or_else(|| "Recipient".into());
+                if !effective_dev_id.is_empty() {
+                    if let Some(d) = st.paired_devices.iter().find(|x| x.id == effective_dev_id) {
+                        dev_name_for_hist = d.name.clone();
+                    }
+                }
+
+                if let Some(ref req_info) = pkg.pending_requester {
+                    if let Some(ref sid) = req_info.session_id {
+                        if let Some(ps) = st.pickup_sessions.get(sid) {
+                            let ru = pkg
+                                .relay_base_url
+                                .clone()
+                                .unwrap_or_else(|| st.anywhere.relay_url.clone());
+                            relay_send_target = Some((
+                                ru,
+                                format!("pickup-{}", ps.pickup_code),
+                                sid.clone(),
+                                ps.key,
+                            ));
+                        }
+                    }
+                }
+
+                for it in &mut st.outbox_packages[idx].items {
+                    if it.status == "sent" {
+                        continue;
+                    }
+                    let chosen = selected_ids.is_empty() || selected_ids.contains(&it.id);
+                    if !chosen {
+                        it.status = "skipped".into();
+                        continue;
+                    }
+                    if it.status == "missing" {
+                        continue;
+                    }
+                    if pkg.storage_mode == "encrypted_hold" {
+                        released.push(serde_json::json!({
+                            "id": it.id,
+                            "kind": it.kind,
+                            "name": it.name,
+                            "relPath": it.rel_path,
+                            "sizeBytes": it.size_bytes,
+                            "mime": it.mime,
+                            "blobId": it.blob_id,
+                            "fileDekB64": it.file_dek_b64,
+                            "text": it.text,
+                            "url": it.url,
+                            "burnAfterRead": pkg.burn_after_read,
+                        }));
+                        it.status = "sent".into();
+                        delivered += 1;
+                        continue;
+                    }
+                    // Local mode release
+                    match it.kind.as_str() {
+                        "url" => {
+                            if let Some(ref u) = it.url {
+                                if !effective_dev_id.is_empty() {
+                                    st.outbound_handoffs.insert(
+                                        0,
+                                        HandoffItem {
+                                            id: format!("ho_{}", random_short_code(8)),
+                                            url: u.clone(),
+                                            device_id: effective_dev_id.clone(),
+                                            sender_name: st.identity.device_name.clone(),
+                                            auto_open: false,
+                                            created_unix: now,
+                                        },
+                                    );
+                                }
+                                released.push(serde_json::json!({
+                                    "id": it.id,
+                                    "kind": "url",
+                                    "name": it.name,
+                                    "url": u,
+                                    "sizeBytes": 0,
+                                }));
+                                it.status = "sent".into();
+                                delivered += 1;
+                            }
+                        }
+                        "text" => {
+                            if let Some(ref txt) = it.text {
+                                if pkg.burn_after_read {
+                                    let bid = format!("brn_{}", random_short_code(10));
+                                    st.burn_secrets.insert(
+                                        bid.clone(),
+                                        BurnSecret {
+                                            id: bid.clone(),
+                                            text: txt.clone(),
+                                            sender_name: st.identity.device_name.clone(),
+                                            device_id: effective_dev_id.clone(),
+                                            expires_unix: now + 300,
+                                            consumed: false,
+                                        },
+                                    );
+                                    released.push(serde_json::json!({
+                                        "id": it.id,
+                                        "kind": "text",
+                                        "name": it.name,
+                                        "burnId": bid,
+                                        "text": txt,
+                                        "burnAfterRead": true,
+                                        "sizeBytes": txt.len(),
+                                    }));
+                                } else {
+                                    released.push(serde_json::json!({
+                                        "id": it.id,
+                                        "kind": "text",
+                                        "name": it.name,
+                                        "text": txt,
+                                        "sizeBytes": txt.len(),
+                                    }));
+                                }
+                                it.status = "sent".into();
+                                delivered += 1;
+                            }
+                        }
+                        "file" | "folder" => {
+                            if let Some(ref sp) = it.source_path {
+                                let pb = PathBuf::from(sp);
+                                if !pb.exists() {
+                                    it.status = "missing".into();
+                                    continue;
+                                }
+                                let (offer_path, offer_name, offer_size, offer_mime, is_temp) = if pb.is_dir() {
+                                    let oid = format!("off_{}", random_short_code(10));
+                                    let zn = format!("{}.zip", safe_filename(&it.name));
+                                    let zp = staged_dir.join(format!("{}_{}", oid, zn));
+                                    let _ = fs::create_dir_all(&staged_dir);
+                                    match create_folder_zip_file(&pb, &zp) {
+                                        Ok(sz) => (zp, zn, sz, "application/zip".into(), true),
+                                        Err(_) => {
+                                            it.status = "missing".into();
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    let sz = pb.metadata().map(|m| m.len()).unwrap_or(it.size_bytes);
+                                    let mime = guess_mime(&pb).to_string();
+                                    (pb.clone(), it.name.clone(), sz, mime, false)
+                                };
+                                let offer_id = format!("off_{}", random_short_code(10));
+                                let dev_tag = if effective_dev_id.is_empty() {
+                                    pkg.pending_requester
+                                        .as_ref()
+                                        .and_then(|r| r.session_id.clone())
+                                        .unwrap_or_else(|| pkg.id.clone())
+                                } else {
+                                    effective_dev_id.clone()
+                                };
+                                st.outbound_offers.push(OutboundOffer {
+                                    offer_id: offer_id.clone(),
+                                    device_id: dev_tag.clone(),
+                                    file_name: offer_name.clone(),
+                                    file_path: offer_path,
+                                    size_bytes: offer_size,
+                                    mime: offer_mime.clone(),
+                                    created_unix: now,
+                                    status: "pending".into(),
+                                    burn_after_read: pkg.burn_after_read,
+                                    delete_file_on_burn: is_temp,
+                                });
+                                st.transfer_history.insert(
+                                    0,
+                                    TransferRecord {
+                                        id: offer_id.clone(),
+                                        direction: "sent".into(),
+                                        device_id: dev_tag,
+                                        device_name: dev_name_for_hist.clone(),
+                                        file_name: offer_name.clone(),
+                                        saved_path: sp.clone(),
+                                        size_bytes: offer_size,
+                                        status: "pending".into(),
+                                        created_unix: now,
+                                    },
+                                );
+                                released.push(serde_json::json!({
+                                    "id": it.id,
+                                    "kind": it.kind,
+                                    "name": offer_name,
+                                    "relPath": it.rel_path,
+                                    "offerId": offer_id,
+                                    "sizeBytes": offer_size,
+                                    "mime": offer_mime,
+                                    "burnAfterRead": pkg.burn_after_read,
+                                }));
+                                it.status = "sent".into();
+                                delivered += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                st.outbox_packages[idx].pickup_released_items = released.clone();
+                st.outbox_packages[idx].status = if delivered > 0 { "completed".into() } else { "waiting".into() };
+                st.outbox_packages[idx].pending_requester = None;
+                st.transfer_history.truncate(120);
+                let pj = outbox::public_outbox_json(&st.outbox_packages[idx]);
+                persist_state(&st);
+                (released, relay_send_target, pj, delivered)
+            };
+
+            if let Some((ru, phrase, sid, key)) = relay_info {
+                let frame_json = serde_json::json!({
+                    "op": "pickup_release",
+                    "ok": true,
+                    "packageId": pkg_id,
+                    "items": released_json,
+                });
+                if let Ok(bytes) = serde_json::to_vec(&frame_json) {
+                    if let Ok(sealed) = seal_frame(&key, &bytes) {
+                        let _ = relay_send_frame(&ru, &phrase, &sid, &B64.encode(&sealed));
+                    }
+                }
+            }
+
+            write_json(
+                &mut stream,
+                "200 OK",
+                &serde_json::json!({ "ok": true, "deliveredCount": delivered_count, "package": pub_json }),
+                &cors,
+            );
+        }
+        ("POST", p) if is_local && p.starts_with("/api/outbox/") && p.ends_with("/decline") => {
+            let pkg_id = p
+                .trim_start_matches("/api/outbox/")
+                .trim_end_matches("/decline")
+                .trim_end_matches('/')
+                .to_string();
+            let mut st = state.lock().unwrap();
+            let Some(pkg) = st.outbox_packages.iter_mut().find(|x| x.id == pkg_id) else {
+                write_json(&mut stream, "404 Not Found", &serde_json::json!({ "ok": false, "error": "Outbox package not found." }), &cors);
+                return;
+            };
+            pkg.pending_requester = None;
+            pkg.status = "waiting".into();
+            let pj = outbox::public_outbox_json(pkg);
+            persist_state(&st);
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "package": pj }), &cors);
+        }
+        ("DELETE", p) if is_local && p.starts_with("/api/outbox/") => {
+            let pkg_id = p.trim_start_matches("/api/outbox/").to_string();
+            let remote_del = {
+                let mut st = state.lock().unwrap();
+                let removed = st
+                    .outbox_packages
+                    .iter()
+                    .position(|x| x.id == pkg_id)
+                    .map(|i| st.outbox_packages.remove(i));
+                st.pickup_sessions.retain(|_, s| s.package_id != pkg_id);
+                persist_state(&st);
+                removed.and_then(|pkg| {
+                    outbox::cleanup_package_stage(&pkg);
+                    match (pkg.hold_code, pkg.hold_delete_token) {
+                        (Some(hc), Some(dt)) => Some((
+                            pkg.relay_base_url.unwrap_or_else(|| st.anywhere.relay_url.clone()),
+                            hc,
+                            dt,
+                        )),
+                        _ => None,
+                    }
+                })
+            };
+            if let Some((rb, hc, dt)) = remote_del {
+                let url = format!("{}/relay/hold/{}", rb.trim_end_matches('/'), hc);
+                let _ = relay::http_json_request_with_headers("DELETE", &url, &[("X-Delete-Token", dt.as_str())], None);
+            }
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true }), &cors);
+        }
         ("GET", "/api/status") if !scoped_only => {
             let space_q = query_param(&head.full_path, "space");
             let sub = query_param(&head.full_path, "sub").unwrap_or_default();
@@ -4807,6 +5578,8 @@ fn handle_client<S: Read + Write>(
                 "firewall": if is_local { Some(st.cached_firewall.clone()) } else { None },
                 "hooks": if is_local { serde_json::to_value(&st.hooks).unwrap_or_default() } else { serde_json::json!([]) },
                 "syncRules": if is_local { serde_json::to_value(&st.sync_rules).unwrap_or_default() } else { serde_json::json!([]) },
+                "outboxCount": if is_local { st.outbox_packages.iter().filter(|p| matches!(p.status.as_str(), "waiting" | "ready_for_approval" | "sending")).count() } else { 0 },
+                "outboxReadyCount": if is_local { st.outbox_packages.iter().filter(|p| p.status == "ready_for_approval").count() } else { 0 },
                 "bleEnabled": if is_local { st.ble.enabled } else { false },
                 "webdavUrl": st.mount.webdav_endpoint,
                 "timeline": st.timeline,
@@ -5869,12 +6642,19 @@ fn handle_anywhere_rpc(
             .iter_mut()
             .find(|x| x.relay_session_id.as_deref() == Some(session_id))
         {
+            let was_offline = now.saturating_sub(d.last_seen_unix) > DEVICE_ONLINE_TTL_SECS;
             d.last_seen_unix = now;
-            (d.id.clone(), d.name.clone(), d.allow_clipboard, d.allowed_folder_ids.clone())
+            (d.id.clone(), d.name.clone(), d.allow_clipboard, d.allowed_folder_ids.clone(), was_offline)
         } else {
-            (String::new(), "Connected Device".into(), false, Vec::new())
+            (String::new(), "Connected Device".into(), false, Vec::new(), false)
         }
     };
+    if !dev_id.is_empty() {
+        let mut st = state.lock().unwrap();
+        if handle_device_online_outbox(&mut st, &dev_id, &dev_name, now, was_offline) {
+            persist_state(&st);
+        }
+    }
 
     match op {
         "ping" => {
@@ -6059,7 +6839,7 @@ fn handle_anywhere_rpc(
                 let st = state.lock().unwrap();
                 st.outbound_offers
                     .iter()
-                    .find(|o| o.offer_id == offer_id && !dev_id.is_empty() && o.device_id == dev_id)
+                    .find(|o| o.offer_id == offer_id && ((!dev_id.is_empty() && o.device_id == dev_id) || o.device_id == session_id))
                     .map(|o| (o.file_path.clone(), o.file_name.clone(), o.mime.clone(), o.status.clone(), o.burn_after_read, o.delete_file_on_burn))
             };
             let Some((fpath, fname, mime, cur_status, burn_after_read, delete_on_burn)) = found else {
@@ -7320,6 +8100,175 @@ fn anywhere_worker_tick(state: &Arc<Mutex<DaemonState>>, poll_pending_now: bool)
         }
     }
 
+    // Active First-Time Pickup rooms (`pickup-<code>`) — surface approval prompt (ZERO filenames leaked before sender approval)
+    let pickup_snap: Vec<(String, String, String, Option<String>)> = {
+        let st = state.lock().unwrap();
+        let now = unix_now();
+        st.outbox_packages
+            .iter()
+            .filter(|p| {
+                p.target_kind == "first_time_pickup"
+                    && p.release_policy == "ask_approval"
+                    && matches!(p.status.as_str(), "waiting" | "ready_for_approval")
+                    && p.expires_unix.map(|e| e > now).unwrap_or(true)
+            })
+            .filter_map(|p| {
+                p.pickup_code.as_ref().map(|pc| {
+                    (
+                        p.id.clone(),
+                        pc.clone(),
+                        p.relay_base_url.clone().unwrap_or_else(|| st.anywhere.relay_url.clone()),
+                        p.pickup_host_secret.clone(),
+                    )
+                })
+            })
+            .collect()
+    };
+
+    for (pkg_id, pcode, p_relay, sec_opt) in pickup_snap {
+        let pphrase = format!("pickup-{}", pcode);
+        let eff_sec = match sec_opt {
+            Some(s) => Some(s),
+            None => match relay_register_room(&p_relay, &pphrase, &host_pub_hex, &host_dev_name, current_os_label()) {
+                Ok(sec) => {
+                    let mut st = state.lock().unwrap();
+                    if let Some(pkg) = st.outbox_packages.iter_mut().find(|x| x.id == pkg_id) {
+                        pkg.pickup_host_secret = Some(sec.clone());
+                    }
+                    Some(sec)
+                }
+                Err(_) => None,
+            },
+        };
+        if poll_pending_now {
+            if let Some(ref psec) = eff_sec {
+                if let Ok(pend) = relay_fetch_pending(&p_relay, &pphrase, psec) {
+                    for req in pend {
+                        if let Ok(Some(ghex)) = relay_approve_request(&p_relay, &pphrase, psec, &req.req_id, true) {
+                            if let Some(gpk) = parse_public_key_hex(&ghex) {
+                                let mut st = state.lock().unwrap();
+                                let key = st.anywhere.keypair.derive_session_key(&gpk, &pphrase);
+                                let vcode = derive_verification_code(&key);
+                                st.pickup_sessions.insert(
+                                    req.req_id.clone(),
+                                    PickupRelaySession {
+                                        package_id: pkg_id.clone(),
+                                        pickup_code: pcode.clone(),
+                                        key,
+                                        last_guest_seq: 0,
+                                        device_name: req.device_name.clone(),
+                                        os_label: req.os_label.clone(),
+                                        verification_code: vcode.clone(),
+                                        guest_pub_hex: ghex,
+                                        created_unix: unix_now(),
+                                    },
+                                );
+                                if let Some(pkg) = st.outbox_packages.iter_mut().find(|x| x.id == pkg_id) {
+                                    let lbl = pkg.label.clone();
+                                    pkg.pending_requester = Some(outbox::PendingPickupRequester {
+                                        req_id: req.req_id.clone(),
+                                        device_name: req.device_name.clone(),
+                                        os_label: req.os_label.clone(),
+                                        session_id: Some(req.req_id.clone()),
+                                        guest_pub_hex: Some(st.pickup_sessions[&req.req_id].guest_pub_hex.clone()),
+                                        verification_code: Some(vcode),
+                                        caller_lan_url: None,
+                                        requested_unix: unix_now(),
+                                    });
+                                    pkg.status = "ready_for_approval".into();
+                                    pkg.last_notified_unix = unix_now();
+                                    st.notification_seq = st.notification_seq.wrapping_add(1);
+                                    st.last_notification = Some((
+                                        format!("{} is ready for pickup", req.device_name),
+                                        format!("Tap to approve & select items from {}", lbl),
+                                    ));
+                                    persist_state(&st);
+                                }
+                                did_activity = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let ps_list: Vec<(String, [u8; 32], u64)> = {
+            let st = state.lock().unwrap();
+            st.pickup_sessions
+                .iter()
+                .filter(|(_, s)| s.package_id == pkg_id)
+                .map(|(sid, s)| (sid.clone(), s.key, s.last_guest_seq))
+                .collect()
+        };
+        for (sid, key, since) in ps_list {
+            let Ok(frames) = relay_poll_frames(&p_relay, &pphrase, &sid, since) else {
+                continue;
+            };
+            if frames.is_empty() {
+                continue;
+            }
+            did_activity = true;
+            let mut max_seq = since;
+            for frame in frames {
+                if frame.seq > max_seq {
+                    max_seq = frame.seq;
+                }
+                let Ok(raw_ct) = B64.decode(&frame.payload_b64) else { continue };
+                let Ok(plain) = open_frame(&key, &raw_ct) else { continue };
+                let Ok(rpc_req) = serde_json::from_slice::<serde_json::Value>(&plain) else { continue };
+                let op = rpc_req["op"].as_str().unwrap_or("");
+                let rid = rpc_req["id"].clone();
+                let resp = match op {
+                    "pickup_hello" => {
+                        let st = state.lock().unwrap();
+                        if let Some(pkg) = st.outbox_packages.iter().find(|x| x.id == pkg_id) {
+                            serde_json::json!({
+                                "op": "pickup_hello_ok",
+                                "ok": true,
+                                "id": rid,
+                                "waiting": pkg.status != "completed",
+                                "senderName": st.identity.device_name,
+                                "label": pkg.label,
+                                "storageMode": pkg.storage_mode,
+                                "holdCode": pkg.hold_code,
+                            })
+                        } else {
+                            serde_json::json!({ "op": "error", "ok": false, "id": rid, "error": "Pickup package removed." })
+                        }
+                    }
+                    "pickup_poll" => {
+                        let st = state.lock().unwrap();
+                        if let Some(pkg) = st.outbox_packages.iter().find(|x| x.id == pkg_id) {
+                            if !pkg.pickup_released_items.is_empty() {
+                                serde_json::json!({
+                                    "op": "pickup_release",
+                                    "ok": true,
+                                    "id": rid,
+                                    "packageId": pkg.id,
+                                    "items": pkg.pickup_released_items,
+                                })
+                            } else {
+                                serde_json::json!({ "op": "pickup_waiting", "ok": true, "id": rid, "waiting": true })
+                            }
+                        } else {
+                            serde_json::json!({ "op": "error", "ok": false, "id": rid, "error": "Pickup package removed." })
+                        }
+                    }
+                    _ => handle_anywhere_rpc(state, &sid, &rpc_req),
+                };
+                if let Ok(rbytes) = serde_json::to_vec(&resp) {
+                    if let Ok(sealed) = seal_frame(&key, &rbytes) {
+                        let _ = relay_send_frame(&p_relay, &pphrase, &sid, &B64.encode(&sealed));
+                    }
+                }
+            }
+            if let Some(s) = state.lock().unwrap().pickup_sessions.get_mut(&sid) {
+                if max_seq > s.last_guest_seq {
+                    s.last_guest_seq = max_seq;
+                }
+            }
+        }
+    }
+
     did_activity
 }
 
@@ -7337,8 +8286,16 @@ pub fn spawn_anywhere_worker(state: Arc<Mutex<DaemonState>>) {
                         && l.relay_phrase.is_some()
                         && l.expires_unix.map(|e| e > now).unwrap_or(true)
                 });
-                let has = !st.anywhere.active_sessions.is_empty() || !st.drop_sessions.is_empty();
-                (st.anywhere.enabled || st.tap_enabled || has_drops || has, has)
+                let has_pickups = st.outbox_packages.iter().any(|p| {
+                    p.target_kind == "first_time_pickup"
+                        && p.release_policy == "ask_approval"
+                        && matches!(p.status.as_str(), "waiting" | "ready_for_approval")
+                        && p.expires_unix.map(|e| e > now).unwrap_or(true)
+                });
+                let has = !st.anywhere.active_sessions.is_empty()
+                    || !st.drop_sessions.is_empty()
+                    || !st.pickup_sessions.is_empty();
+                (st.anywhere.enabled || st.tap_enabled || has_drops || has_pickups || has, has)
             };
             if !enabled {
                 thread::sleep(Duration::from_millis(1200));
@@ -8355,6 +9312,7 @@ mod tests {
             hooks: vec![],
             sync_rules: vec![],
             lan_peers: HashMap::new(),
+            outbox_packages: vec![],
         };
         crypto_store::write_encrypted_state(&state_dir.join("state.enc"), &legacy, &key);
         let migrated = build_initial_state_with_store(0, false, rec_dir.clone(), Some(state_dir.clone()), false, None);
@@ -8506,6 +9464,7 @@ mod tests {
             hooks: vec![],
             sync_rules: vec![],
             lan_peers: HashMap::new(),
+            outbox_packages: vec![],
         };
         crypto_store::write_encrypted_state(&state_dir.join("state.enc"), &ps, &key);
         let loaded = build_initial_state_with_store(0, false, rec_dir.clone(), Some(state_dir.clone()), false, None);

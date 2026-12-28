@@ -82,6 +82,8 @@ class MainActivity : TauriActivity() {
     }
     private var webViewRef: WebView? = null
     private var pendingFolderTarget: JSONObject? = null
+    private var pendingOutboxPackageId: String? = null
+    private var pendingOutboxFolderPackageId: String? = null
     private var pendingWebPermRequest: PermissionRequest? = null
     private var pendingApkFile: File? = null
     private val pendingShared = CopyOnWriteArrayList<JSONObject>()
@@ -116,6 +118,26 @@ class MainActivity : TauriActivity() {
     private val treePickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
     ) { treeUri ->
+        val outboxPkgId = pendingOutboxFolderPackageId
+        if (outboxPkgId != null) {
+            pendingOutboxFolderPackageId = null
+            if (treeUri != null) {
+                try {
+                    contentResolver.takePersistableUriPermission(
+                        treeUri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                } catch (_: Throwable) {}
+                stageFolderForOutbox(outboxPkgId, treeUri)
+            } else {
+                notifyWeb("blueink-outbox-staged", JSONObject().apply {
+                    put("ok", false)
+                    put("packageId", outboxPkgId)
+                    put("cancelled", true)
+                })
+            }
+            return@registerForActivityResult
+        }
         val target = pendingFolderTarget
         pendingFolderTarget = null
         if (treeUri != null && target != null) {
@@ -124,6 +146,101 @@ class MainActivity : TauriActivity() {
             notifyWeb("blueink-android-folder-done", JSONObject().apply {
                 put("ok", false)
                 put("cancelled", true)
+            })
+        }
+    }
+
+    private val outboxFilesLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        val pkgId = pendingOutboxPackageId
+        pendingOutboxPackageId = null
+        if (pkgId.isNullOrBlank() || uris.isNullOrEmpty()) {
+            notifyWeb("blueink-outbox-staged", JSONObject().apply {
+                put("ok", false)
+                put("packageId", pkgId ?: "")
+                put("cancelled", true)
+            })
+            return@registerForActivityResult
+        }
+        thread {
+            val stageDir = File(filesDir, "outbox_stage/${pkgId.replace(Regex("[^A-Za-z0-9_-]"), "")}").apply { mkdirs() }
+            val items = JSONArray()
+            for (u in uris) {
+                try {
+                    val name = queryDisplayName(u) ?: "file_${System.currentTimeMillis()}"
+                    val clean = name.replace(Regex("[^A-Za-z0-9._() -]"), "_")
+                    val dest = File(stageDir, clean)
+                    contentResolver.openInputStream(u)?.use { inp ->
+                        FileOutputStream(dest).use { out -> inp.copyTo(out, 256 * 1024) }
+                    } ?: continue
+                    items.put(JSONObject().apply {
+                        put("kind", "file")
+                        put("name", clean)
+                        put("relPath", clean)
+                        put("sourcePath", dest.absolutePath)
+                        put("sizeBytes", dest.length())
+                        put("mime", contentResolver.getType(u) ?: "application/octet-stream")
+                    })
+                } catch (_: Throwable) {}
+            }
+            notifyWeb("blueink-outbox-staged", JSONObject().apply {
+                put("ok", items.length() > 0)
+                put("packageId", pkgId)
+                put("stageDir", stageDir.absolutePath)
+                put("items", items)
+            })
+        }
+    }
+
+    private fun stageFolderForOutbox(pkgId: String, treeUri: Uri) {
+        thread {
+            val rootDoc = DocumentFile.fromTreeUri(this, treeUri)
+            if (rootDoc == null || !rootDoc.exists()) {
+                notifyWeb("blueink-outbox-staged", JSONObject().apply {
+                    put("ok", false)
+                    put("packageId", pkgId)
+                    put("error", "Could not read folder.")
+                })
+                return@thread
+            }
+            val stageDir = File(filesDir, "outbox_stage/${pkgId.replace(Regex("[^A-Za-z0-9_-]"), "")}").apply { mkdirs() }
+            val rootName = (rootDoc.name ?: "Folder").replace(Regex("[^A-Za-z0-9._() -]"), "_")
+            val items = JSONArray()
+            fun walk(dir: DocumentFile, prefix: String) {
+                for (child in dir.listFiles()) {
+                    val cname = child.name ?: continue
+                    if (cname.startsWith(".")) continue
+                    val rel = if (prefix.isEmpty()) cname else "$prefix/$cname"
+                    if (child.isDirectory) {
+                        walk(child, rel)
+                    } else if (child.isFile) {
+                        try {
+                            val cleanRel = rel.split("/").joinToString("/") { it.replace(Regex("[^A-Za-z0-9._() -]"), "_") }
+                            val dest = File(stageDir, cleanRel)
+                            dest.parentFile?.mkdirs()
+                            contentResolver.openInputStream(child.uri)?.use { inp ->
+                                FileOutputStream(dest).use { out -> inp.copyTo(out, 256 * 1024) }
+                            } ?: continue
+                            items.put(JSONObject().apply {
+                                put("kind", "file")
+                                put("name", cname)
+                                put("relPath", cleanRel)
+                                put("sourcePath", dest.absolutePath)
+                                put("sizeBytes", dest.length())
+                                put("mime", child.type ?: "application/octet-stream")
+                            })
+                        } catch (_: Throwable) {}
+                    }
+                }
+            }
+            walk(rootDoc, rootName)
+            notifyWeb("blueink-outbox-staged", JSONObject().apply {
+                put("ok", items.length() > 0)
+                put("packageId", pkgId)
+                put("stageDir", stageDir.absolutePath)
+                put("folderName", rootName)
+                put("items", items)
             })
         }
     }
@@ -980,6 +1097,60 @@ class MainActivity : TauriActivity() {
         fun stopBleProximity() {
             bleManager?.stop()
             notifyWeb("blueink-ble-status", JSONObject().apply { put("enabled", false) })
+        }
+
+        @JavascriptInterface
+        fun pickFilesForOutbox(packageId: String) {
+            pendingOutboxPackageId = packageId
+            runOnUiThread { outboxFilesLauncher.launch(arrayOf("*/*")) }
+        }
+
+        @JavascriptInterface
+        fun pickFolderForOutbox(packageId: String) {
+            pendingOutboxFolderPackageId = packageId
+            runOnUiThread { treePickerLauncher.launch(null) }
+        }
+
+        @JavascriptInterface
+        fun cleanupOutboxStage(packageId: String) {
+            val safe = packageId.replace(Regex("[^A-Za-z0-9_-]"), "")
+            if (safe.isNotEmpty()) {
+                File(filesDir, "outbox_stage/$safe").deleteRecursively()
+            }
+        }
+
+        @JavascriptInterface
+        fun showNativeNotification(title: String, body: String) {
+            try {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+                val chId = "blueink_alerts"
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val ch = android.app.NotificationChannel(
+                        chId,
+                        "BlueInk Alerts",
+                        android.app.NotificationManager.IMPORTANCE_HIGH
+                    )
+                    nm.createNotificationChannel(ch)
+                }
+                val launch = Intent(this@MainActivity, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                }
+                val pi = android.app.PendingIntent.getActivity(
+                    this@MainActivity,
+                    101,
+                    launch,
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+                )
+                val notif = androidx.core.app.NotificationCompat.Builder(this@MainActivity, chId)
+                    .setSmallIcon(applicationInfo.icon)
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setAutoCancel(true)
+                    .setContentIntent(pi)
+                    .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
+                    .build()
+                nm.notify((System.currentTimeMillis() % 100000).toInt(), notif)
+            } catch (_: Throwable) {}
         }
 
         @JavascriptInterface

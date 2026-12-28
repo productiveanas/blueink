@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   Clipboard,
+  Clock,
   Copy,
   Download,
   ExternalLink,
@@ -48,6 +49,7 @@ import type {
   DaemonStatus,
   DiscoveredPeer,
   NetworkAdapter,
+  OutboxPackage,
   PairedDevice,
   PendingConsentRequest,
   ShareLinkItem,
@@ -70,6 +72,9 @@ import { NativeDialog } from './components/NativeDialog';
 import { ModernSelect } from './components/ModernSelect';
 import { DevicesView } from './components/DevicesView';
 import { TransferView } from './components/TransferView';
+import { OutboxView } from './components/OutboxView';
+import { SendLaterModal } from './components/SendLaterModal';
+import { ApprovalSheet } from './components/ApprovalSheet';
 import { FoldersView } from './components/FoldersView';
 import { ClipboardView } from './components/ClipboardView';
 import { AutomationPanel } from './components/AutomationPanel';
@@ -108,6 +113,10 @@ export default function App() {
   const [adapters, setAdapters] = useState<NetworkAdapter[]>([]);
   const [pendingConsent, setPendingConsent] = useState<PendingConsentRequest[]>([]);
   const [transfers, setTransfers] = useState<TransferBatch[]>([]);
+  const [outboxPackages, setOutboxPackages] = useState<OutboxPackage[]>([]);
+  const [sendLaterOpen, setSendLaterOpen] = useState(false);
+  const [approvalPkg, setApprovalPkg] = useState<OutboxPackage | null>(null);
+  const seenReadyOutboxRef = useRef<Set<string>>(new Set());
 
   // Dialogs
   const [pairOpen, setPairOpen] = useState(false);
@@ -253,6 +262,19 @@ export default function App() {
             showToast(`Received ${topTx.file_name} from ${topTx.device_name}`);
           }
         }
+      }
+      if (data.isHostPc) {
+        api.listOutbox().then(({ data: r }) => {
+          if (r?.ok && Array.isArray(r.packages)) {
+            setOutboxPackages(r.packages);
+            for (const p of r.readyApprovals || []) {
+              if (!seenReadyOutboxRef.current.has(p.id)) {
+                seenReadyOutboxRef.current.add(p.id);
+                setApprovalPkg((cur) => cur || p);
+              }
+            }
+          }
+        }).catch(() => {});
       }
     }
   }, [showToast]);
@@ -821,6 +843,8 @@ export default function App() {
     { id: 'share-folder', label: 'Share a Folder', action: () => handleAddFolderOpen() },
     { id: 'nav-devices', label: 'Go to Devices', action: () => setTab('devices') },
     { id: 'nav-transfers', label: 'Go to Transfers', action: () => setTab('transfers') },
+    { id: 'nav-outbox', label: 'Go to Outbox / Send Later', action: () => setTab('outbox') },
+    { id: 'act-send-later', label: 'Create Pickup Link / Send Later', action: () => setSendLaterOpen(true) },
     { id: 'nav-clipboard', label: 'Go to Clipboard', action: () => setTab('clipboard') },
     { id: 'nav-folders', label: 'Go to Shared Folders', action: () => setTab('folders') },
     ...(isTauriDesktop()
@@ -969,6 +993,14 @@ export default function App() {
               <div className="nav-btn-left"><Send size={16} /><span>Transfers</span></div>
               {status.transfers.length > 0 && <span className="count-badge">{status.transfers.length}</span>}
             </button>
+            <button type="button" title="Outbox" className={`nav-btn ${tab === 'outbox' ? 'active' : ''}`} onClick={() => { setTab('outbox'); setRailOpen(false); }}>
+              <div className="nav-btn-left"><Clock size={16} /><span>Outbox</span></div>
+              {(status.outboxCount || 0) > 0 && (
+                <span className={`count-badge ${(status.outboxReadyCount || 0) > 0 ? 'accent' : ''}`}>
+                  {status.outboxCount}
+                </span>
+              )}
+            </button>
             <button type="button" title="Clipboard" className={`nav-btn ${tab === 'clipboard' ? 'active' : ''}`} onClick={() => { setTab('clipboard'); setRailOpen(false); }}>
               <div className="nav-btn-left"><Clipboard size={16} /><span>Clipboard</span></div>
               {(status.clipboardHistory?.length || 0) > 0 && <span className="count-badge">{status.clipboardHistory?.length}</span>}
@@ -1048,7 +1080,7 @@ export default function App() {
             <Menu size={17} />
           </button>
           <span style={{ fontWeight: 800, fontSize: '0.96rem' }}>
-            {tab === 'devices' ? 'Devices' : tab === 'transfers' ? 'Transfers' : tab === 'clipboard' ? 'Clipboard' : 'Shared Folders'}
+            {tab === 'devices' ? 'Devices' : tab === 'transfers' ? 'Transfers' : tab === 'outbox' ? 'Outbox' : tab === 'clipboard' ? 'Clipboard' : 'Shared Folders'}
           </span>
           <button type="button" className="btn sm primary" onClick={() => handleOpenPair(pairMode)}>
             <Plus size={14} /> Pair
@@ -1141,6 +1173,23 @@ export default function App() {
                 refreshStatus();
                 showToast('Transfer history cleared');
               }}
+            />
+          )}
+
+          {tab === 'outbox' && (
+            <OutboxView
+              packages={outboxPackages}
+              onOpenSendLater={() => setSendLaterOpen(true)}
+              onOpenApproval={(pkg) => setApprovalPkg(pkg)}
+              onDelete={async (id) => {
+                await api.deleteOutbox(id);
+                seenReadyOutboxRef.current.delete(id);
+                const { data: r } = await api.listOutbox();
+                if (r?.ok) setOutboxPackages(r.packages);
+                refreshStatus();
+                showToast('Removed from Outbox');
+              }}
+              onToast={showToast}
             />
           )}
 
@@ -1987,6 +2036,45 @@ export default function App() {
           <FolderOpen size={18} /><span>Folders</span>
         </button>
       </nav>
+
+      <SendLaterModal
+        open={sendLaterOpen}
+        onClose={() => setSendLaterOpen(false)}
+        pairedDevices={status.devices}
+        defaultRelayUrl={status.anywhere?.relayUrl}
+        senderName={status.deviceName}
+        onCreated={(pkg) => {
+          setOutboxPackages((prev) => [pkg, ...prev]);
+          setTab('outbox');
+          showToast(pkg.pickupUrl ? 'Pickup link ready — share it anytime' : 'Queued in Outbox');
+          refreshStatus();
+        }}
+        onToast={showToast}
+      />
+
+      <ApprovalSheet
+        pkg={approvalPkg}
+        onClose={() => setApprovalPkg(null)}
+        onApprove={async (pkgId, selectedItemIds, rememberDevice) => {
+          const { data: r } = await api.approveOutbox(pkgId, selectedItemIds, rememberDevice);
+          if (r?.ok) {
+            showToast(`Sending ${r.deliveredCount || selectedItemIds.length} approved item(s)`);
+            const { data: list } = await api.listOutbox();
+            if (list?.ok) setOutboxPackages(list.packages);
+            refreshStatus();
+          } else {
+            showToast(r?.error || 'Could not release items', 'error');
+          }
+        }}
+        onDecline={async (pkgId) => {
+          await api.declineOutbox(pkgId);
+          seenReadyOutboxRef.current.delete(pkgId);
+          const { data: list } = await api.listOutbox();
+          if (list?.ok) setOutboxPackages(list.packages);
+          refreshStatus();
+          showToast('Pickup request declined');
+        }}
+      />
 
       <ToastHost toasts={toasts} variant="desktop" onDismiss={dismissToast} />
     </>

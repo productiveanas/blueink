@@ -17,7 +17,7 @@
   </a>
   &nbsp;
   <a href="https://github.com/productiveanas/blueink/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v2.1.3-0F172A?style=for-the-badge" alt="Release v2.1.3" />
+    <img src="https://img.shields.io/badge/Release-v2.2.0-0F172A?style=for-the-badge" alt="Release v2.2.0" />
   </a>
   &nbsp;
   <a href="https://blueink.redlineseal.com">
@@ -33,10 +33,10 @@ Grab the latest build directly from **[BlueInk Releases](https://github.com/prod
 
 | Platform | Download | Notes |
 | :--- | :--- | :--- |
-| **Windows 10 / 11 (x64)** | `BlueInk_2.1.3_x64-setup.exe` or `.msi` | Explorer right-click **Send with BlueInk**, per-exe Windows Firewall cleanup, native drag-and-drop, Blind Drop Box links, Instant Handoff, Burn-After-Read, `BLAKE3` Auto-Sync Folders, Automation Hooks, signed auto-updates, tray mode, and clipboard auto-sync. |
-| **macOS 14+ (Apple Silicon)** | `BlueInk_2.1.3_aarch64.dmg` | Drag **BlueInk** into **Applications**. Includes Auto-Sync Folders, Automation Hooks, Blind Drop Box, Instant Handoff, Burn-After-Read, real UDP sender discovery, and signed auto-updates. |
-| **Linux (x64)** | `BlueInk_2.1.3_amd64.AppImage` or `.deb` | Run directly or install via `.deb`. Headless CLI (`blueink`) stays free of desktop dependencies. |
-| **Android 7+ (arm64)** | `BlueInk_2.1.3_android-arm64.apk` | Dedicated mobile-first 4-tab UI, adaptive droplet icon, zero-OOM streaming saves straight to `Downloads/BlueInk`, bidirectional WebRTC P2P + automatic LAN → Encrypted Relay fallback, SHA-256 self-updater, Scoped Storage folder picker, foreground transfer service, Share Sheet (`ACTION_SEND`), and **BLE Proximity (~40 cm)** handoff. |
+| **Windows 10 / 11 (x64)** | `BlueInk_2.2.0_x64-setup.exe` or `.msi` | Explorer right-click **Send with BlueInk**, Offline Outbox & first-time pickup links, 24h encrypted hold (`BIH1`), per-exe Windows Firewall cleanup, native drag-and-drop, Blind Drop Box links, Instant Handoff, Burn-After-Read, `BLAKE3` Auto-Sync Folders, Automation Hooks, signed auto-updates, tray mode, and clipboard auto-sync. |
+| **macOS 14+ (Apple Silicon)** | `BlueInk_2.2.0_aarch64.dmg` | Drag **BlueInk** into **Applications**. Includes Offline Outbox & pickup links, 24h encrypted hold, Auto-Sync Folders, Automation Hooks, Blind Drop Box, Instant Handoff, Burn-After-Read, real UDP sender discovery, and signed auto-updates. |
+| **Linux (x64)** | `BlueInk_2.2.0_amd64.AppImage` or `.deb` | Run directly or install via `.deb`. Headless CLI (`blueink`) stays free of desktop dependencies. |
+| **Android 7+ (arm64)** | `BlueInk_2.2.0_android-arm64.apk` | Dedicated mobile-first 4-tab UI, adaptive droplet icon, Outbox & pickup link creation with persistable SAF staging and native tap-to-open alerts, zero-OOM streaming saves straight to `Downloads/BlueInk`, bidirectional WebRTC P2P + automatic LAN → Encrypted Relay fallback, SHA-256 self-updater, foreground transfer service, Share Sheet (`ACTION_SEND`), and **BLE Proximity (~40 cm)** handoff. |
 | **Phone / Tablet / Any Browser** | No install required | Open **[blueink.redlineseal.com](https://blueink.redlineseal.com)** (unified Light/Dark theme + write-only **`/drop/<code>`** Blind Drop Boxes). *Note: browser tabs cannot scan raw BLE/mDNS; use QR, 6-digit code, or Near-Field Sound.* |
 
 *Already running an older `v1.x` build? Open **Settings → Check → Update & Restart** to upgrade inside the app.*
@@ -78,13 +78,13 @@ Grab the latest build directly from **[BlueInk Releases](https://github.com/prod
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/comparison-matrix-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/comparison-matrix-light.svg" />
-    <img src="assets/comparison-matrix-dark.svg" alt="BlueInk v2.1.3 Capability Comparison Matrix" width="100%" />
+    <img src="assets/comparison-matrix-dark.svg" alt="BlueInk v2.2.0 Capability Comparison Matrix" width="100%" />
   </picture>
 </p>
 
-*Verified December 2026 from public product documentation and BlueInk `v2.1.3` release assets. Legend: ✅ Full · 🟡 Partial / Platform-limited · — Not supported.*
+*Verified December 2026 from public product documentation and BlueInk `v2.2.0` release assets. Legend: ✅ Full · 🟡 Partial / Platform-limited · — Not supported.*
 
-| Capability | **BlueInk `v2.1.3`** | Apple AirDrop | LocalSend | PairDrop | Blip |
+| Capability | **BlueInk `v2.2.0`** | Apple AirDrop | LocalSend | PairDrop | Blip |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | Windows, macOS, Linux & Android | ✅ | — *(Apple only)* | ✅ | 🟡 *(Web/PWA)* | ✅ |
 | Zero-install browser peer | ✅ | — | 🟡 *(Web send)* | ✅ | — |
@@ -95,6 +95,7 @@ Grab the latest build directly from **[BlueInk Releases](https://github.com/prod
 | Nested folder transfers | ✅ | ✅ | ✅ | 🟡 *(Browser zip)* | ✅ |
 | Text & screenshot clipboard sync | ✅ | 🟡 *(Apple only)* | 🟡 *(Text only)* | 🟡 *(Text only)* | — |
 | Write-only Blind Drop Box link | ✅ | — | — | — | — |
+| Offline outbox & pickup links (24h E2EE) | ✅ | — | — | — | 🟡 |
 | Burn-After-Read one-time secrets | ✅ | — | — | — | — |
 | Instant URL handoff (“Open on PC”) | ✅ | 🟡 *(Apple only)* | — | — | — |
 | Open source & self-hostable relay | ✅ *(MIT)* | — | 🟡 *(MIT, LAN)* | ✅ *(GPL-3)* | — |
@@ -137,7 +138,9 @@ Run your own zero-disk end-to-end encrypted blind relay in one command:
 ```bash
 docker compose up -d
 curl -fsS http://127.0.0.1:4320/healthz
-# {"ok":true,"service":"blueink-blind-relay","version":"2.1.3","mode":"zero-disk-memory-only","activeRooms":0}
+# {"ok":true,"service":"blueink-blind-relay","version":"2.2.0","mode":"zero-disk-memory-only","activeRooms":0}
+# Optional: enable self-hosted 24h encrypted hold storage (zero AWS needed):
+blueink relay --port 4320 --hold-dir /var/lib/blueink-holds --hold-max-mb 500
 ```
 Environment variables: `BLUEINK_RELAY_PORT` (default `4320`), `BLUEINK_RELAY_URL`, `BLUEINK_WEB_URL`, `BLUEINK_PORT`, `BLUEINK_API_BASE`, `BLUEINK_NO_BROWSER=1`.
 

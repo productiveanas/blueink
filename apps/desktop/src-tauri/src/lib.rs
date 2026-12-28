@@ -633,7 +633,33 @@ pub fn run() {
                 };
                 let handle = start_daemon_with_config(cfg)
                     .expect("Failed to start BlueInk mobile engine");
+                let notify_state = handle.state.clone();
                 app.manage(AppDaemon(Mutex::new(handle)));
+                let app_handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    use tauri_plugin_notification::NotificationExt;
+                    let mut seen_seq = 0u64;
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(1500));
+                        let alert = {
+                            let st = notify_state.lock().unwrap();
+                            if st.notification_seq != seen_seq {
+                                seen_seq = st.notification_seq;
+                                st.last_notification.clone()
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((title, body)) = alert {
+                            let _ = app_handle
+                                .notification()
+                                .builder()
+                                .title(title)
+                                .body(body)
+                                .show();
+                        }
+                    }
+                });
                 Ok(())
             })
             .run(tauri::generate_context!())

@@ -6,6 +6,7 @@ import type {
   DaemonStatus,
   FileEntry,
   NetworkAdapter,
+  OutboxPackage,
   PairedDevice,
   PendingConsentRequest,
   SharedSpace,
@@ -49,6 +50,10 @@ declare global {
       startBleProximity?: (pairCode: string, fingerprintHex: string) => boolean;
       stopBleProximity?: () => void;
       openExternalUrl: (url: string) => boolean;
+      pickFilesForOutbox?: (packageId: string) => void;
+      pickFolderForOutbox?: (packageId: string) => void;
+      cleanupOutboxStage?: (packageId: string) => void;
+      showNativeNotification?: (title: string, body: string) => void;
     };
     __blueinkHandleBack?: () => boolean;
   }
@@ -511,6 +516,30 @@ export const api = {
     reqJson<{ ok: boolean; enabled: boolean }>('/api/ble/toggle', {
       method: 'POST',
       body: JSON.stringify({ enabled }),
+    }),
+  listOutbox: () =>
+    reqJson<{ ok: boolean; packages: OutboxPackage[]; readyApprovals: OutboxPackage[] }>('/api/outbox'),
+  createOutbox: (payload: Record<string, unknown>) =>
+    reqJson<{ ok: boolean; package?: OutboxPackage; error?: string }>('/api/outbox', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  approveOutbox: (id: string, selectedItemIds: string[], rememberDevice = false, targetDeviceId?: string) =>
+    reqJson<{ ok: boolean; deliveredCount?: number; package?: OutboxPackage; error?: string }>(
+      `/api/outbox/${encodeURIComponent(id)}/approve`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ selectedItemIds, rememberDevice, targetDeviceId }),
+      }
+    ),
+  declineOutbox: (id: string) =>
+    reqJson<{ ok: boolean; package?: OutboxPackage; error?: string }>(
+      `/api/outbox/${encodeURIComponent(id)}/decline`,
+      { method: 'POST', body: '{}' }
+    ),
+  deleteOutbox: (id: string) =>
+    reqJson<{ ok: boolean }>(`/api/outbox/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
     }),
 };
 

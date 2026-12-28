@@ -19,8 +19,8 @@ fn main() {
     match action {
         CliAction::Help => print_help(),
         CliAction::Version => println!("blueink {}", APP_VERSION),
-        CliAction::Relay { port } => {
-            if let Err(err) = relay::run_relay_server(port) {
+        CliAction::Relay { port, hold_dir, hold_max_mb } => {
+            if let Err(err) = relay::run_relay_server_with_hold(port, hold_dir.map(std::path::PathBuf::from), hold_max_mb) {
                 eprintln!("Relay error: {}", err);
                 std::process::exit(1);
             }

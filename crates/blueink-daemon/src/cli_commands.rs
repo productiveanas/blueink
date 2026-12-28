@@ -11,7 +11,11 @@ pub enum CliAction {
     Help,
     Version,
     Serve { port: Option<u16> },
-    Relay { port: u16 },
+    Relay {
+        port: u16,
+        hold_dir: Option<String>,
+        hold_max_mb: u64,
+    },
     Status { port: Option<u16> },
     Devices { port: Option<u16> },
     Send {
@@ -90,7 +94,13 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 .or_else(|| env::var("BLUEINK_RELAY_PORT").ok().and_then(|s| s.parse::<u16>().ok()))
                 .or_else(|| env::var("PORT").ok().and_then(|s| s.parse::<u16>().ok()))
                 .unwrap_or(4320);
-            Ok(CliAction::Relay { port })
+            let hold_dir = flag_value(&args[2..], &["--hold-dir"])
+                .or_else(|| env::var("BLUEINK_HOLD_DIR").ok());
+            let hold_max_mb = flag_value(&args[2..], &["--hold-max-mb"])
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| env::var("BLUEINK_HOLD_MAX_MB").ok().and_then(|s| s.parse::<u64>().ok()))
+                .unwrap_or(500);
+            Ok(CliAction::Relay { port, hold_dir, hold_max_mb })
         }
         "status" => Ok(CliAction::Status { port: parse_port(&args[2..]) }),
         "devices" => Ok(CliAction::Devices { port: parse_port(&args[2..]) }),
@@ -136,7 +146,7 @@ pub fn print_help() {
 
 USAGE:
   blueink [serve] [--port <port>] [--no-browser] [--tls]
-  blueink relay [--port 4320]
+  blueink relay [--port 4320] [--hold-dir <path>] [--hold-max-mb 500]
   blueink status [--port <port>]
   blueink devices [--port <port>]
   blueink send <file-or-folder> [--to <device-name|id|http://ip:port>] [--burn]
@@ -328,12 +338,21 @@ pub fn run_send(target_path: &str, to: Option<&str>, burn: bool, port: Option<u1
             sresp["error"].as_str().unwrap_or("unknown error")
         ));
     }
-    println!(
-        "Queued {} → {}{}",
-        abs.file_name().and_then(|n| n.to_str()).unwrap_or(target_path),
-        dev_name,
-        if burn { " (Burn After Read)" } else { "" }
-    );
+    if sresp["queued"].as_bool() == Some(true) {
+        println!(
+            "{}",
+            sresp["message"]
+                .as_str()
+                .unwrap_or("Device is offline — queued in Outbox until it reconnects.")
+        );
+    } else {
+        println!(
+            "Queued {} → {}{}",
+            abs.file_name().and_then(|n| n.to_str()).unwrap_or(target_path),
+            dev_name,
+            if burn { " (Burn After Read)" } else { "" }
+        );
+    }
     Ok(())
 }
 
@@ -431,7 +450,11 @@ mod tests {
         assert_eq!(parse_cli_args(&sv(&["blueink", "--version"])).unwrap(), CliAction::Version);
         assert_eq!(
             parse_cli_args(&sv(&["blueink", "relay", "--port", "5500"])).unwrap(),
-            CliAction::Relay { port: 5500 }
+            CliAction::Relay { port: 5500, hold_dir: None, hold_max_mb: 500 }
+        );
+        assert_eq!(
+            parse_cli_args(&sv(&["blueink", "relay", "--port", "5500", "--hold-dir", "/tmp/hold", "--hold-max-mb", "100"])).unwrap(),
+            CliAction::Relay { port: 5500, hold_dir: Some("/tmp/hold".into()), hold_max_mb: 100 }
         );
         assert_eq!(
             parse_cli_args(&sv(&["blueink", "send", "report.pdf", "--to", "Pixel", "--burn"])).unwrap(),

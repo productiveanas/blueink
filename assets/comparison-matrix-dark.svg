@@ -40,52 +40,52 @@
 
   <!-- Coverage Bar Card -->
   <rect x="40" y="112" width="880" height="166" rx="14" fill="#0c1220" stroke="#1e293b" stroke-width="1"/>
-  <text x="64" y="137" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#94a3b8" letter-spacing="0.9">CAPABILITY COVERAGE (COUNT OF 14 ROWS BELOW)</text>
+  <text x="64" y="137" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#94a3b8" letter-spacing="0.9">CAPABILITY COVERAGE (COUNT OF 15 ROWS BELOW)</text>
   <g>
         <text x="64" y="165" font-family="'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="800" fill="#f8fafc">BlueInk v2.1.3</text>
         <rect x="186" y="154" width="556" height="14" rx="7" fill="#182235"/>
-        <rect x="186" y="154" width="516" height="14" rx="7" fill="#2563eb"/>
-        <rect x="700" y="154" width="42" height="14" rx="4" fill="#f59e0b" opacity="0.88"/>
-        <text x="758" y="165" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#f8fafc">13 full · 1 partial</text>
+        <rect x="186" y="154" width="519" height="14" rx="7" fill="#2563eb"/>
+        <rect x="703" y="154" width="39" height="14" rx="4" fill="#f59e0b" opacity="0.88"/>
+        <text x="758" y="165" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#f8fafc">14 full · 1 partial</text>
       </g>
 <g>
         <text x="64" y="192" font-family="'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="600" fill="#cbd5e1">LocalSend</text>
         <rect x="186" y="181" width="556" height="14" rx="7" fill="#182235"/>
-        <rect x="186" y="181" width="199" height="14" rx="7" fill="#10b981"/>
-        <rect x="383" y="181" width="121" height="14" rx="4" fill="#f59e0b" opacity="0.88"/>
+        <rect x="186" y="181" width="185" height="14" rx="7" fill="#10b981"/>
+        <rect x="369" y="181" width="113" height="14" rx="4" fill="#f59e0b" opacity="0.88"/>
         <text x="758" y="192" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="500" fill="#94a3b8">5 full · 3 partial</text>
       </g>
 <g>
         <text x="64" y="219" font-family="'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="600" fill="#cbd5e1">PairDrop</text>
         <rect x="186" y="208" width="556" height="14" rx="7" fill="#182235"/>
-        <rect x="186" y="208" width="159" height="14" rx="7" fill="#10b981"/>
-        <rect x="343" y="208" width="201" height="14" rx="4" fill="#f59e0b" opacity="0.88"/>
+        <rect x="186" y="208" width="148" height="14" rx="7" fill="#10b981"/>
+        <rect x="332" y="208" width="187" height="14" rx="4" fill="#f59e0b" opacity="0.88"/>
         <text x="758" y="219" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="500" fill="#94a3b8">4 full · 5 partial</text>
       </g>
 <g>
-        <text x="64" y="246" font-family="'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="600" fill="#cbd5e1">AirDrop</text>
+        <text x="64" y="246" font-family="'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="600" fill="#cbd5e1">Blip</text>
         <rect x="186" y="235" width="556" height="14" rx="7" fill="#182235"/>
-        <rect x="186" y="235" width="119" height="14" rx="7" fill="#10b981"/>
-        <rect x="303" y="235" width="201" height="14" rx="4" fill="#f59e0b" opacity="0.88"/>
-        <text x="758" y="246" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="500" fill="#94a3b8">3 full · 5 partial</text>
+        <rect x="186" y="235" width="185" height="14" rx="7" fill="#10b981"/>
+        <rect x="369" y="235" width="76" height="14" rx="4" fill="#f59e0b" opacity="0.88"/>
+        <text x="758" y="246" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="500" fill="#94a3b8">5 full · 2 partial</text>
       </g>
 <g>
-        <text x="64" y="273" font-family="'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="600" fill="#cbd5e1">Blip</text>
+        <text x="64" y="273" font-family="'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="600" fill="#cbd5e1">AirDrop</text>
         <rect x="186" y="262" width="556" height="14" rx="7" fill="#182235"/>
-        <rect x="186" y="262" width="199" height="14" rx="7" fill="#10b981"/>
-        <rect x="383" y="262" width="42" height="14" rx="4" fill="#f59e0b" opacity="0.88"/>
-        <text x="758" y="273" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="500" fill="#94a3b8">5 full · 1 partial</text>
+        <rect x="186" y="262" width="111" height="14" rx="7" fill="#10b981"/>
+        <rect x="295" y="262" width="187" height="14" rx="4" fill="#f59e0b" opacity="0.88"/>
+        <text x="758" y="273" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="500" fill="#94a3b8">3 full · 5 partial</text>
       </g>
 
   <!-- 14-Row Visual Matrix -->
-  <rect x="40" y="298" width="880" height="480" rx="14" fill="#0c1220" stroke="#1e293b" stroke-width="1"/>
-  <rect x="380" y="299" width="108" height="478" rx="0" fill="rgba(37,99,235,0.14)"/>
-    <line x1="380" y1="298" x2="380" y2="778" stroke="rgba(59,130,246,0.42)" stroke-width="1"/>
-    <line x1="488" y1="298" x2="488" y2="778" stroke="rgba(59,130,246,0.42)" stroke-width="1"/>
+  <rect x="40" y="298" width="880" height="510" rx="14" fill="#0c1220" stroke="#1e293b" stroke-width="1"/>
+  <rect x="380" y="299" width="108" height="508" rx="0" fill="rgba(37,99,235,0.14)"/>
+    <line x1="380" y1="298" x2="380" y2="808" stroke="rgba(59,130,246,0.42)" stroke-width="1"/>
+    <line x1="488" y1="298" x2="488" y2="808" stroke="rgba(59,130,246,0.42)" stroke-width="1"/>
   <line x1="40" y1="352" x2="920" y2="352" stroke="#1e293b" stroke-width="1"/>
   <g>
       <text x="434" y="322" text-anchor="middle" font-family="'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="800" fill="#2563eb">BlueInk</text>
-      <text x="434" y="339" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="500" fill="#94a3b8">v2.1.3</text>
+      <text x="434" y="339" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="500" fill="#94a3b8">v2.2.0</text>
     </g>
 <g>
       <text x="542" y="322" text-anchor="middle" font-family="'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="700" fill="#f8fafc">AirDrop</text>
@@ -262,64 +262,76 @@
 <g>
       <rect x="41" y="622" width="878" height="30" fill="rgba(148,163,184,0.04)"/>
       <line x1="54" y1="622" x2="906" y2="622" stroke="rgba(148,163,184,0.12)" stroke-width="1"/>
-      <text x="60" y="641.5" font-family="'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.6" font-weight="500" fill="#cbd5e1">Burn-After-Read one-time secrets</text>
+      <text x="60" y="641.5" font-family="'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.6" font-weight="500" fill="#cbd5e1">Offline outbox &amp; pickup links (24h E2EE)</text>
       <g>
       <circle cx="434" cy="637" r="10.5" fill="rgba(16,185,129,0.18)" />
       <path d="M 429.7 637.2 L 432.7 640.2 L 438.7 633.9" fill="none" stroke="#10b981" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
-    </g><circle cx="542" cy="637" r="3.2" fill="#475569" opacity="0.55"/><circle cx="650" cy="637" r="3.2" fill="#475569" opacity="0.55"/><circle cx="758" cy="637" r="3.2" fill="#475569" opacity="0.55"/><circle cx="866" cy="637" r="3.2" fill="#475569" opacity="0.55"/>
+    </g><circle cx="542" cy="637" r="3.2" fill="#475569" opacity="0.55"/><circle cx="650" cy="637" r="3.2" fill="#475569" opacity="0.55"/><circle cx="758" cy="637" r="3.2" fill="#475569" opacity="0.55"/><g>
+      <circle cx="866" cy="637" r="10.5" fill="rgba(245,158,11,0.18)" />
+      <path d="M 861.8 637 L 870.2 637" fill="none" stroke="#f59e0b" stroke-width="2.2" stroke-linecap="round"/>
+    </g>
     </g>
 <g>
       
       <line x1="54" y1="652" x2="906" y2="652" stroke="rgba(148,163,184,0.12)" stroke-width="1"/>
-      <text x="60" y="671.5" font-family="'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.6" font-weight="500" fill="#cbd5e1">Instant URL handoff (“Open on PC”)</text>
+      <text x="60" y="671.5" font-family="'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.6" font-weight="500" fill="#cbd5e1">Burn-After-Read one-time secrets</text>
       <g>
       <circle cx="434" cy="667" r="10.5" fill="rgba(16,185,129,0.18)" />
       <path d="M 429.7 667.2 L 432.7 670.2 L 438.7 663.9" fill="none" stroke="#10b981" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
-    </g><g>
-      <circle cx="542" cy="667" r="10.5" fill="rgba(245,158,11,0.18)" />
-      <path d="M 537.8 667 L 546.2 667" fill="none" stroke="#f59e0b" stroke-width="2.2" stroke-linecap="round"/>
-    </g><circle cx="650" cy="667" r="3.2" fill="#475569" opacity="0.55"/><circle cx="758" cy="667" r="3.2" fill="#475569" opacity="0.55"/><circle cx="866" cy="667" r="3.2" fill="#475569" opacity="0.55"/>
+    </g><circle cx="542" cy="667" r="3.2" fill="#475569" opacity="0.55"/><circle cx="650" cy="667" r="3.2" fill="#475569" opacity="0.55"/><circle cx="758" cy="667" r="3.2" fill="#475569" opacity="0.55"/><circle cx="866" cy="667" r="3.2" fill="#475569" opacity="0.55"/>
     </g>
 <g>
       <rect x="41" y="682" width="878" height="30" fill="rgba(148,163,184,0.04)"/>
       <line x1="54" y1="682" x2="906" y2="682" stroke="rgba(148,163,184,0.12)" stroke-width="1"/>
-      <text x="60" y="701.5" font-family="'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.6" font-weight="500" fill="#cbd5e1">Open source &amp; self-hostable relay</text>
+      <text x="60" y="701.5" font-family="'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.6" font-weight="500" fill="#cbd5e1">Instant URL handoff (“Open on PC”)</text>
       <g>
       <circle cx="434" cy="697" r="10.5" fill="rgba(16,185,129,0.18)" />
       <path d="M 429.7 697.2 L 432.7 700.2 L 438.7 693.9" fill="none" stroke="#10b981" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
-    </g><circle cx="542" cy="697" r="3.2" fill="#475569" opacity="0.55"/><g>
-      <circle cx="650" cy="697" r="10.5" fill="rgba(245,158,11,0.18)" />
-      <path d="M 645.8 697 L 654.2 697" fill="none" stroke="#f59e0b" stroke-width="2.2" stroke-linecap="round"/>
     </g><g>
-      <circle cx="758" cy="697" r="10.5" fill="rgba(16,185,129,0.18)" />
-      <path d="M 753.7 697.2 L 756.7 700.2 L 762.7 693.9" fill="none" stroke="#10b981" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
-    </g><circle cx="866" cy="697" r="3.2" fill="#475569" opacity="0.55"/>
+      <circle cx="542" cy="697" r="10.5" fill="rgba(245,158,11,0.18)" />
+      <path d="M 537.8 697 L 546.2 697" fill="none" stroke="#f59e0b" stroke-width="2.2" stroke-linecap="round"/>
+    </g><circle cx="650" cy="697" r="3.2" fill="#475569" opacity="0.55"/><circle cx="758" cy="697" r="3.2" fill="#475569" opacity="0.55"/><circle cx="866" cy="697" r="3.2" fill="#475569" opacity="0.55"/>
     </g>
 <g>
       
       <line x1="54" y1="712" x2="906" y2="712" stroke="rgba(148,163,184,0.12)" stroke-width="1"/>
-      <text x="60" y="731.5" font-family="'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.6" font-weight="500" fill="#cbd5e1">CLI, Auto-Sync Folders &amp; hooks</text>
+      <text x="60" y="731.5" font-family="'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.6" font-weight="500" fill="#cbd5e1">Open source &amp; self-hostable relay</text>
       <g>
       <circle cx="434" cy="727" r="10.5" fill="rgba(16,185,129,0.18)" />
       <path d="M 429.7 727.2 L 432.7 730.2 L 438.7 723.9" fill="none" stroke="#10b981" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
-    </g><circle cx="542" cy="727" r="3.2" fill="#475569" opacity="0.55"/><circle cx="650" cy="727" r="3.2" fill="#475569" opacity="0.55"/><circle cx="758" cy="727" r="3.2" fill="#475569" opacity="0.55"/><circle cx="866" cy="727" r="3.2" fill="#475569" opacity="0.55"/>
+    </g><circle cx="542" cy="727" r="3.2" fill="#475569" opacity="0.55"/><g>
+      <circle cx="650" cy="727" r="10.5" fill="rgba(245,158,11,0.18)" />
+      <path d="M 645.8 727 L 654.2 727" fill="none" stroke="#f59e0b" stroke-width="2.2" stroke-linecap="round"/>
+    </g><g>
+      <circle cx="758" cy="727" r="10.5" fill="rgba(16,185,129,0.18)" />
+      <path d="M 753.7 727.2 L 756.7 730.2 L 762.7 723.9" fill="none" stroke="#10b981" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+    </g><circle cx="866" cy="727" r="3.2" fill="#475569" opacity="0.55"/>
     </g>
 <g>
       <rect x="41" y="742" width="878" height="30" fill="rgba(148,163,184,0.04)"/>
       <line x1="54" y1="742" x2="906" y2="742" stroke="rgba(148,163,184,0.12)" stroke-width="1"/>
-      <text x="60" y="761.5" font-family="'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.6" font-weight="500" fill="#cbd5e1">App Store / Play Store listing</text>
+      <text x="60" y="761.5" font-family="'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.6" font-weight="500" fill="#cbd5e1">CLI, Auto-Sync Folders &amp; hooks</text>
       <g>
-      <circle cx="434" cy="757" r="10.5" fill="rgba(245,158,11,0.18)" />
-      <path d="M 429.8 757 L 438.2 757" fill="none" stroke="#f59e0b" stroke-width="2.2" stroke-linecap="round"/>
+      <circle cx="434" cy="757" r="10.5" fill="rgba(16,185,129,0.18)" />
+      <path d="M 429.7 757.2 L 432.7 760.2 L 438.7 753.9" fill="none" stroke="#10b981" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+    </g><circle cx="542" cy="757" r="3.2" fill="#475569" opacity="0.55"/><circle cx="650" cy="757" r="3.2" fill="#475569" opacity="0.55"/><circle cx="758" cy="757" r="3.2" fill="#475569" opacity="0.55"/><circle cx="866" cy="757" r="3.2" fill="#475569" opacity="0.55"/>
+    </g>
+<g>
+      
+      <line x1="54" y1="772" x2="906" y2="772" stroke="rgba(148,163,184,0.12)" stroke-width="1"/>
+      <text x="60" y="791.5" font-family="'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.6" font-weight="500" fill="#cbd5e1">App Store / Play Store listing</text>
+      <g>
+      <circle cx="434" cy="787" r="10.5" fill="rgba(245,158,11,0.18)" />
+      <path d="M 429.8 787 L 438.2 787" fill="none" stroke="#f59e0b" stroke-width="2.2" stroke-linecap="round"/>
     </g><g>
-      <circle cx="542" cy="757" r="10.5" fill="rgba(16,185,129,0.18)" />
-      <path d="M 537.7 757.2 L 540.7 760.2 L 546.7 753.9" fill="none" stroke="#10b981" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle cx="542" cy="787" r="10.5" fill="rgba(16,185,129,0.18)" />
+      <path d="M 537.7 787.2 L 540.7 790.2 L 546.7 783.9" fill="none" stroke="#10b981" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
     </g><g>
-      <circle cx="650" cy="757" r="10.5" fill="rgba(16,185,129,0.18)" />
-      <path d="M 645.7 757.2 L 648.7 760.2 L 654.7 753.9" fill="none" stroke="#10b981" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
-    </g><circle cx="758" cy="757" r="3.2" fill="#475569" opacity="0.55"/><g>
-      <circle cx="866" cy="757" r="10.5" fill="rgba(16,185,129,0.18)" />
-      <path d="M 861.7 757.2 L 864.7 760.2 L 870.7 753.9" fill="none" stroke="#10b981" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle cx="650" cy="787" r="10.5" fill="rgba(16,185,129,0.18)" />
+      <path d="M 645.7 787.2 L 648.7 790.2 L 654.7 783.9" fill="none" stroke="#10b981" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+    </g><circle cx="758" cy="787" r="3.2" fill="#475569" opacity="0.55"/><g>
+      <circle cx="866" cy="787" r="10.5" fill="rgba(16,185,129,0.18)" />
+      <path d="M 861.7 787.2 L 864.7 790.2 L 870.7 783.9" fill="none" stroke="#10b981" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
     </g>
     </g>
 

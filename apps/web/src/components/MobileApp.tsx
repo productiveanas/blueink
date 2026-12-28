@@ -34,7 +34,9 @@ import {
   X,
 } from 'lucide-react';
 import { api, openExternalSafeUrl } from '../api';
-import type { ActiveTransfer, DaemonStatus, DiscoveredPeer, PendingConsentRequest } from '../types';
+import type { ActiveTransfer, DaemonStatus, DiscoveredPeer, OutboxPackage, PendingConsentRequest } from '../types';
+import { SendLaterModal } from './SendLaterModal';
+import { ApprovalSheet } from './ApprovalSheet';
 import type { ToastTone } from './ToastHost';
 import { BlueInkLogo } from './BlueInkLogo';
 import { QrScannerSheet } from './QrScannerSheet';
@@ -157,6 +159,33 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
   const [connectingLanFp, setConnectingLanFp] = useState<string | null>(null);
   const [pendingConsent, setPendingConsent] = useState<PendingConsentRequest[]>([]);
   const [respondingConsent, setRespondingConsent] = useState(false);
+  const [outboxPackages, setOutboxPackages] = useState<OutboxPackage[]>([]);
+  const [sendLaterOpen, setSendLaterOpen] = useState(false);
+  const [approvalPkg, setApprovalPkg] = useState<OutboxPackage | null>(null);
+  const seenReadyRef = useRef<Set<string>>(new Set());
+
+  const refreshOutbox = useCallback(async () => {
+    try {
+      const { data: r } = await api.listOutbox();
+      if (r?.ok && Array.isArray(r.packages)) {
+        setOutboxPackages(r.packages);
+        for (const p of r.readyApprovals || []) {
+          if (!seenReadyRef.current.has(p.id)) {
+            seenReadyRef.current.add(p.id);
+            setApprovalPkg((cur) => cur || p);
+          }
+        }
+      }
+    } catch {
+      // ignore offline
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshOutbox();
+    const t = setInterval(() => void refreshOutbox(), 4000);
+    return () => clearInterval(t);
+  }, [refreshOutbox]);
 
   const [localTxs, setLocalTxs] = useState<LocalTxProgress[]>([]);
   const [receivedItems, setReceivedItems] = useState<ReceivedItem[]>([]);
@@ -1604,6 +1633,10 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
                     <MoreHorizontal size={16} />
                     <span>More ways to connect</span>
                   </button>
+                  <button type="button" className="btn bi-touch" style={{ width: '100%' }} onClick={() => setSendLaterOpen(true)}>
+                    <Send size={15} />
+                    <span>Send Later / Pickup Link</span>
+                  </button>
                 </div>
               </>
             ) : (
@@ -1627,6 +1660,24 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
                     <Camera size={17} /> Take Photo
                   </button>
                 </div>
+              </div>
+            )}
+
+            {outboxPackages.some((p) => p.status === 'ready_for_approval') && (
+              <div className="panel-card bi-row-between" style={{ borderColor: 'var(--accent)' }}>
+                <span style={{ fontSize: '0.84rem', fontWeight: 700 }}>
+                  Waiting items ready to release
+                </span>
+                <button
+                  type="button"
+                  className="btn sm primary"
+                  onClick={() => {
+                    const ready = outboxPackages.find((p) => p.status === 'ready_for_approval');
+                    if (ready) setApprovalPkg(ready);
+                  }}
+                >
+                  Review
+                </button>
               </div>
             )}
 
@@ -2327,6 +2378,45 @@ export function MobileApp({ status, onRefreshStatus, onToast }: MobileAppProps) 
           </div>
         </div>
       )}
+      <SendLaterModal
+        open={sendLaterOpen}
+        onClose={() => setSendLaterOpen(false)}
+        pairedDevices={status.devices}
+        defaultRelayUrl={status.anywhere?.relayUrl}
+        senderName={myDeviceName}
+        onCreated={(pkg) => {
+          setOutboxPackages((prev) => [pkg, ...prev]);
+          if (pkg.pickupUrl) {
+            safeCopyText(pkg.pickupUrl);
+            onToast('Pickup link created & copied', 'success');
+          } else {
+            onToast('Queued in Outbox', 'success');
+          }
+          void onRefreshStatus();
+        }}
+        onToast={onToast}
+      />
+
+      <ApprovalSheet
+        pkg={approvalPkg}
+        onClose={() => setApprovalPkg(null)}
+        onApprove={async (pkgId, selectedItemIds, rememberDevice) => {
+          const { data: r } = await api.approveOutbox(pkgId, selectedItemIds, rememberDevice);
+          if (r?.ok) {
+            onToast(`Sending ${r.deliveredCount || selectedItemIds.length} approved item(s)`, 'success');
+            await refreshOutbox();
+            await onRefreshStatus();
+          } else {
+            onToast(r?.error || 'Could not release items', 'error');
+          }
+        }}
+        onDecline={async (pkgId) => {
+          await api.declineOutbox(pkgId);
+          seenReadyRef.current.delete(pkgId);
+          await refreshOutbox();
+          onToast('Pickup request declined');
+        }}
+      />
     </div>
   );
 }
