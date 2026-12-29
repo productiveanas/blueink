@@ -10,7 +10,7 @@ fs.mkdirSync(assetsDir, { recursive: true });
 // Strictly factual, publicly verifiable capabilities (Dec 2026).
 // Values: 'full' | 'partial' | 'no'
 const TOOLS = [
-  { id: 'blueink', label: 'BlueInk', sub: 'v2.2.0', highlight: true },
+  { id: 'blueink', label: 'BlueInk', sub: 'v2.2.1', highlight: true },
   { id: 'airdrop', label: 'AirDrop', sub: 'Apple' },
   { id: 'localsend', label: 'LocalSend', sub: 'OSS' },
   { id: 'pairdrop', label: 'PairDrop', sub: 'Web' },
